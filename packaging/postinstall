@@ -1,0 +1,50 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+DEST="/Applications/DirectRoute.app"
+HELPER_DIR="/Library/Application Support/DirectRoute3"
+HELPER_DST="$HELPER_DIR/route-helper"
+HELPER_SRC="$DEST/Contents/Resources/route-helper"
+
+chmod -R a+rX "$DEST"
+mkdir -p "$HELPER_DIR"
+cp "$HELPER_SRC" "$HELPER_DST"
+chown root:wheel "$HELPER_DST"
+chmod 4755 "$HELPER_DST"
+
+CONSOLE_USER=""
+if CONSOLE_USER=$(stat -f %Su /dev/console 2>/dev/null); then :; fi
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
+    USER_UID=$(id -u "$CONSOLE_USER")
+    USER_HOME=$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory | awk '{print $2}')
+    BASE="$USER_HOME/Library/Application Support/DirectRoute3"
+    AGENT_DIR="$USER_HOME/Library/LaunchAgents"
+    AGENT="$AGENT_DIR/co.directroute.v3.plist"
+    LABEL="co.directroute.v3"
+    DOMAIN="gui/$USER_UID"
+
+    mkdir -p "$BASE" "$AGENT_DIR"
+    chown "$CONSOLE_USER" "$BASE" "$AGENT_DIR"
+    chmod 700 "$BASE"
+
+    if [[ ! -e "$BASE/policy.tsv" ]]; then
+        printf 'version\t1\nactive\t0\ndefault\tsystem\ninterface\t\ndns\t\ngateway\t\nupstream\t10808\n' > "$BASE/policy.tsv"
+        chown "$CONSOLE_USER" "$BASE/policy.tsv"
+        chmod 600 "$BASE/policy.tsv"
+    fi
+
+    cat > "$AGENT" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Label</key><string>$LABEL</string><key>ProgramArguments</key><array><string>$DEST/Contents/Resources/engine</string><string>$BASE/policy.tsv</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer><key>ProcessType</key><string>Background</string></dict></plist>
+PLIST
+    chown "$CONSOLE_USER" "$AGENT"
+    chmod 600 "$AGENT"
+
+    if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+        launchctl bootout "$DOMAIN/$LABEL"
+    fi
+    launchctl bootstrap "$DOMAIN" "$AGENT"
+fi
+exit 0
