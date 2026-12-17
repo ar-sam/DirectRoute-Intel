@@ -2,49 +2,122 @@
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
-DEST="/Applications/DirectRoute.app"
-HELPER_DIR="/Library/Application Support/DirectRoute3"
-HELPER_DST="$HELPER_DIR/route-helper"
-HELPER_SRC="$DEST/Contents/Resources/route-helper"
+[[ "${3:-}" == "/" ]] || exit 1
 
-chmod -R a+rX "$DEST"
-mkdir -p "$HELPER_DIR"
-cp "$HELPER_SRC" "$HELPER_DST"
-chown root:wheel "$HELPER_DST"
-chmod 4755 "$HELPER_DST"
+DIRECT_USER="_directroute_direct"
+DIRECT_REALNAME="DirectRoute Direct Egress"
 
-CONSOLE_USER=""
-if CONSOLE_USER=$(stat -f %Su /dev/console 2>/dev/null); then :; fi
-if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
-    USER_UID=$(id -u "$CONSOLE_USER")
-    USER_HOME=$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory | awk '{print $2}')
-    BASE="$USER_HOME/Library/Application Support/DirectRoute3"
-    AGENT_DIR="$USER_HOME/Library/LaunchAgents"
-    AGENT="$AGENT_DIR/co.directroute.v3.plist"
-    LABEL="co.directroute.v3"
-    DOMAIN="gui/$USER_UID"
+find_free_sys_id() {
+    local used
+    used=$(
+        {
+            dscl . -list /Users UniqueID 2>/dev/null | awk '{print $2}'
+            dscl . -list /Groups PrimaryGroupID 2>/dev/null | awk '{print $2}'
+        } | sort -n -u
+    )
+    local id
+    for ((id = 250; id <= 499; id++)); do
+        if ! printf '%s\n' "$used" | grep -qx "$id"; then
+            echo "$id"
+            return 0
+        fi
+    done
+    for ((id = 200; id < 250; id++)); do
+        if ! printf '%s\n' "$used" | grep -qx "$id"; then
+            echo "$id"
+            return 0
+        fi
+    done
+    return 1
+}
 
-    mkdir -p "$BASE" "$AGENT_DIR"
-    chown "$CONSOLE_USER" "$BASE" "$AGENT_DIR"
-    chmod 700 "$BASE"
-
-    if [[ ! -e "$BASE/policy.tsv" ]]; then
-        printf 'version\t1\nactive\t0\ndefault\tsystem\ninterface\t\ndns\t\ngateway\t\nupstream\t10808\n' > "$BASE/policy.tsv"
-        chown "$CONSOLE_USER" "$BASE/policy.tsv"
-        chmod 600 "$BASE/policy.tsv"
-    fi
-
-    cat > "$AGENT" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>Label</key><string>$LABEL</string><key>ProgramArguments</key><array><string>$DEST/Contents/Resources/engine</string><string>$BASE/policy.tsv</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer><key>ProcessType</key><string>Background</string></dict></plist>
-PLIST
-    chown "$CONSOLE_USER" "$AGENT"
-    chmod 600 "$AGENT"
-
-    if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-        launchctl bootout "$DOMAIN/$LABEL"
-    fi
-    launchctl bootstrap "$DOMAIN" "$AGENT"
+if ! dscl . -read "/Groups/$DIRECT_USER" >/dev/null 2>&1; then
+    gid=$(find_free_sys_id)
+    dscl . -create "/Groups/$DIRECT_USER"
+    dscl . -create "/Groups/$DIRECT_USER" PrimaryGroupID "$gid"
+    dscl . -create "/Groups/$DIRECT_USER" RealName "$DIRECT_REALNAME"
+    dscl . -create "/Groups/$DIRECT_USER" Password "*"
 fi
-exit 0
+
+gid=$(dscl . -read "/Groups/$DIRECT_USER" PrimaryGroupID | awk '{print $2}')
+
+if ! dscl . -read "/Users/$DIRECT_USER" >/dev/null 2>&1; then
+    used_uids=$(dscl . -list /Users UniqueID 2>/dev/null | awk '{print $2}')
+    if ! printf '%s\n' "$used_uids" | grep -qx "$gid"; then
+        uid="$gid"
+    else
+        uid=$(find_free_sys_id)
+    fi
+    dscl . -create "/Users/$DIRECT_USER"
+    dscl . -create "/Users/$DIRECT_USER" UniqueID "$uid"
+    dscl . -create "/Users/$DIRECT_USER" PrimaryGroupID "$gid"
+    dscl . -create "/Users/$DIRECT_USER" UserShell /usr/bin/false
+    dscl . -create "/Users/$DIRECT_USER" NFSHomeDirectory /var/empty
+    dscl . -create "/Users/$DIRECT_USER" RealName "$DIRECT_REALNAME"
+    dscl . -create "/Users/$DIRECT_USER" Password "*"
+    dscl . -create "/Users/$DIRECT_USER" IsHidden 1
+else
+    dscl . -create "/Users/$DIRECT_USER" UserShell /usr/bin/false
+    dscl . -create "/Users/$DIRECT_USER" NFSHomeDirectory /var/empty
+    dscl . -create "/Users/$DIRECT_USER" IsHidden 1
+fi
+
+ensure_sys_dir() {
+    local dir="$1"
+    if [[ -L "$dir" ]]; then
+        rm -f "$dir"
+    fi
+    mkdir -p "$dir"
+    chown root:wheel "$dir"
+    chmod 0755 "$dir"
+}
+
+ensure_sys_dir "/var/run/co.directroute"
+ensure_sys_dir "/var/log/co.directroute"
+
+chown -R root:wheel "/Applications/DirectRoute.app"
+chmod 0755 "/Applications/DirectRoute.app"
+
+chown root:wheel "/Library/PrivilegedHelperTools/co.directroute.daemon"
+chmod 0755 "/Library/PrivilegedHelperTools/co.directroute.daemon"
+
+chown root:wheel "/Library/PrivilegedHelperTools/direct-egress"
+chmod 0755 "/Library/PrivilegedHelperTools/direct-egress"
+
+chown root:wheel "/Library/LaunchDaemons/co.directroute.daemon.plist"
+chmod 0644 "/Library/LaunchDaemons/co.directroute.daemon.plist"
+
+xattr -d com.apple.quarantine "/Applications/DirectRoute.app" >/dev/null 2>&1 || true
+
+# Wait for any prior daemon instance or launchd teardown to complete before bootstrapping.
+if launchctl print system/co.directroute.daemon >/dev/null 2>&1; then
+    launchctl bootout system/co.directroute.daemon >/dev/null 2>&1 || true
+fi
+for _ in $(seq 1 16); do
+    if ! launchctl print system/co.directroute.daemon >/dev/null 2>&1 \
+        && ! pgrep -f '/Library/PrivilegedHelperTools/co\.directroute\.daemon' >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.5
+done
+
+launchctl enable system/co.directroute.daemon >/dev/null 2>&1 || true
+
+bootstrapped=0
+last_err=""
+for _ in $(seq 1 12); do
+    if last_err=$(launchctl bootstrap system /Library/LaunchDaemons/co.directroute.daemon.plist 2>&1); then
+        bootstrapped=1
+        break
+    fi
+    if launchctl print system/co.directroute.daemon >/dev/null 2>&1; then
+        bootstrapped=1
+        break
+    fi
+    sleep 1
+done
+
+if [[ "$bootstrapped" -ne 1 ]]; then
+    echo "Failed to bootstrap co.directroute.daemon: $last_err" >&2
+    exit 1
+fi

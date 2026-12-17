@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+[[ "${3:-}" == "/" ]] || exit 1
+
+# Gracefully quit running DirectRoute app so bundle replacement is clean.
+if pgrep -x DirectRoute >/dev/null 2>&1; then
+    pkill -TERM -x DirectRoute >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6; do
+        pgrep -x DirectRoute >/dev/null 2>&1 || break
+        sleep 0.5
+    done
+    if pgrep -x DirectRoute >/dev/null 2>&1; then
+        echo "Warning: DirectRoute is still running; please quit and relaunch it after installation." >&2
+    fi
+fi
+
+# Unload active LaunchDaemon if present and wait for launchd teardown before replacing binaries.
+if launchctl print system/co.directroute.daemon >/dev/null 2>&1; then
+    launchctl bootout system/co.directroute.daemon >/dev/null 2>&1 || true
+fi
+
+for _ in $(seq 1 24); do
+    if ! launchctl print system/co.directroute.daemon >/dev/null 2>&1 \
+        && ! pgrep -f '/Library/PrivilegedHelperTools/co\.directroute\.daemon' >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.5
+done
+
+# Symlink-safe cleanup of legacy route-helper without editing home files as root.
+legacy='/Library/Application Support/DirectRoute3'
+[[ ! -L "$legacy" ]] || exit 1
+if [[ -d "$legacy" ]]; then
+    [[ $(stat -f %u "$legacy") == 0 ]] || exit 1
+    rm -f "$legacy/route-helper"
+fi

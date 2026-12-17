@@ -1,50 +1,75 @@
-# DirectRoute-Intel
+# DirectRoute نسخهٔ ۱٫۰٫۰ برای مک اینتل (macOS 12+)
 
-[English](README.md)
+[English](README.md) · [گزارش بررسی فنی](AUDIT-fa.md) · [صفحهٔ انتشار](https://github.com/ar-sam/DirectRoute-Intel/releases/latest)
 
-**DirectRoute-Intel** یک ابزار سبک، امن و کم‌مصرف برای جداسازی ترافیک (Split-Tunneling) روی مک‌های اینتل (macOS 12+) است. این برنامه تنها دامنه‌ها، زیردامنه‌ها و IPهای انتخابی شما را مستقیماً از طریق رابط فیزیکی شبکه (`enX`) عبور می‌دهد و بقیه ترافیک و برنامه‌ها را به‌طور کامل داخل تونل VPN نگه می‌دارد.
+DirectRoute یک سامانهٔ بومی تفکیک ترافیک (Split-Tunneling) برای مک اینتل (`x86_64`، macOS 12.0 به بالا) است تا وب‌سایت‌ها و سرویس‌های انتخابی شما (مانند بانک‌ها، درگاه‌های پرداخت، سامانه‌های دولتی و سایت‌های داخلی) بدون نیاز به قطع VPN، به‌صورت خام از اینترنت اصلی عبور کنند و سایر ترافیک TCP، ‏UDP، ‏DNS، ‏QUIC و WebRTC به‌صورت امن داخل VPN فعال باقی بماند.
 
----
+## ویژگی‌های کلیدی نسخهٔ ۱٫۰٫۰
 
-## ویژگی‌های کلیدی
+- **تطبیق هوشمند دامنه و زیردامنه‌ها (نوع پیش‌فرض `domain`):** با وارد کردن نام دامنه (`myip.com`) یا پیست کردن هر نشانی کامل اینترنتی (`https://www.example.com/path?x=1`)، پیشوند `www.` و مسیر/پارامترها به‌طور خودکار مدیریت شده و **هم دامنهٔ اصلی و هم تمام زیردامنه‌های آن** مستقیم می‌شوند. همچنان امکان انتخاب حالت «فقط همین نام دقیق» (`=host` یا کلید درون برنامه)، زیردامنهٔ خالص (`*.`)، آدرس IP، ‏CIDR و قوانین مسدودسازی یا اجبار به VPN وجود دارد (`block` > `exact` > `domain`/`wildcard` > `ip`/`cidr` > پیش‌فرض `vpn` یا `block`).
+- **بدون وابستگی به ترتیب روشن کردن:** فرقی ندارد ابتدا VPN را متصل کنید و سپس DirectRoute را روشن کنید، یا ابتدا DirectRoute را روشن بگذارید (`ArmedWaitingForVPN`) و بعداً VPN را وصل کنید. پایشگر رویدادمحور `PF_ROUTE` و `SCDynamicStore` پس از تثبیت تونل به‌طور خودکار تفکیک را فعال و هنگام قطع VPN مسیرهای جذب را فوراً آزاد می‌کند.
+- **عدم اختلال در سایر برنامه‌ها و نشست‌های باز:**
+  - مسیرهای `-ifscope` سیستم (متعلق به `configd`) هنگام فعال‌سازی و غیرفعال‌سازی دست‌نخورده باقی می‌مانند.
+  - پردازش‌های دیمن VPN و پراکسی (`Tunnel`، `openvpn`، `ovpnagent`، `amneziawg-go`، `wireguard-go`، `xray`، `sing-box`، `clash`، `mihomo`، `racoon`، `nesessionmanager`) در هر دو حالت TUN و Proxy شناسایی و مستثنا می‌شوند.
+  - اتصال‌های بازِ سایر برنامه‌ها (`AntiGravity`، `SSH`، دانلودها و سوکت‌های بیرونی VPN) بدون ریست‌شدن و بدون تغییر از طریق `SOCK_RAW` (`IP_HDRINCL` + `IP_BOUND_IF`) عبور می‌کنند.
+  - برای اینکه تب‌های از پیش باز مرورگرها (`Chrome`، `Safari`، `WebKit`، `Firefox`، `Brave`، `Arc`، `Edge`، `Opera`) بدون نیاز به بستن مرورگر به مسیر جدید بروند، تنها سوکت‌های HTTP/HTTPS (`80`/`443`) منطبق با IPهای مستقیم به‌همراه تخلیهٔ جریان‌های تغییریافته هنگام ویرایش زنده و پاک‌سازی کش DNS بازنشانی می‌شوند.
+- **Fake-IP یکپارچه، DNS سریع فیزیکی و مقابلهٔ سختگیرانه با مسمومیت DNS:**
+  - هر دو مسیر `direct` و `vpn` پاسخ `Fake-IP` (`TTL=1s`) دریافت می‌کنند و پرس‌وجوهای `AAAA` (در نبود IPv6 فیزیکی) و `HTTPS` (نوع ۶۵ / `ech`) سرکوب می‌شوند تا ECH مرورگر نتواند سایت‌های مستقیم را دوباره به VPN برگرداند.
+  - تفکیک نام برای مقصدهای مستقیم از Circuit Breaker موازی DoH/DoT (`200ms` هد-استارت و خنک‌سازی `120s` در صورت انسداد) همراه با fallback سریع به DNS فیزیکی (`UDP/53`) و کش داخلی (`30s–300s`) استفاده می‌کند.
+  - پاسخ‌های جعلی فیلترینگ/مسموم‌شدهٔ ISP (مانند `10.10.34.x` یا رنج‌های خصوصی) با `ErrDNSSinkholed` رد و در رابط کاربری هشدار داده می‌شوند و هرگز مخفیانه به VPN برنمی‌گردند.
+- **راه‌اندازی در لاگین، روشن‌شدن خودکار و خروج امن:**
+  - **اجرای خودکار در لاگین (`Launch at Login`):** مدیریت `~/Library/LaunchAgents/co.directroute.ui.plist` با آرگومان `--launched-at-login` برای اجرای بی‌صدا در نوار منو (سازگار با macOS 12–26 و بدون حساسیت به تغییر `CDHash`).
+  - **فعال‌سازی خودکار هنگام اجرا/لاگین (`Auto-Enable on Launch`):** گزینهٔ مستقل برای روشن‌شدن خودکار DirectRoute هم‌زمان با اجرای برنامه (در صورت نبود VPN در وضعیت آمادهٔ انتظار می‌ماند).
+  - **خاموش‌سازی امن هنگام خروج (`Quit`):** بستن کامل برنامه، تفکیک مسیر را حداکثر ظرف ۲ ثانیه به‌صورت خودکار خاموش می‌کند تا هیچ مسیریابی پنهانی بدون آیکون نوار منو باقی نماند.
 
-- **مسیریابی بدون نشت IP با `-ifscope`:** در سطح هسته از route محدود به رابط (`route -n add -host <ip> -ifscope <iface> <gateway>`) به‌همراه `IP_BOUND_IF` / `IPV6_BOUND_IF` استفاده می‌کند. به این ترتیب حتی اگر یک سایت مستثنی روی IP مشترک CDN (مثل کلودفلر) باشد، سایر سایت‌های روی آن IP همچنان از VPN عبور می‌کنند.
-- **بسته نصب استاندارد مک (`.pkg`):** بدون نیاز به اجرای دستورات ترمینال، مستقیماً در `/Applications/DirectRoute.app` نصب می‌شود.
-- **بدون درخواست مکرر رمز ادمین:** هنگام نصب `.pkg`، اسکریپت `packaging/postinstall` ابزار کمکی `/Library/Application Support/DirectRoute3/route-helper` را با دسترسی `root:wheel` (`04755`) نصب می‌کند تا پس از آن، روشن و خاموش کردن برنامه هیچ رمز ادمینی نپرسد.
-- **بسیار سبک و بهینه:**
-  - موتور `engine` به‌صورت `LaunchAgent` کاربر روی `127.0.0.1:18764` (SOCKS5 + PAC) اجرا می‌شود.
-  - ابزار `route-helper` فقط در لحظه تغییر وضعیت اجرا شده و بلافاصله بسته می‌شود (**۰ کیلوبایت مصرف رم در حالت بیکار**).
-  - لاگ خطای چرخشی در مسیر `~/Library/Logs/DirectRoute3/directroute.log` با سقف کل **۲۵۶ کیلوبایت** (`128 KB` فایل فعال + `128 KB` فایل پشتیبان `.1` با دسترسی `0600`).
-- **سخت‌سازی امنیتی:**
-  - بررسی هدر `Host: 127.0.0.1:18764` و افزودن `X-Content-Type-Options: nosniff` روی `/proxy.pac` برای جلوگیری از نشت لیست دامنه‌ها (XSSI).
-  - اعتبارسنجی دقیق IPهای عمومی (`public_v4`)، رابط‌های `en[0-9]+` و اجرای ایزوله با `execve` در `route-helper`.
-  - پشتیبانی از DNS روی UDP/53 و TCP/53 بایندشده به رابط فیزیکی همراه با fallback سیستم.
+## معماری نسخهٔ ۱٫۰٫۰
 
----
+در نسخهٔ ۱٫۰٫۰، درگاه PAC/SOCKS5 قدیمی (`engine.c`) به‌طور کامل حذف شده و معماری سه‌جزئی زیر جایگزین آن شده است:
 
-## راهنمای نصب و استفاده
+- **`DirectRoute.app`** (`/Applications/DirectRoute.app` با شناسهٔ `co.directroute.v3`): رابط کاربری بومی SwiftUI و AppKit بدون دسترسی `root` (`source/*.swift`). تنظیمات را در `~/Library/Application Support/DirectRoute3/settings.json` (اسکیمای نسخهٔ ۳ با مهاجرت خودکار از ۰٫۶٫۰/۱/۲ و تبدیل هوشمند قوانین به `domain`) ذخیره می‌کند و از طریق سوکت `/var/run/co.directroute/control.sock` (NDJSON، سقف فریم ۱ مگابایت) به سرویس پس‌زمینه متصل می‌شود. دارای ابزار `EgressVerifier` و پشتیبانی کامل از چیدمان دوزبانهٔ RTL/LTR است.
+- **`co.directroute.daemon`** (`/Library/PrivilegedHelperTools/co.directroute.daemon`، نوشته شده با Go و پشتهٔ gVisor): تحت مدیریت `launchd` (`/Library/LaunchDaemons/co.directroute.daemon.plist`). کلاینت رابط کاربری را با `LOCAL_PEERTOKEN` + `csops_audittoken` (`CS_VALID | CS_RUNTIME`، `!CS_DEBUGGED`، EUID کاربر فعال یا `root`، و تطابق ۲۰ بایتی `main.pinnedAppCDHash`) احراز می‌کند و در نبود `CDHash` معتبر fail-closed متوقف می‌شود. رابط `utun*` (`MTU 1400`)، مسیرهای چهارربعی (`0/2..192/2` و `::/2..c000::/2`)، زیرشبکهٔ Fake-IP غیرمتداخل، DNS فانی `SCDynamicStore`، هماهنگی با انکر PF (`dr_bypass`) و پاک‌سازی بازمانده‌ها (`StartupOrphanSweep` / `--cleanup`) را مدیریت می‌کند.
+- **`direct-egress`** (`/Library/PrivilegedHelperTools/direct-egress`، زبان C11): زیرپردازشی است که با کاربر غیرممتاز `_directroute_direct` اجرا می‌شود، سوکت‌های TCP/UDP/ICMP مقید به رابط فیزیکی (`IP_BOUND_IF` / `IPV6_BOUND_IF`) می‌سازد و توصیف‌گرها را از طریق `SCM_RIGHTS` برمی‌گرداند.
 
-1. فایل **`DirectRoute-0.4.0.pkg`** را از بخش [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases) دانلود کنید.
-2. روی فایل `.pkg` دابل‌کلیک کرده و مراحل نصب استاندارد مک را تکمیل کنید (تنها یک‌بار رمز ادمین را وارد می‌کنید).
-3. برنامه **DirectRoute** را از پوشه `/Applications` باز کنید، دامنه‌های مورد نظر (مانند `example.com` یا `*.example.com`) را اضافه کنید و دکمه **روشن کردن** را بزنید.
+## VPNهای پشتیبانی‌شده
 
-> **نکته مرورگرها:** مرورگرهای Safari، Chrome و مبتنی بر Chromium به‌صورت خودکار از تنظیمات PAC سیستم پیروی می‌کنند. در Firefox مطمئن شوید گزینه **Use system proxy settings** در بخش Network Settings فعال است.
+- **Happ** (هر دو حالت TUN با پرهیز از تداخل `198.18.0.0/15` و Proxy روی `10808`/`10820`)
+- **OpenVPN Connect** (`utun*`)
+- **AmneziaVPN** (`utun*` و سازگاری با انکر PF در حالت Kill-Switch)
+- **WireGuard**، **IKEv2** (`ipsec*`) و سایر تونل‌ها و پراکسی‌های محلی (`10809`، `7890`)
 
----
+> [!NOTE]
+> در صورت فعال بودن فایروال‌هایی مانند `Little Snitch`، در راهنمای داخل برنامه دسترسی خروجی را برای `direct-egress` و `co.directroute.daemon` مجاز کنید.
 
-## ساخت بسته نصب از سورس
+## نصب و نکتهٔ Gatekeeper در macOS 15 تا 26
 
-روی macOS 12+ (اینتل) با داشتن Command Line Tools (`clang` و `swiftc`):
+مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بستهٔ `DirectRoute-1.0.0.pkg` دریافت می‌شود و استفادهٔ روزمره نیاز به رمز عبور ندارد.
 
-```bash
-./build-pkg.sh
-```
+1. مقدار `SHA-256` بستهٔ `DirectRoute-1.0.0.pkg` را بررسی کنید:
+   ```text
+   43525019d9b8d42112970c0094b36ea52791caf868e8193d6e0436700760da38
+   ```
+2. به دلیل استفاده از امضای محلی (`codesign --sign - --options runtime`) و نبود Notarization اپل، در **macOS 15 تا 26** ممکن است Gatekeeper اجرای مستقیم فایل دانلودشده را مسدود کند. برای نصب مطمئن، قرنطینه را حذف و از ترمینال نصب کنید (یا در **System Settings → Privacy & Security** گزینهٔ **Open Anyway** را بزنید):
+   ```sh
+   xattr -d com.apple.quarantine DirectRoute-1.0.0.pkg
+   sudo installer -pkg DirectRoute-1.0.0.pkg -target /
+   open /Applications/DirectRoute.app
+   ```
+3. برای حذف کامل، از دکمهٔ **حذف برنامه** در خود اپ یا اجرای `./Uninstall.command` استفاده کنید.
 
-این اسکریپت فایل‌های `source/engine.c`، `source/route-helper.c` و `source/App.swift` را کامپایل و امضا کرده و فایل `DirectRoute-0.4.0.pkg` را می‌سازد.
+## ساخت و آزمون
 
----
+- **ساخت بستهٔ نصبی:**
+  ```sh
+  ./build-pkg.sh
+  ```
+- **اجرای آزمون‌های خودکار (بدون نیاز به `root`):** شامل `go test -race`، آزمون مدل‌ها و مهاجرت Swift (`tests/test_swift_models.swift`)، بررسی نحو اسکریپت‌ها و تطابق `CDHash` بستهٔ `.pkg` (`tests/test_pkg_verify.py`):
+  ```sh
+  ./tests/run_all.sh
+  ```
+- **آزمون زندهٔ نشت با `tcpdump` و بازیابی کرش (نیازمند `sudo`):**
+  ```sh
+  sudo ./tests/verify_live_leaks.sh --modes "happ-tun happ-proxy openvpn amnezia"
+  ```
 
-## حذف کامل برنامه
-
-1. برنامه DirectRoute را باز کرده و روی **خاموش / بازیابی** کلیک کنید، سپس برنامه را ببندید (Quit).
-2. فایل `./Uninstall.command` را اجرا کنید.
+> [!IMPORTANT]
+> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار ساخت، واحد، `-race` و راستی‌آزمایی `.pkg` در `./tests/run_all.sh` با موفقیت پاس شده‌اند. آزمون‌های جامع `sudo`/`tcpdump` در `tests/verify_live_leaks.sh` نیازمند اجرای دستی با دسترسی `root` روی میزبان همراه با VPNهای فعال هستند.

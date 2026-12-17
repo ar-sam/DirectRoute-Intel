@@ -1,0 +1,73 @@
+#ifndef DR_DARWIN_SHIM_H
+#define DR_DARWIN_SHIM_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <sys/types.h>
+
+#define DR_CDHASH_LEN 20
+
+#define DR_POWER_WILL_SLEEP 1
+#define DR_POWER_DID_WAKE 2
+
+typedef struct dr_proc_info {
+  int32_t pid;
+  char proc_name[64];
+  char proc_path[512];
+} dr_proc_info_t;
+
+typedef struct dr_peer_info {
+  int32_t ok;
+  int32_t err_no;
+  int32_t cs_status_err;
+  int32_t cdhash_err;
+  pid_t pid;
+  uid_t euid;
+  uint32_t cs_flags;
+  uint8_t cdhash[DR_CDHASH_LEN];
+  uint32_t cs_valid_mask;
+  uint32_t cs_runtime_mask;
+  uint32_t cs_debugged_mask;
+} dr_peer_info_t;
+
+typedef struct dr_sock_endpoint {
+  int32_t pid;
+  uint8_t family; /* AF_INET=2, AF_INET6=30 */
+  uint8_t proto;  /* IPPROTO_TCP=6, IPPROTO_UDP=17 */
+  uint16_t local_port;
+  uint16_t remote_port;
+  uint8_t is_listen;
+  uint8_t reserved;
+  uint8_t remote_addr[16];
+  char proc_name[64];
+} dr_sock_endpoint_t;
+
+/* Peer verification via LOCAL_PEERTOKEN + csops_audittoken */
+dr_peer_info_t dr_inspect_peer_fd(int fd);
+int32_t dr_get_console_uid(uid_t *out_uid);
+
+/* Power management */
+int32_t dr_power_start(void);
+void dr_power_stop(void);
+
+/* SCDynamicStore network config watcher */
+int32_t dr_netwatch_start(void);
+void dr_netwatch_stop(void);
+
+/* Process & socket inspection via proc_pidinfo */
+int32_t dr_scan_sockets(dr_sock_endpoint_t *out, int32_t max_out, int32_t *out_count);
+int32_t dr_list_processes(dr_proc_info_t *out, int32_t max_out, int32_t *out_count);
+int32_t dr_find_process_by_name_substr(const char *substr);
+
+/* Ephemeral SCDynamicStore DNS management */
+int32_t dr_dns_set_ephemeral(const char *key, const char *dns_ip);
+int32_t dr_dns_clear_ephemeral(const char *key);
+int32_t dr_dns_get_interface_servers(const char *ifname, char *out_buf, size_t out_len);
+
+/* utun creation (returns fd >= 0, writes ifname e.g. utun7) */
+int32_t dr_open_utun(char *out_ifname, size_t out_len);
+
+/* Utility: get interface index & MTU */
+int32_t dr_set_iface_mtu(const char *ifname, int32_t mtu);
+
+#endif /* DR_DARWIN_SHIM_H */

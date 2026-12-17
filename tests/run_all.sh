@@ -1,0 +1,46 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+ROOT="$(cd "$(/usr/bin/dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+echo "==> [1/4] Syntax-checking shell scripts"
+for sh in \
+    "$ROOT/build-pkg.sh" \
+    "$ROOT/Uninstall.command" \
+    "$ROOT/packaging/preinstall" \
+    "$ROOT/packaging/postinstall" \
+    "$ROOT/tests/run_all.sh" \
+    "$ROOT/tests/verify_live_leaks.sh"; do
+    bash -n "$sh"
+    echo "  ok: ${sh#$ROOT/}"
+done
+
+echo "==> [2/4] Running Go daemon unit & race tests"
+(
+    cd "$ROOT/daemon"
+    GOTOOLCHAIN=local CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=12.0 go test -race -count=1 ./...
+)
+
+echo "==> [3/4] Running Swift UI model & migration tests"
+TMP_SWIFT_BIN=$(mktemp "${TMPDIR:-/tmp}/dr-swift-tests.XXXXXX")
+trap 'rm -f "$TMP_SWIFT_BIN"' EXIT
+SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+xcrun --sdk macosx swiftc \
+    -target x86_64-apple-macos12.0 \
+    -sdk "$SDK_PATH" \
+    -O \
+    -warnings-as-errors \
+    -parse-as-library \
+    "$ROOT/source/Models.swift" \
+    "$ROOT/source/Localization.swift" \
+    "$ROOT/source/DaemonClient.swift" \
+    "$ROOT/tests/test_swift_models.swift" \
+    -o "$TMP_SWIFT_BIN"
+"$TMP_SWIFT_BIN"
+
+echo "==> [4/4] Verifying DirectRoute-1.0.0.pkg (CDHash, codesign, otool -L, plutil)"
+PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/tests/test_pkg_verify.py"
+
+echo "ALL_AUTOMATED_CHECKS_PASS"

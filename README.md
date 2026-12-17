@@ -1,62 +1,75 @@
-# DirectRoute-Intel
+# DirectRoute 1.0.0 for Intel macOS 12+
 
-[فارسی (Persian)](README-fa.md)
+[فارسی](README-fa.md) · [Technical Audit (FA)](AUDIT-fa.md) · [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases/latest)
 
-**DirectRoute-Intel** is a lightweight, security-hardened split-tunneling utility for Intel macOS (12+). It routes only explicitly selected domains, subdomains, and IP ranges directly over your physical network interface (`enX`) while keeping all other traffic inside your active VPN tunnel.
+DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling utility built so selected websites and services (such as Iranian banking portals, government services, and local platforms) bypass your VPN directly over your physical connection, while all other TCP, UDP, DNS, QUIC, and WebRTC traffic remains protected inside your active VPN.
 
----
+## Key Capabilities (v1.0.0)
 
-## Key Features
+- **Smart Domain & URL Matching (Default `domain` Rule):** Pasting a bare domain (`myip.com`) or full URL (`https://www.example.com/path?x=1`) defaults to matching both the apex domain and all subdomains (`example.com` + `*.example.com`). Explicit `=host` (or *Exact host only*), `*.subdomain`, `IP`, `CIDR`, and `block` / `vpn` overrides remain supported with strict precedence (`block` > `exact` > `domain`/`wildcard` > `ip`/`cidr` > default `vpn` or `block`).
+- **Order-Independent Operation:** Start your VPN first and then DirectRoute—or enable DirectRoute first (`ArmedWaitingForVPN` standby) and connect your VPN later. An event-driven `PF_ROUTE` + `SCDynamicStore` watcher settles new tunnels cleanly before arming and flushes capture routes immediately on VPN drop.
+- **Zero-Disruption Isolation for Unrelated Apps:**
+  - Pre-existing OS `-ifscope` routes (`configd`) are preserved on enable and disable.
+  - Active VPN/proxy daemon PIDs (`Tunnel`, `openvpn`, `ovpnagent`, `amneziawg-go`, `wireguard-go`, `xray`, `sing-box`, `clash`, `mihomo`, `racoon`, `nesessionmanager`) are exempt in both TUN and Proxy modes.
+  - Unrelated established connections (IDEs, SSH, terminals, downloads, and VPN outer tunnels) pass through unmodified via Darwin `SOCK_RAW` (`IP_HDRINCL` + `IP_BOUND_IF`)—never reset.
+  - Existing browser tabs (`Chrome`, `Safari`, `WebKit`, `Firefox`, `Brave`, `Arc`, `Edge`, `Opera`) matching Direct rules are reset surgically on ports `80`/`443` alongside live rule-change flow eviction and DNS cache flushing, so open tabs switch without restarting the browser.
+- **Unified Fake-IP, Fast DNS & Strict Anti-Poisoning:**
+  - Both `direct` and `vpn` lookups receive collision-avoiding `Fake-IP` (`TTL=1s`) responses while suppressing `AAAA` (when physical IPv6 is absent) and `HTTPS` (Type 65) `ech` negotiation so TLS ECH cannot force Direct sites back through the VPN.
+  - Direct upstream resolution uses a hedged DoH/DoT circuit breaker (`200ms` head-start, `120s` cooldown when blocked) with physical `UDP/53` fallback and an internal `A` cache (`30s–300s`).
+  - Sinkholed/bogon ISP DNS answers (e.g., `10.10.34.x`, RFC 1918, `100.64.0.0/10`) are rejected (`ErrDNSSinkholed`), never cached, and surfaced in the UI without silently falling back to the VPN.
+- **Startup, Login & Safe Quit Controls:**
+  - **Launch at Login:** Optional per-user `~/Library/LaunchAgents/co.directroute.ui.plist` (`--launched-at-login` starts quietly in the menu bar, compatible with macOS 12–26 and ad-hoc signing).
+  - **Auto-Enable on Launch:** Independent toggle to automatically arm DirectRoute on app launch/login (waiting cleanly for a VPN if none is active yet).
+  - **Safe Quit:** Quitting `DirectRoute.app` automatically disarms splitting (`<= 2s` bounded teardown) so no background routing stays active without the menu bar icon.
 
-- **Zero-Leak Interface-Scoped Routing (`-ifscope`):** Uses macOS interface-scoped host routes (`route -n add -host <ip> -ifscope <iface> <gateway>`) combined with `IP_BOUND_IF` / `IPV6_BOUND_IF` in `source/engine.c`. Other applications and unrelated domains sharing the same CDN IP remain routed through the VPN.
-- **Standard macOS Installer (`.pkg`):** Installs cleanly into `/Applications/DirectRoute.app` with no terminal steps required.
-- **Zero Repeated Admin Prompts:** During `.pkg` installation, `packaging/postinstall` installs `/Library/Application Support/DirectRoute3/route-helper` (`root:wheel`, `04755`), allowing `App.swift` and `engine.c` to manage `-ifscope` routes and system PAC settings without repeated password dialogs.
-- **Lightweight & Low Footprint:**
-  - `engine` runs as a per-user `LaunchAgent` (`co.directroute.v3`) listening on `127.0.0.1:18764` (SOCKS5 + PAC).
-  - `route-helper` runs on demand and exits immediately (**0 KB idle RAM**).
-  - Rotating error logs at `~/Library/Logs/DirectRoute3/directroute.log` capped at 256 KB (`128 KB` active + `128 KB` `.1` backup, mode `0600`, `O_NOFOLLOW`).
-- **Security Hardening:**
-  - Strict `Host: 127.0.0.1:18764` check and `X-Content-Type-Options: nosniff` on `/proxy.pac` to prevent XSSI exclusion-list leaks.
-  - `route-helper` validates public IPv4 targets (`public_v4`), `en[0-9]+` interfaces, and sanitized `execve` environments.
-  - UDP/53 + TCP/53 interface-bound DNS resolution (`dnsquery`) with `getaddrinfo()` fallback.
+## Architecture (v1.0.0)
 
----
+DirectRoute v1.0.0 replaces the legacy v0.6.0 PAC/SOCKS5 gateway (`engine.c`) with a three-part privilege-separated design:
 
-## Installation
+- **`DirectRoute.app`** (`/Applications/DirectRoute.app`, bundle ID `co.directroute.v3`): Unprivileged SwiftUI + AppKit app (`source/*.swift`). Stores settings in `~/Library/Application Support/DirectRoute3/settings.json` (schema v3, automatically migrating v0.6.0/v1/v2 rules) and communicates over `/var/run/co.directroute/control.sock` (NDJSON, `1 MiB` max frame). Includes an in-process `EgressVerifier` and bilingual RTL/LTR UI.
+- **`co.directroute.daemon`** (`/Library/PrivilegedHelperTools/co.directroute.daemon`, Go + gVisor userspace netstack): Managed by `launchd` (`/Library/LaunchDaemons/co.directroute.daemon.plist`). Authenticates IPC clients via `LOCAL_PEERTOKEN` + `csops_audittoken` (`CS_VALID | CS_RUNTIME`, `!CS_DEBUGGED`, EUID `0` or active console UID, and build-time pinned 20-byte `main.pinnedAppCDHash`, failing closed if unpinned). Configures a `utun*` interface (`MTU 1400`), quadrant capture routes (`0/2..192/2`, `::/2..c000::/2`), a non-colliding Fake-IP `/16` subnet, ephemeral `SCDynamicStore` DNS, `pf` anchor `dr_bypass` coordination on verified `pf` `EPERM`, and startup orphan cleanup (`StartupOrphanSweep` / `--cleanup`).
+- **`direct-egress`** (`/Library/PrivilegedHelperTools/direct-egress`, C11): Spawned under the unprivileged `_directroute_direct` system user created during installation. Opens physical-interface-bound (`IP_BOUND_IF` / `IPV6_BOUND_IF`) TCP/UDP/ICMP sockets and passes descriptors back over `SCM_RIGHTS`.
 
-1. Download **`DirectRoute-0.4.0.pkg`** from [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases).
-2. Double-click the `.pkg` file and complete the standard macOS Installer (prompts once for your administrator password).
-3. Open **DirectRoute** from `/Applications/DirectRoute.app`, add your destination domains (e.g. `example.com` or `*.example.com`), and click **Turn on**.
+## Supported VPNs
 
-> **Browser Note:** Safari, Chrome, and Chromium-based browsers follow macOS System PAC automatically. In Firefox, ensure **Settings → Network Settings → Use system proxy settings** is enabled.
+- **Happ** (TUN Fake-IP `198.18.0.0/15` collision avoidance and Proxy mode `10808`/`10820`)
+- **OpenVPN Connect** (`utun*`)
+- **AmneziaVPN** (`utun*` and `pf` kill-switch anchor compatibility)
+- **WireGuard**, **IKEv2** (`ipsec*`), and standard `utun*`/`ppp*`/proxy VPNs (`10809`, `7890`)
 
----
+> [!NOTE]
+> If a third-party firewall such as Little Snitch is active, allow `direct-egress` and `co.directroute.daemon` when prompted (guided in the app's Compatibility section).
 
-## Building from Source
+## Installation & macOS 15–26 Gatekeeper Note
 
-Requires Apple Command Line Tools (`clang` and `swiftc`) on Intel macOS 12+:
+DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.0.0.pkg`. Daily toggling, rule edits, login startup, and VPN switches require no password prompt.
 
-```bash
-./build-pkg.sh
-```
+1. Verify the SHA-256 checksum of `DirectRoute-1.0.0.pkg`:
+   ```text
+   43525019d9b8d42112970c0094b36ea52791caf868e8193d6e0436700760da38
+   ```
+2. Because binaries are ad-hoc signed (`codesign --sign - --options runtime`) and the `.pkg` is not Apple-notarized, Gatekeeper on **macOS 15–26** may block double-clicking a downloaded `.pkg`. Install from Terminal after clearing quarantine (or use **System Settings → Privacy & Security → Open Anyway**):
+   ```sh
+   xattr -d com.apple.quarantine DirectRoute-1.0.0.pkg
+   sudo installer -pkg DirectRoute-1.0.0.pkg -target /
+   open /Applications/DirectRoute.app
+   ```
+3. To remove DirectRoute completely, use the in-app **Uninstall** button or run `./Uninstall.command`.
 
-This compiles `source/engine.c`, `source/route-helper.c`, and `source/App.swift`, ad-hoc signs the bundle, and generates `DirectRoute-0.4.0.pkg`.
+## Build & Verification
 
----
+- **Build `.pkg` (Intel macOS 12+):**
+  ```sh
+  ./build-pkg.sh
+  ```
+- **Run Automated Build, Race, Swift Model & Package Checks:**
+  ```sh
+  ./tests/run_all.sh
+  ```
+- **Run Live Multi-VPN `tcpdump` & Crash-Recovery Suite (Requires `sudo`):**
+  ```sh
+  sudo ./tests/verify_live_leaks.sh --modes "happ-tun happ-proxy openvpn amnezia"
+  ```
 
-## Uninstallation
-
-1. Open DirectRoute and click **Off / restore**, then quit the app.
-2. Run `./Uninstall.command` from the project directory.
-
----
-
-## Project Structure
-
-- `source/App.swift` — SwiftUI menu bar & window app, `ProxyOwner`, `Store`, and route management
-- `source/engine.c` — Local SOCKS5 + PAC server (`127.0.0.1:18764`), DNS & `IP_BOUND_IF` connector
-- `source/route-helper.c` — Minimal `setuid` helper for `-ifscope` routes and `networksetup` PAC toggle
-- `packaging/postinstall` — `.pkg` installer post-install script
-- `build-pkg.sh` — Builds and packages `DirectRoute-0.4.0.pkg`
-- `Uninstall.command` — Clean uninstaller script
-- `tests/` — Unit tests for engine and PAC generation
+> [!IMPORTANT]
+> **Verification boundary:** Automated shell lint, Go `-race` tests across all 9 testable packages, Swift model/migration tests (`tests/test_swift_models.swift`), and `.pkg` `CDHash`/signature/`otool -L`/`plutil` verification (`tests/test_pkg_verify.py`) pass in `./tests/run_all.sh`. Live `sudo`/`tcpdump` capture tests in `tests/verify_live_leaks.sh` require interactive root execution on the target host alongside active VPN connections.

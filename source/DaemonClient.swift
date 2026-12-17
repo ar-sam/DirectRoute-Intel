@@ -1,0 +1,504 @@
+import Darwin
+import Foundation
+
+// MARK: - Daemon IPC Data Contracts
+
+enum ActiveVPNKind: String, Codable, Sendable {
+  case happTun = "happ_tun"
+  case happProxy = "happ_proxy"
+  case openvpn = "openvpn"
+  case amnezia = "amnezia"
+  case wireguard = "wireguard"
+  case ikev2 = "ikev2"
+  case other = "other"
+  case none = "none"
+
+  init(from decoder: Decoder) throws {
+    let raw = try decoder.singleValueContainer().decode(String.self).lowercased()
+    switch raw {
+    case "happ_tun", "happ tun": self = .happTun
+    case "happ_proxy", "happ proxy": self = .happProxy
+    case "openvpn", "openvpn connect": self = .openvpn
+    case "amnezia", "amneziavpn": self = .amnezia
+    case "wireguard": self = .wireguard
+    case "ikev2": self = .ikev2
+    case "none", "": self = .none
+    default: self = .other
+    }
+  }
+}
+
+struct ActiveVPNInfo: Codable, Equatable, Sendable {
+  var kind: ActiveVPNKind = .none
+  var name: String = ""
+  var interfaceName: String?
+  var proxyPort: Int?
+  var killSwitchActive: Bool = false
+  var hasIPv6: Bool = false
+
+  private enum CodingKeys: String, CodingKey {
+    case kind, name, proxyPort, killSwitchActive, hasIPv6
+    case interfaceName = "interface"
+  }
+
+  init(
+    kind: ActiveVPNKind = .none,
+    name: String = "",
+    interfaceName: String? = nil,
+    proxyPort: Int? = nil,
+    killSwitchActive: Bool = false,
+    hasIPv6: Bool = false
+  ) {
+    self.kind = kind
+    self.name = name
+    self.interfaceName = interfaceName
+    self.proxyPort = proxyPort
+    self.killSwitchActive = killSwitchActive
+    self.hasIPv6 = hasIPv6
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.kind = (try? c.decode(ActiveVPNKind.self, forKey: .kind)) ?? .none
+    self.name = (try? c.decode(String.self, forKey: .name)) ?? ""
+    self.interfaceName = try? c.decodeIfPresent(String.self, forKey: .interfaceName)
+    self.proxyPort = try? c.decodeIfPresent(Int.self, forKey: .proxyPort)
+    self.killSwitchActive = (try? c.decode(Bool.self, forKey: .killSwitchActive)) ?? false
+    self.hasIPv6 = (try? c.decode(Bool.self, forKey: .hasIPv6)) ?? false
+  }
+}
+
+enum DaemonState: String, Codable, Sendable {
+  case standby
+  case armed
+  case reconciling
+  case quiesced
+  case error
+
+  init(from decoder: Decoder) throws {
+    let raw = try decoder.singleValueContainer().decode(String.self).lowercased()
+    switch raw {
+    case "armed", "active": self = .armed
+    case "reconciling": self = .reconciling
+    case "quiesced": self = .quiesced
+    case "error": self = .error
+    default: self = .standby
+    }
+  }
+}
+
+struct DaemonStatus: Codable, Equatable, Sendable {
+  var state: DaemonState = .standby
+  var enabled: Bool = false
+  var activeVPN: ActiveVPNInfo = ActiveVPNInfo()
+  var physicalInterface: String?
+  var physicalGateway: String?
+  var utunName: String?
+  var fakeIPRange: String?
+  var ruleCount: Int = 0
+  var blockDoH: Bool = true
+  var strictUnlisted: Bool = false
+  var pfActive: Bool = false
+  var pfAnchorInstalled: Bool = false
+  var littleSnitchDetected: Bool = false
+  var lastError: String?
+  var daemonVersion: String?
+  var uptimeSeconds: Int?
+
+  private enum CodingKeys: String, CodingKey {
+    case state, enabled, activeVPN, physicalInterface, physicalGateway
+    case utunName, fakeIPRange, ruleCount, blockDoH, strictUnlisted
+    case pfActive, pfAnchorInstalled, littleSnitchDetected, lastError
+    case daemonVersion, uptimeSeconds
+  }
+
+  init() {}
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.state = (try? c.decode(DaemonState.self, forKey: .state)) ?? .standby
+    self.enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? false
+    self.activeVPN = (try? c.decode(ActiveVPNInfo.self, forKey: .activeVPN)) ?? ActiveVPNInfo()
+    self.physicalInterface = try? c.decodeIfPresent(String.self, forKey: .physicalInterface)
+    self.physicalGateway = try? c.decodeIfPresent(String.self, forKey: .physicalGateway)
+    self.utunName = try? c.decodeIfPresent(String.self, forKey: .utunName)
+    self.fakeIPRange = try? c.decodeIfPresent(String.self, forKey: .fakeIPRange)
+    self.ruleCount = (try? c.decode(Int.self, forKey: .ruleCount)) ?? 0
+    self.blockDoH = (try? c.decode(Bool.self, forKey: .blockDoH)) ?? true
+    self.strictUnlisted = (try? c.decode(Bool.self, forKey: .strictUnlisted)) ?? false
+    self.pfActive = (try? c.decode(Bool.self, forKey: .pfActive)) ?? false
+    self.pfAnchorInstalled = (try? c.decode(Bool.self, forKey: .pfAnchorInstalled)) ?? false
+    self.littleSnitchDetected = (try? c.decode(Bool.self, forKey: .littleSnitchDetected)) ?? false
+    self.lastError = try? c.decodeIfPresent(String.self, forKey: .lastError)
+    self.daemonVersion = try? c.decodeIfPresent(String.self, forKey: .daemonVersion)
+    self.uptimeSeconds = try? c.decodeIfPresent(Int.self, forKey: .uptimeSeconds)
+  }
+}
+
+struct DaemonLogEntry: Codable, Identifiable, Equatable, Sendable {
+  var id: String
+  var timestamp: String
+  var level: String
+  var component: String
+  var message: String
+
+  private enum CodingKeys: String, CodingKey {
+    case id, timestamp, level, component, message
+  }
+
+  init(
+    id: String = UUID().uuidString,
+    timestamp: String,
+    level: String,
+    component: String,
+    message: String
+  ) {
+    self.id = id
+    self.timestamp = timestamp
+    self.level = level
+    self.component = component
+    self.message = message
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.timestamp = (try? c.decode(String.self, forKey: .timestamp)) ?? ""
+    self.level = (try? c.decode(String.self, forKey: .level)) ?? "INFO"
+    self.component = (try? c.decode(String.self, forKey: .component)) ?? "daemon"
+    self.message = (try? c.decode(String.self, forKey: .message)) ?? ""
+    self.id =
+      (try? c.decode(String.self, forKey: .id))
+      ?? "\(timestamp)-\(level)-\(component)-\(message.hashValue)"
+  }
+}
+
+struct DaemonLogsResult: Codable, Sendable {
+  var entries: [DaemonLogEntry]
+
+  init(entries: [DaemonLogEntry] = []) {
+    self.entries = entries
+  }
+
+  private enum CodingKeys: String, CodingKey { case entries }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.entries = (try? c.decode([DaemonLogEntry].self, forKey: .entries)) ?? []
+  }
+}
+
+struct DaemonUninstallResult: Codable, Sendable {
+  var uninstalled: Bool
+  var message: String?
+
+  private enum CodingKeys: String, CodingKey { case uninstalled, message }
+
+  init(uninstalled: Bool = true, message: String? = nil) {
+    self.uninstalled = uninstalled
+    self.message = message
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.uninstalled = (try? c.decode(Bool.self, forKey: .uninstalled)) ?? true
+    self.message = try? c.decodeIfPresent(String.self, forKey: .message)
+  }
+}
+
+// MARK: - RPC Wire Envelopes
+
+private struct EmptyParams: Encodable, Sendable {}
+
+private struct EnableParams: Encodable, Sendable {
+  let rules: [RuleDTO]
+  let blockDoH: Bool
+  let strictUnlisted: Bool
+}
+
+private struct ApplyRulesParams: Encodable, Sendable {
+  let rules: [RuleDTO]
+  let blockDoH: Bool
+}
+
+private struct GetLogsParams: Encodable, Sendable {
+  let limit: Int
+}
+
+private struct SelfUninstallParams: Encodable, Sendable {
+  let removeUserData: Bool
+}
+
+private struct RPCRequest<P: Encodable>: Encodable {
+  let id: String
+  let method: String
+  let params: P
+}
+
+private struct RPCErrorPayload: Decodable {
+  let code: String?
+  let message: String?
+}
+
+private struct RPCResponse<R: Decodable>: Decodable {
+  let id: String?
+  let ok: Bool
+  let result: R?
+  let error: RPCErrorPayload?
+}
+
+enum DaemonError: Error, Equatable, Sendable {
+  case socketMissing
+  case connectionRefused(Int32)
+  case timeout
+  case frameTooLarge
+  case invalidResponse(String)
+  case remoteError(code: String, message: String)
+
+  var isOffline: Bool {
+    switch self {
+    case .socketMissing, .connectionRefused:
+      return true
+    default:
+      return false
+    }
+  }
+
+  func localizedMessage(fa: Bool) -> String {
+    switch self {
+    case .socketMissing:
+      return L10n.t(
+        fa,
+        "سرویس پس‌زمینه DirectRoute هنوز نصب یا راه‌اندازی نشده است.",
+        "The DirectRoute background service is not installed or running yet.")
+    case .connectionRefused:
+      return L10n.t(
+        fa,
+        "اتصال به سرویس پس‌زمینه برقرار نشد. سرویس در حال راه‌اندازی مجدد است.",
+        "Could not connect to the background service. It may be restarting.")
+    case .timeout:
+      return L10n.t(
+        fa,
+        "پاسخ سرویس پس‌زمینه طول کشید. دوباره امتحان کنید.",
+        "The background service took too long to respond. Please try again.")
+    case .frameTooLarge:
+      return L10n.t(
+        fa,
+        "اندازه پیام از سقف مجاز ۱ مگابایت بیشتر شد.",
+        "IPC message exceeded the 1 MiB limit.")
+    case .invalidResponse(let detail):
+      return L10n.t(
+        fa,
+        "پاسخ نامعتبر از سرویس پس‌زمینه: \(detail)",
+        "Invalid response from background service: \(detail)")
+    case .remoteError(_, let msg):
+      return msg
+    }
+  }
+}
+
+// MARK: - Unix Socket IPC Client
+
+final class DaemonClient: Sendable {
+  static let defaultSocketPath = "/var/run/co.directroute/control.sock"
+  static let maxFrameBytes = 1_048_576  // 1 MiB
+
+  let socketPath: String
+  private let ioQueue = DispatchQueue(label: "co.directroute.ipc", qos: .userInitiated)
+
+  init(socketPath: String = DaemonClient.defaultSocketPath) {
+    self.socketPath = socketPath
+  }
+
+  func getStatus() async throws -> DaemonStatus {
+    try await call(method: "get_status", params: EmptyParams(), timeoutSeconds: 4)
+  }
+
+  func enable(rules: [RuleDTO], blockDoH: Bool, strictUnlisted: Bool) async throws -> DaemonStatus {
+    try await call(
+      method: "enable",
+      params: EnableParams(rules: rules, blockDoH: blockDoH, strictUnlisted: strictUnlisted),
+      timeoutSeconds: 8)
+  }
+
+  func disable() async throws -> DaemonStatus {
+    try await call(method: "disable", params: EmptyParams(), timeoutSeconds: 6)
+  }
+
+  func applyRules(rules: [RuleDTO], blockDoH: Bool) async throws -> DaemonStatus {
+    try await call(
+      method: "apply_rules",
+      params: ApplyRulesParams(rules: rules, blockDoH: blockDoH),
+      timeoutSeconds: 6)
+  }
+
+  func getLogs(limit: Int = 200) async throws -> DaemonLogsResult {
+    try await call(method: "get_logs", params: GetLogsParams(limit: limit), timeoutSeconds: 5)
+  }
+
+  func selfUninstall(removeUserData: Bool) async throws -> DaemonUninstallResult {
+    try await call(
+      method: "self_uninstall",
+      params: SelfUninstallParams(removeUserData: removeUserData),
+      timeoutSeconds: 15)
+  }
+
+  private func call<P: Encodable & Sendable, R: Decodable & Sendable>(
+    method: String,
+    params: P,
+    timeoutSeconds: Int
+  ) async throws -> R {
+    let payload: Data
+    do {
+      let req = RPCRequest(id: UUID().uuidString, method: method, params: params)
+      var encoded = try JSONEncoder().encode(req)
+      encoded.append(0x0A)  // '\n'
+      guard encoded.count <= Self.maxFrameBytes else {
+        throw DaemonError.frameTooLarge
+      }
+      payload = encoded
+    } catch let err as DaemonError {
+      throw err
+    } catch {
+      throw DaemonError.invalidResponse(error.localizedDescription)
+    }
+
+    let path = self.socketPath
+    return try await withCheckedThrowingContinuation { continuation in
+      ioQueue.async {
+        do {
+          let responseData = try Self.sendAndReceive(
+            socketPath: path, payload: payload, timeoutSeconds: timeoutSeconds)
+          let decoded = try JSONDecoder().decode(RPCResponse<R>.self, from: responseData)
+          if decoded.ok {
+            if let result = decoded.result {
+              continuation.resume(returning: result)
+            } else {
+              throw DaemonError.invalidResponse("Missing result payload")
+            }
+          } else {
+            let code = decoded.error?.code ?? "unknown"
+            let msg = decoded.error?.message ?? "Unknown daemon error"
+            throw DaemonError.remoteError(code: code, message: msg)
+          }
+        } catch let err as DaemonError {
+          continuation.resume(throwing: err)
+        } catch {
+          continuation.resume(throwing: DaemonError.invalidResponse(error.localizedDescription))
+        }
+      }
+    }
+  }
+
+  private static func sendAndReceive(
+    socketPath: String,
+    payload: Data,
+    timeoutSeconds: Int
+  ) throws -> Data {
+    var st = stat()
+    guard lstat(socketPath, &st) == 0 else {
+      throw DaemonError.socketMissing
+    }
+    guard (st.st_mode & S_IFMT) == S_IFSOCK else {
+      throw DaemonError.socketMissing
+    }
+
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else {
+      throw DaemonError.connectionRefused(errno)
+    }
+    defer { close(fd) }
+
+    var noSigPipe: Int32 = 1
+    _ = setsockopt(
+      fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+    var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(socketPath.utf8)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard pathBytes.count < maxLen else {
+      throw DaemonError.invalidResponse("Socket path too long")
+    }
+    withUnsafeMutableBytes(of: &addr.sun_path) { rawPtr in
+      rawPtr.initializeMemory(as: UInt8.self, repeating: 0)
+      for (i, b) in pathBytes.enumerated() {
+        rawPtr[i] = b
+      }
+    }
+    let addrLen = socklen_t(
+      MemoryLayout.offset(of: \sockaddr_un.sun_path)! + pathBytes.count + 1)
+
+    let connRes = withUnsafePointer(to: &addr) { ptr -> Int32 in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+        Darwin.connect(fd, sa, addrLen)
+      }
+    }
+    if connRes != 0 {
+      let err = errno
+      if err == ENOENT {
+        throw DaemonError.socketMissing
+      } else if err == ETIMEDOUT {
+        throw DaemonError.timeout
+      }
+      throw DaemonError.connectionRefused(err)
+    }
+
+    // Write full frame
+    try payload.withUnsafeBytes { rawBuffer in
+      guard let base = rawBuffer.baseAddress else { return }
+      var sent = 0
+      while sent < payload.count {
+        let n = Darwin.write(fd, base.advanced(by: sent), payload.count - sent)
+        if n > 0 {
+          sent += n
+        } else if n < 0 && errno == EINTR {
+          continue
+        } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT {
+          throw DaemonError.timeout
+        } else {
+          throw DaemonError.connectionRefused(errno)
+        }
+      }
+    }
+
+    // Read newline-delimited response (up to 1 MiB)
+    var buffer = Data()
+    buffer.reserveCapacity(4096)
+    var chunk = [UInt8](repeating: 0, count: 4096)
+
+    while true {
+      let n = Darwin.read(fd, &chunk, chunk.count)
+      if n > 0 {
+        if let newlineIdx = chunk[0..<n].firstIndex(of: 0x0A) {
+          if buffer.count + newlineIdx > maxFrameBytes {
+            throw DaemonError.frameTooLarge
+          }
+          buffer.append(contentsOf: chunk[0..<newlineIdx])
+          break
+        } else {
+          if buffer.count + n > maxFrameBytes {
+            throw DaemonError.frameTooLarge
+          }
+          buffer.append(contentsOf: chunk[0..<n])
+        }
+      } else if n == 0 {
+        break
+      } else if errno == EINTR {
+        continue
+      } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT {
+        throw DaemonError.timeout
+      } else {
+        throw DaemonError.connectionRefused(errno)
+      }
+    }
+
+    guard !buffer.isEmpty else {
+      throw DaemonError.invalidResponse("Empty response")
+    }
+    return buffer
+  }
+}

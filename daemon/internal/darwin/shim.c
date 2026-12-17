@@ -1,0 +1,915 @@
+#define _DARWIN_C_SOURCE
+
+#include "shim.h"
+
+#include <arpa/inet.h>
+#include <bsm/libbsm.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <libproc.h>
+#include <net/if.h>
+#include <net/if_utun.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/kern_control.h>
+#include <sys/proc_info.h>
+#include <sys/socket.h>
+#include <sys/sys_domain.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
+#include <SystemConfiguration/SystemConfiguration.h>
+
+#ifndef SOL_LOCAL
+#define SOL_LOCAL 0
+#endif
+
+#ifndef LOCAL_PEERTOKEN
+#define LOCAL_PEERTOKEN 0x006
+#endif
+
+/* XNU codesign constants (sys/codesign.h is private on macOS SDKs) */
+#ifndef CS_OPS_STATUS
+#define CS_OPS_STATUS 0u
+#endif
+#ifndef CS_OPS_CDHASH
+#define CS_OPS_CDHASH 5u
+#endif
+#ifndef CS_VALID
+#define CS_VALID 0x00000001u
+#endif
+#ifndef CS_RUNTIME
+#define CS_RUNTIME 0x00010000u
+#endif
+#ifndef CS_DEBUGGED
+#define CS_DEBUGGED 0x10000000u
+#endif
+
+extern int csops_audittoken(pid_t pid, unsigned int ops, void *useraddr,
+                            size_t usersize, audit_token_t *token);
+
+extern void drGoPowerEvent(int event);
+extern void drGoNetConfigChanged(void);
+
+/* --- Peer Auth --- */
+
+dr_peer_info_t dr_inspect_peer_fd(int fd) {
+  dr_peer_info_t info;
+  memset(&info, 0, sizeof(info));
+  info.cs_valid_mask = CS_VALID;
+  info.cs_runtime_mask = CS_RUNTIME;
+  info.cs_debugged_mask = CS_DEBUGGED;
+
+  audit_token_t token;
+  memset(&token, 0, sizeof(token));
+  socklen_t tlen = (socklen_t)sizeof(token);
+  if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tlen) != 0) {
+    info.err_no = errno != 0 ? errno : EPERM;
+    return info;
+  }
+  if (tlen != (socklen_t)sizeof(token)) {
+    info.err_no = EINVAL;
+    return info;
+  }
+
+  info.pid = audit_token_to_pid(token);
+  info.euid = audit_token_to_euid(token);
+
+  uint32_t flags = 0;
+  if (csops_audittoken(info.pid, CS_OPS_STATUS, &flags, sizeof(flags), &token) != 0) {
+    info.cs_status_err = errno != 0 ? errno : EACCES;
+  } else {
+    info.cs_flags = flags;
+  }
+
+  uint8_t cdhash[DR_CDHASH_LEN];
+  memset(cdhash, 0, sizeof(cdhash));
+  if (csops_audittoken(info.pid, CS_OPS_CDHASH, cdhash, sizeof(cdhash), &token) != 0) {
+    info.cdhash_err = errno != 0 ? errno : EACCES;
+  } else {
+    memcpy(info.cdhash, cdhash, DR_CDHASH_LEN);
+  }
+
+  info.ok = 1;
+  info.err_no = 0;
+  return info;
+}
+
+int32_t dr_get_console_uid(uid_t *out_uid) {
+  if (out_uid == NULL) {
+    return -1;
+  }
+  *out_uid = 0;
+  uid_t uid = 0;
+  gid_t gid = 0;
+  CFStringRef user = SCDynamicStoreCopyConsoleUser(NULL, &uid, &gid);
+  if (user == NULL) {
+    return 0; /* No GUI user logged in; only root allowed */
+  }
+  bool is_loginwindow =
+      (CFStringCompare(user, CFSTR("loginwindow"), 0) == kCFCompareEqualTo);
+  CFRelease(user);
+  if (is_loginwindow) {
+    return 0;
+  }
+  *out_uid = uid;
+  return 1;
+}
+
+/* --- Power Management --- */
+
+static pthread_mutex_t g_power_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_power_cv = PTHREAD_COND_INITIALIZER;
+static int g_power_started = 0;
+static int g_power_ready = 0;
+static int g_power_init_ok = 0;
+static pthread_t g_power_thread;
+static CFRunLoopRef g_power_loop = NULL;
+static io_connect_t g_power_root_port = IO_OBJECT_NULL;
+static IONotificationPortRef g_power_notify_port = NULL;
+static io_object_t g_power_notifier = IO_OBJECT_NULL;
+
+static void power_callback(void *refcon, io_service_t service,
+                           natural_t messageType, void *messageArgument) {
+  (void)refcon;
+  (void)service;
+  switch (messageType) {
+  case kIOMessageCanSystemSleep:
+    IOAllowPowerChange(g_power_root_port, (long)messageArgument);
+    break;
+  case kIOMessageSystemWillSleep:
+    drGoPowerEvent(DR_POWER_WILL_SLEEP);
+    IOAllowPowerChange(g_power_root_port, (long)messageArgument);
+    break;
+  case kIOMessageSystemHasPoweredOn:
+    drGoPowerEvent(DR_POWER_DID_WAKE);
+    break;
+  default:
+    break;
+  }
+}
+
+static void *power_thread_main(void *arg) {
+  (void)arg;
+  IONotificationPortRef notify_port = NULL;
+  io_object_t notifier = IO_OBJECT_NULL;
+  io_connect_t root_port = IORegisterForSystemPower(
+      NULL, &notify_port, power_callback, &notifier);
+
+  pthread_mutex_lock(&g_power_mu);
+  if (root_port == IO_OBJECT_NULL || notify_port == NULL) {
+    g_power_init_ok = 0;
+    g_power_ready = 1;
+    pthread_cond_signal(&g_power_cv);
+    pthread_mutex_unlock(&g_power_mu);
+    return NULL;
+  }
+
+  CFRunLoopRef loop = CFRunLoopGetCurrent();
+  CFRetain(loop);
+  CFRunLoopAddSource(loop, IONotificationPortGetRunLoopSource(notify_port),
+                     kCFRunLoopDefaultMode);
+
+  g_power_root_port = root_port;
+  g_power_notify_port = notify_port;
+  g_power_notifier = notifier;
+  g_power_loop = loop;
+  g_power_init_ok = 1;
+  g_power_ready = 1;
+  pthread_cond_signal(&g_power_cv);
+  pthread_mutex_unlock(&g_power_mu);
+
+  CFRunLoopRun();
+
+  pthread_mutex_lock(&g_power_mu);
+  if (g_power_notify_port != NULL) {
+    CFRunLoopRemoveSource(loop,
+                          IONotificationPortGetRunLoopSource(g_power_notify_port),
+                          kCFRunLoopDefaultMode);
+  }
+  if (g_power_notifier != IO_OBJECT_NULL) {
+    IODeregisterForSystemPower(&g_power_notifier);
+    g_power_notifier = IO_OBJECT_NULL;
+  }
+  if (g_power_notify_port != NULL) {
+    IONotificationPortDestroy(g_power_notify_port);
+    g_power_notify_port = NULL;
+  }
+  if (g_power_root_port != IO_OBJECT_NULL) {
+    IOServiceClose(g_power_root_port);
+    g_power_root_port = IO_OBJECT_NULL;
+  }
+  if (g_power_loop != NULL) {
+    CFRelease(g_power_loop);
+    g_power_loop = NULL;
+  }
+  pthread_mutex_unlock(&g_power_mu);
+  return NULL;
+}
+
+int32_t dr_power_start(void) {
+  pthread_mutex_lock(&g_power_mu);
+  if (g_power_started) {
+    int ok = g_power_init_ok;
+    pthread_mutex_unlock(&g_power_mu);
+    return ok ? 0 : -1;
+  }
+  g_power_ready = 0;
+  g_power_init_ok = 0;
+  if (pthread_create(&g_power_thread, NULL, power_thread_main, NULL) != 0) {
+    pthread_mutex_unlock(&g_power_mu);
+    return -1;
+  }
+  while (!g_power_ready) {
+    pthread_cond_wait(&g_power_cv, &g_power_mu);
+  }
+  int ok = g_power_init_ok;
+  if (ok) {
+    g_power_started = 1;
+  }
+  pthread_mutex_unlock(&g_power_mu);
+  if (!ok) {
+    pthread_join(g_power_thread, NULL);
+    return -1;
+  }
+  return 0;
+}
+
+void dr_power_stop(void) {
+  pthread_mutex_lock(&g_power_mu);
+  if (!g_power_started) {
+    pthread_mutex_unlock(&g_power_mu);
+    return;
+  }
+  CFRunLoopRef loop = g_power_loop;
+  g_power_started = 0;
+  pthread_mutex_unlock(&g_power_mu);
+
+  if (loop != NULL) {
+    CFRunLoopStop(loop);
+  }
+  pthread_join(g_power_thread, NULL);
+}
+
+/* --- SCDynamicStore Network Config Watcher --- */
+
+static pthread_mutex_t g_nw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_nw_cv = PTHREAD_COND_INITIALIZER;
+static int g_nw_started = 0;
+static int g_nw_ready = 0;
+static int g_nw_init_ok = 0;
+static pthread_t g_nw_thread;
+static CFRunLoopRef g_nw_loop = NULL;
+static SCDynamicStoreRef g_nw_store = NULL;
+static CFRunLoopSourceRef g_nw_rls = NULL;
+
+static void netwatch_callback(SCDynamicStoreRef store, CFArrayRef changedKeys,
+                              void *info) {
+  (void)store;
+  (void)changedKeys;
+  (void)info;
+  drGoNetConfigChanged();
+}
+
+static void *netwatch_thread_main(void *arg) {
+  (void)arg;
+  SCDynamicStoreContext ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  SCDynamicStoreRef store = SCDynamicStoreCreate(
+      kCFAllocatorDefault, CFSTR("co.directroute.netwatch"), netwatch_callback,
+      &ctx);
+  if (store == NULL) {
+    pthread_mutex_lock(&g_nw_mu);
+    g_nw_init_ok = 0;
+    g_nw_ready = 1;
+    pthread_cond_signal(&g_nw_cv);
+    pthread_mutex_unlock(&g_nw_mu);
+    return NULL;
+  }
+
+  CFStringRef keys[3] = {
+      CFSTR("State:/Network/Global/IPv4"),
+      CFSTR("State:/Network/Global/DNS"),
+      CFSTR("State:/Network/Global/Proxies"),
+  };
+  CFArrayRef keyArr = CFArrayCreate(kCFAllocatorDefault, (const void **)keys,
+                                    3, &kCFTypeArrayCallBacks);
+  Boolean keysOk = false;
+  if (keyArr != NULL) {
+    keysOk = SCDynamicStoreSetNotificationKeys(store, keyArr, NULL);
+    CFRelease(keyArr);
+  }
+  CFRunLoopSourceRef rls =
+      keysOk ? SCDynamicStoreCreateRunLoopSource(kCFAllocatorDefault, store, 0)
+             : NULL;
+  if (rls == NULL) {
+    CFRelease(store);
+    pthread_mutex_lock(&g_nw_mu);
+    g_nw_init_ok = 0;
+    g_nw_ready = 1;
+    pthread_cond_signal(&g_nw_cv);
+    pthread_mutex_unlock(&g_nw_mu);
+    return NULL;
+  }
+
+  CFRunLoopRef loop = CFRunLoopGetCurrent();
+  CFRetain(loop);
+  CFRunLoopAddSource(loop, rls, kCFRunLoopDefaultMode);
+
+  pthread_mutex_lock(&g_nw_mu);
+  g_nw_store = store;
+  g_nw_rls = rls;
+  g_nw_loop = loop;
+  g_nw_init_ok = 1;
+  g_nw_ready = 1;
+  pthread_cond_signal(&g_nw_cv);
+  pthread_mutex_unlock(&g_nw_mu);
+
+  CFRunLoopRun();
+
+  pthread_mutex_lock(&g_nw_mu);
+  if (g_nw_rls != NULL) {
+    CFRunLoopRemoveSource(loop, g_nw_rls, kCFRunLoopDefaultMode);
+    CFRelease(g_nw_rls);
+    g_nw_rls = NULL;
+  }
+  if (g_nw_store != NULL) {
+    CFRelease(g_nw_store);
+    g_nw_store = NULL;
+  }
+  if (g_nw_loop != NULL) {
+    CFRelease(g_nw_loop);
+    g_nw_loop = NULL;
+  }
+  pthread_mutex_unlock(&g_nw_mu);
+  return NULL;
+}
+
+int32_t dr_netwatch_start(void) {
+  pthread_mutex_lock(&g_nw_mu);
+  if (g_nw_started) {
+    int ok = g_nw_init_ok;
+    pthread_mutex_unlock(&g_nw_mu);
+    return ok ? 0 : -1;
+  }
+  g_nw_ready = 0;
+  g_nw_init_ok = 0;
+  if (pthread_create(&g_nw_thread, NULL, netwatch_thread_main, NULL) != 0) {
+    pthread_mutex_unlock(&g_nw_mu);
+    return -1;
+  }
+  while (!g_nw_ready) {
+    pthread_cond_wait(&g_nw_cv, &g_nw_mu);
+  }
+  int ok = g_nw_init_ok;
+  if (ok) {
+    g_nw_started = 1;
+  }
+  pthread_mutex_unlock(&g_nw_mu);
+  if (!ok) {
+    pthread_join(g_nw_thread, NULL);
+    return -1;
+  }
+  return 0;
+}
+
+void dr_netwatch_stop(void) {
+  pthread_mutex_lock(&g_nw_mu);
+  if (!g_nw_started) {
+    pthread_mutex_unlock(&g_nw_mu);
+    return;
+  }
+  CFRunLoopRef loop = g_nw_loop;
+  g_nw_started = 0;
+  pthread_mutex_unlock(&g_nw_mu);
+
+  if (loop != NULL) {
+    CFRunLoopStop(loop);
+  }
+  pthread_join(g_nw_thread, NULL);
+}
+
+/* --- proc_pidinfo socket scanner --- */
+
+int32_t dr_scan_sockets(dr_sock_endpoint_t *out, int32_t max_out,
+                        int32_t *out_count) {
+  if (out == NULL || max_out <= 0 || out_count == NULL) {
+    return -1;
+  }
+  *out_count = 0;
+
+  int bytes_needed = proc_listallpids(NULL, 0);
+  if (bytes_needed <= 0) {
+    return -1;
+  }
+  int cap_pids = bytes_needed + 128;
+  pid_t *pids = (pid_t *)calloc((size_t)cap_pids, sizeof(pid_t));
+  if (pids == NULL) {
+    return -1;
+  }
+  int pid_count = proc_listallpids(pids, cap_pids * (int)sizeof(pid_t));
+  if (pid_count <= 0) {
+    free(pids);
+    return -1;
+  }
+  if (pid_count > cap_pids) {
+    pid_count = cap_pids;
+  }
+
+  int32_t written = 0;
+  int fd_cap = 256;
+  struct proc_fdinfo *fds =
+      (struct proc_fdinfo *)calloc((size_t)fd_cap, sizeof(struct proc_fdinfo));
+  if (fds == NULL) {
+    free(pids);
+    return -1;
+  }
+
+  for (int i = 0; i < pid_count && written < max_out; i++) {
+    pid_t pid = pids[i];
+    if (pid <= 0) {
+      continue;
+    }
+    int fd_bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (fd_bytes <= 0) {
+      continue;
+    }
+    int n_est = fd_bytes / (int)sizeof(struct proc_fdinfo) + 16;
+    if (n_est > fd_cap) {
+      struct proc_fdinfo *nfds = (struct proc_fdinfo *)realloc(
+          fds, (size_t)n_est * sizeof(struct proc_fdinfo));
+      if (nfds == NULL) {
+        continue;
+      }
+      fds = nfds;
+      fd_cap = n_est;
+    }
+    int got_bytes =
+        proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, fd_cap * (int)sizeof(struct proc_fdinfo));
+    if (got_bytes <= 0) {
+      continue;
+    }
+    int nfds = got_bytes / (int)sizeof(struct proc_fdinfo);
+
+    char pname[64];
+    memset(pname, 0, sizeof(pname));
+    (void)proc_name(pid, pname, sizeof(pname));
+
+    for (int j = 0; j < nfds && written < max_out; j++) {
+      if (fds[j].proc_fdtype != PROX_FDTYPE_SOCKET) {
+        continue;
+      }
+      struct socket_fdinfo si;
+      memset(&si, 0, sizeof(si));
+      int sret = proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &si,
+                                (int)sizeof(si));
+      if (sret != (int)sizeof(si)) {
+        continue;
+      }
+      if (si.psi.soi_kind != SOCKINFO_TCP && si.psi.soi_kind != SOCKINFO_IN) {
+        continue;
+      }
+
+      const struct in_sockinfo *ini = NULL;
+      uint8_t proto = 0;
+      uint8_t is_listen = 0;
+      if (si.psi.soi_kind == SOCKINFO_TCP) {
+        ini = &si.psi.soi_proto.pri_tcp.tcpsi_ini;
+        proto = IPPROTO_TCP;
+        if (si.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN) {
+          is_listen = 1;
+        }
+      } else {
+        ini = &si.psi.soi_proto.pri_in;
+        proto = (uint8_t)si.psi.soi_protocol;
+      }
+
+      uint8_t family = 0;
+      if (ini->insi_vflag & INI_IPV4) {
+        family = AF_INET;
+      } else if (ini->insi_vflag & INI_IPV6) {
+        family = AF_INET6;
+      } else {
+        continue;
+      }
+
+      dr_sock_endpoint_t *ep = &out[written++];
+      memset(ep, 0, sizeof(*ep));
+      ep->pid = (int32_t)pid;
+      ep->family = family;
+      ep->proto = proto;
+      ep->local_port = ntohs((uint16_t)ini->insi_lport);
+      ep->remote_port = ntohs((uint16_t)ini->insi_fport);
+      ep->is_listen = is_listen;
+      memcpy(ep->proc_name, pname, sizeof(ep->proc_name));
+      if (family == AF_INET) {
+        memcpy(ep->remote_addr, &ini->insi_faddr.ina_46.i46a_addr4, 4);
+      } else {
+        memcpy(ep->remote_addr, &ini->insi_faddr.ina_6, 16);
+      }
+    }
+  }
+
+  free(fds);
+  free(pids);
+  *out_count = written;
+  return 0;
+}
+
+int32_t dr_find_process_by_name_substr(const char *substr) {
+  if (substr == NULL || substr[0] == '\0') {
+    return 0;
+  }
+  int bytes_needed = proc_listallpids(NULL, 0);
+  if (bytes_needed <= 0) {
+    return 0;
+  }
+  int cap_pids = bytes_needed + 64;
+  pid_t *pids = (pid_t *)calloc((size_t)cap_pids, sizeof(pid_t));
+  if (pids == NULL) {
+    return 0;
+  }
+  int pid_count = proc_listallpids(pids, cap_pids * (int)sizeof(pid_t));
+  if (pid_count > cap_pids) {
+    pid_count = cap_pids;
+  }
+  int32_t found = 0;
+  for (int i = 0; i < pid_count; i++) {
+    if (pids[i] <= 0) {
+      continue;
+    }
+    char name[256];
+    memset(name, 0, sizeof(name));
+    if (proc_name(pids[i], name, sizeof(name)) > 0) {
+      if (strcasestr(name, substr) != NULL) {
+        found = 1;
+        break;
+      }
+    }
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    memset(path, 0, sizeof(path));
+    if (proc_pidpath(pids[i], path, sizeof(path)) > 0) {
+      if (strcasestr(path, substr) != NULL) {
+        found = 1;
+        break;
+      }
+    }
+  }
+  free(pids);
+  return found;
+}
+
+int32_t dr_list_processes(dr_proc_info_t *out, int32_t max_out,
+                          int32_t *out_count) {
+  if (out == NULL || max_out <= 0 || out_count == NULL) {
+    return -1;
+  }
+  *out_count = 0;
+
+  int bytes_needed = proc_listallpids(NULL, 0);
+  if (bytes_needed <= 0) {
+    return -1;
+  }
+  int cap_pids = bytes_needed + 128;
+  pid_t *pids = (pid_t *)calloc((size_t)cap_pids, sizeof(pid_t));
+  if (pids == NULL) {
+    return -1;
+  }
+  int pid_count = proc_listallpids(pids, cap_pids * (int)sizeof(pid_t));
+  if (pid_count <= 0) {
+    free(pids);
+    return -1;
+  }
+  if (pid_count > cap_pids) {
+    pid_count = cap_pids;
+  }
+
+  int32_t written = 0;
+  char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
+  for (int i = 0; i < pid_count && written < max_out; i++) {
+    pid_t pid = pids[i];
+    if (pid <= 0) {
+      continue;
+    }
+    dr_proc_info_t *info = &out[written];
+    memset(info, 0, sizeof(*info));
+    info->pid = (int32_t)pid;
+    (void)proc_name(pid, info->proc_name, sizeof(info->proc_name));
+    memset(pathbuf, 0, sizeof(pathbuf));
+    if (proc_pidpath(pid, pathbuf, sizeof(pathbuf)) > 0) {
+      strlcpy(info->proc_path, pathbuf, sizeof(info->proc_path));
+    }
+    written++;
+  }
+
+  free(pids);
+  *out_count = written;
+  return 0;
+}
+
+/* --- Ephemeral SCDynamicStore DNS --- */
+
+static pthread_mutex_t g_dns_mu = PTHREAD_MUTEX_INITIALIZER;
+static SCDynamicStoreRef g_dns_store = NULL;
+
+int32_t dr_dns_set_ephemeral(const char *key, const char *dns_ip) {
+  if (key == NULL || dns_ip == NULL) {
+    return -1;
+  }
+  pthread_mutex_lock(&g_dns_mu);
+  if (g_dns_store == NULL) {
+    g_dns_store =
+        SCDynamicStoreCreate(kCFAllocatorDefault, CFSTR("co.directroute.daemon"),
+                             NULL, NULL);
+    if (g_dns_store == NULL) {
+      pthread_mutex_unlock(&g_dns_mu);
+      return -1;
+    }
+  }
+
+  CFStringRef cfKey =
+      CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+  CFStringRef cfIP = CFStringCreateWithCString(kCFAllocatorDefault, dns_ip,
+                                               kCFStringEncodingUTF8);
+  if (cfKey == NULL || cfIP == NULL) {
+    if (cfKey)
+      CFRelease(cfKey);
+    if (cfIP)
+      CFRelease(cfIP);
+    pthread_mutex_unlock(&g_dns_mu);
+    return -1;
+  }
+
+  CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
+      kCFAllocatorDefault, 4, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  CFArrayRef servers = CFArrayCreate(kCFAllocatorDefault, (const void **)&cfIP,
+                                     1, &kCFTypeArrayCallBacks);
+  CFStringRef emptyMatch = CFSTR("");
+  CFArrayRef matchDomains = CFArrayCreate(
+      kCFAllocatorDefault, (const void **)&emptyMatch, 1, &kCFTypeArrayCallBacks);
+  int orderVal = 1;
+  CFNumberRef orderNum =
+      CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &orderVal);
+  CFArrayRef matchOrders = CFArrayCreate(
+      kCFAllocatorDefault, (const void **)&orderNum, 1, &kCFTypeArrayCallBacks);
+
+  CFDictionarySetValue(dict, kSCPropNetDNSServerAddresses, servers);
+  CFDictionarySetValue(dict, kSCPropNetDNSSupplementalMatchDomains,
+                       matchDomains);
+  CFDictionarySetValue(dict, kSCPropNetDNSSupplementalMatchOrders, matchOrders);
+  CFDictionarySetValue(dict, kSCPropNetDNSSearchOrder, orderNum);
+
+  /* Remove any stale entry before adding temporary session key */
+  (void)SCDynamicStoreRemoveValue(g_dns_store, cfKey);
+  Boolean ok = SCDynamicStoreAddTemporaryValue(g_dns_store, cfKey, dict);
+
+  CFRelease(matchOrders);
+  CFRelease(orderNum);
+  CFRelease(matchDomains);
+  CFRelease(servers);
+  CFRelease(dict);
+  CFRelease(cfIP);
+  CFRelease(cfKey);
+  pthread_mutex_unlock(&g_dns_mu);
+  return ok ? 0 : -1;
+}
+
+int32_t dr_dns_clear_ephemeral(const char *key) {
+  pthread_mutex_lock(&g_dns_mu);
+  if (g_dns_store != NULL && key != NULL) {
+    CFStringRef cfKey = CFStringCreateWithCString(kCFAllocatorDefault, key,
+                                                kCFStringEncodingUTF8);
+    if (cfKey != NULL) {
+      (void)SCDynamicStoreRemoveValue(g_dns_store, cfKey);
+      CFRelease(cfKey);
+    }
+    CFRelease(g_dns_store);
+    g_dns_store = NULL;
+  }
+  pthread_mutex_unlock(&g_dns_mu);
+  return 0;
+}
+
+static bool dict_matches_ifname(CFDictionaryRef dict, CFStringRef target_if) {
+  if (dict == NULL || CFGetTypeID(dict) != CFDictionaryGetTypeID()) {
+    return false;
+  }
+  CFStringRef ifVal =
+      (CFStringRef)CFDictionaryGetValue(dict, kSCPropInterfaceName);
+  if (ifVal == NULL || CFGetTypeID(ifVal) != CFStringGetTypeID()) {
+    return false;
+  }
+  return CFStringCompare(ifVal, target_if, 0) == kCFCompareEqualTo;
+}
+
+int32_t dr_dns_get_interface_servers(const char *ifname, char *out_buf,
+                                     size_t out_len) {
+  if (ifname == NULL || ifname[0] == '\0' || out_buf == NULL || out_len == 0) {
+    return -1;
+  }
+  out_buf[0] = '\0';
+
+  SCDynamicStoreRef store = SCDynamicStoreCreate(
+      kCFAllocatorDefault, CFSTR("co.directroute.dnsread"), NULL, NULL);
+  if (store == NULL) {
+    return -1;
+  }
+  CFStringRef cfTargetIf =
+      CFStringCreateWithCString(kCFAllocatorDefault, ifname, kCFStringEncodingUTF8);
+  if (cfTargetIf == NULL) {
+    CFRelease(store);
+    return -1;
+  }
+
+  CFArrayRef keys = SCDynamicStoreCopyKeyList(
+      store, CFSTR("State:/Network/Service/[^/]+/DNS"));
+  if (keys == NULL) {
+    CFRelease(cfTargetIf);
+    CFRelease(store);
+    return 0;
+  }
+
+  int32_t count = 0;
+  size_t used = 0;
+  CFIndex nkeys = CFArrayGetCount(keys);
+  for (CFIndex i = 0; i < nkeys; i++) {
+    CFStringRef dnsKey = (CFStringRef)CFArrayGetValueAtIndex(keys, i);
+    if (dnsKey == NULL || CFGetTypeID(dnsKey) != CFStringGetTypeID()) {
+      continue;
+    }
+    if (CFStringFind(dnsKey, CFSTR("co.directroute.dns"), 0).location !=
+        kCFNotFound) {
+      continue;
+    }
+
+    char keyBuf[256];
+    if (!CFStringGetCString(dnsKey, keyBuf, sizeof(keyBuf),
+                            kCFStringEncodingUTF8)) {
+      continue;
+    }
+    const char *prefix = "State:/Network/Service/";
+    const char *suffix = "/DNS";
+    size_t plen = strlen(prefix);
+    size_t slen = strlen(suffix);
+    size_t klen = strlen(keyBuf);
+    if (klen <= plen + slen || strncmp(keyBuf, prefix, plen) != 0 ||
+        strcmp(keyBuf + klen - slen, suffix) != 0) {
+      continue;
+    }
+    size_t idLen = klen - plen - slen;
+    if (idLen == 0 || idLen >= 192) {
+      continue;
+    }
+    char svcID[192];
+    memcpy(svcID, keyBuf + plen, idLen);
+    svcID[idLen] = '\0';
+
+    CFPropertyListRef dnsVal = SCDynamicStoreCopyValue(store, dnsKey);
+    if (dnsVal == NULL) {
+      continue;
+    }
+    if (CFGetTypeID(dnsVal) != CFDictionaryGetTypeID()) {
+      CFRelease(dnsVal);
+      continue;
+    }
+
+    bool matchedIf = dict_matches_ifname((CFDictionaryRef)dnsVal, cfTargetIf);
+    const char *subKeys[2] = {"IPv4", "IPv6"};
+    for (int s = 0; s < 2 && !matchedIf; s++) {
+      char ipKeyBuf[256];
+      snprintf(ipKeyBuf, sizeof(ipKeyBuf), "State:/Network/Service/%s/%s",
+               svcID, subKeys[s]);
+      CFStringRef cfIPKey = CFStringCreateWithCString(
+          kCFAllocatorDefault, ipKeyBuf, kCFStringEncodingUTF8);
+      if (cfIPKey == NULL) {
+        continue;
+      }
+      CFPropertyListRef ipVal = SCDynamicStoreCopyValue(store, cfIPKey);
+      CFRelease(cfIPKey);
+      if (ipVal != NULL) {
+        matchedIf = dict_matches_ifname((CFDictionaryRef)ipVal, cfTargetIf);
+        CFRelease(ipVal);
+      }
+    }
+
+    if (matchedIf) {
+      CFArrayRef addrs = (CFArrayRef)CFDictionaryGetValue(
+          (CFDictionaryRef)dnsVal, kSCPropNetDNSServerAddresses);
+      if (addrs != NULL && CFGetTypeID(addrs) == CFArrayGetTypeID()) {
+        CFIndex naddrs = CFArrayGetCount(addrs);
+        for (CFIndex j = 0; j < naddrs; j++) {
+          CFStringRef ipStr = (CFStringRef)CFArrayGetValueAtIndex(addrs, j);
+          if (ipStr == NULL || CFGetTypeID(ipStr) != CFStringGetTypeID()) {
+            continue;
+          }
+          char ipBuf[64];
+          if (!CFStringGetCString(ipStr, ipBuf, sizeof(ipBuf),
+                                  kCFStringEncodingUTF8)) {
+            continue;
+          }
+          size_t ilen = strlen(ipBuf);
+          if (ilen == 0 || used + ilen + 2 > out_len) {
+            continue;
+          }
+          memcpy(out_buf + used, ipBuf, ilen);
+          used += ilen;
+          out_buf[used++] = '\n';
+          out_buf[used] = '\0';
+          count++;
+        }
+      }
+    }
+    CFRelease(dnsVal);
+  }
+
+  CFRelease(keys);
+  CFRelease(cfTargetIf);
+  CFRelease(store);
+  return count;
+}
+
+/* --- utun creation --- */
+
+int32_t dr_open_utun(char *out_ifname, size_t out_len) {
+  if (out_ifname == NULL || out_len < IFNAMSIZ) {
+    errno = EINVAL;
+    return -1;
+  }
+  int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+  if (fd < 0) {
+    return -1;
+  }
+
+  struct ctl_info ci;
+  memset(&ci, 0, sizeof(ci));
+  strlcpy(ci.ctl_name, UTUN_CONTROL_NAME, sizeof(ci.ctl_name));
+  if (ioctl(fd, CTLIOCGINFO, &ci) != 0) {
+    int err = errno;
+    close(fd);
+    errno = err;
+    return -1;
+  }
+
+  struct sockaddr_ctl sc;
+  memset(&sc, 0, sizeof(sc));
+  sc.sc_len = sizeof(sc);
+  sc.sc_family = AF_SYSTEM;
+  sc.ss_sysaddr = AF_SYS_CONTROL;
+  sc.sc_id = ci.ctl_id;
+  sc.sc_unit = 0; /* kernel assigns next free utunN */
+
+  if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) != 0) {
+    int err = errno;
+    close(fd);
+    errno = err;
+    return -1;
+  }
+
+  socklen_t iflen = (socklen_t)out_len;
+  memset(out_ifname, 0, out_len);
+  if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, out_ifname, &iflen) !=
+      0) {
+    int err = errno;
+    close(fd);
+    errno = err;
+    return -1;
+  }
+
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags >= 0) {
+    (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  }
+  return fd;
+}
+
+int32_t dr_set_iface_mtu(const char *ifname, int32_t mtu) {
+  if (ifname == NULL || mtu < 576 || mtu > 9000) {
+    errno = EINVAL;
+    return -1;
+  }
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    return -1;
+  }
+  struct ifreq ifr;
+  memset(&ifr, 0, sizeof(ifr));
+  strlcpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
+  ifr.ifr_mtu = mtu;
+  int rc = ioctl(fd, SIOCSIFMTU, &ifr);
+  int err = errno;
+  close(fd);
+  if (rc != 0) {
+    errno = err;
+    return -1;
+  }
+  return 0;
+}

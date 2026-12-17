@@ -1,0 +1,848 @@
+import AppKit
+import Foundation
+import Network
+
+enum MainSection: String, CaseIterable, Identifiable {
+  case overview
+  case destinations
+  case compatibility
+  case diagnostics
+
+  var id: String { rawValue }
+}
+
+@MainActor
+final class Store: ObservableObject {
+  @Published var settings = AppSettings()
+  @Published var daemonStatus = DaemonStatus()
+  @Published var localSnapshot = LocalNetworkSnapshot(
+    activeVPN: ActiveVPNInfo(kind: .none, name: "None"),
+    physicalInterface: nil,
+    physicalGateway: nil,
+    littleSnitchDetected: false,
+    hasPhysicalIPv6: false
+  )
+  @Published var daemonReachable = false
+  @Published var daemonErrorMessage: String?
+  @Published var statusBannerMessage: String?
+  @Published var browserRefreshNotice: String?
+  @Published var dnsPoisoningNotice: String?
+  @Published var migrationNotice: String?
+
+  @Published var selectedSection: MainSection = .overview
+  @Published var quickAddInput = ""
+  @Published var quickAddError: String?
+  @Published var busy = false
+  @Published var hiddenDock = UserDefaults.standard.bool(forKey: "hideDock")
+
+  @Published var logs: [DaemonLogEntry] = []
+  @Published var logsLoading = false
+  @Published var logsError: String?
+  @Published var uninstalledNotice: String?
+
+  let daemonClient = DaemonClient()
+  let verifier = EgressVerifier()
+  var onMenuChange: (() -> Void)?
+
+  private let fm = FileManager.default
+  private let appSupportDir: URL
+  private let settingsURL: URL
+  private var pathMonitor: NWPathMonitor?
+  private var pathUpdateDebounceTask: Task<Void, Never>?
+  private var pollTimer: Timer?
+  private var wakeObserver: NSObjectProtocol?
+  private var dismissedDNSWarningKeys: Set<String> = []
+  private var lastMatchedDNSWarningKey: String?
+  private var lastDNSWarningRawMessage: String?
+  private var didAttemptAutoEnable = false
+
+  init() {
+    let base = fm.homeDirectoryForCurrentUser.appendingPathComponent(
+      "Library/Application Support/DirectRoute3", isDirectory: true)
+    self.appSupportDir = base
+    self.settingsURL = base.appendingPathComponent("settings.json")
+
+    loadAndMigrateSettings()
+    startMonitoring()
+    Task {
+      await LoginItemManager.syncIfNeeded(enabled: settings.launchAtLogin)
+      await refreshStatus()
+    }
+  }
+
+  deinit {
+    pathMonitor?.cancel()
+    pathUpdateDebounceTask?.cancel()
+    pollTimer?.invalidate()
+    if let wakeObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+    }
+  }
+
+  // MARK: - Computed Helpers
+
+  var fa: Bool { settings.persian }
+
+  func t(_ persian: String, _ english: String) -> String {
+    L10n.t(fa, persian, english)
+  }
+
+  var activeProfile: ProfileModel {
+    get { settings.profiles[settings.selected] }
+    set { settings.profiles[settings.selected] = newValue }
+  }
+
+  var enabledRuleCount: Int {
+    activeProfile.rules.filter(\.enabled).count
+  }
+
+  var totalRuleCount: Int {
+    activeProfile.rules.count
+  }
+
+  var isArmed: Bool {
+    daemonReachable && (daemonStatus.enabled || daemonStatus.state == .armed)
+  }
+
+  var effectiveVPN: ActiveVPNInfo {
+    if daemonReachable && daemonStatus.activeVPN.kind != .none {
+      return daemonStatus.activeVPN
+    }
+    return localSnapshot.activeVPN
+  }
+
+  var effectivePhysicalInterface: String? {
+    daemonReachable ? (daemonStatus.physicalInterface ?? localSnapshot.physicalInterface)
+      : localSnapshot.physicalInterface
+  }
+
+  var effectivePhysicalGateway: String? {
+    daemonReachable ? (daemonStatus.physicalGateway ?? localSnapshot.physicalGateway)
+      : localSnapshot.physicalGateway
+  }
+
+  var effectiveLittleSnitchDetected: Bool {
+    (daemonReachable && daemonStatus.littleSnitchDetected) || localSnapshot.littleSnitchDetected
+  }
+
+  var displayedErrorBanner: String? {
+    if let banner = statusBannerMessage {
+      return Self.isDNSPoisoningMessage(banner) ? nil : banner
+    }
+    if let err = daemonErrorMessage {
+      return Self.isDNSPoisoningMessage(err) ? nil : err
+    }
+    return nil
+  }
+
+  // MARK: - Persistence & v0.6.0 Migration
+
+  private func loadAndMigrateSettings() {
+    do {
+      try fm.createDirectory(
+        at: appSupportDir, withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+      try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: appSupportDir.path)
+
+      guard fm.fileExists(atPath: settingsURL.path) else {
+        saveSettings()
+        return
+      }
+      let data = try Data(contentsOf: settingsURL)
+      let rawJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      let rawSchema = rawJSON?["schemaVersion"] as? Int
+
+      let decoded = try JSONDecoder().decode(AppSettings.self, from: data)
+      self.settings = decoded
+
+      if rawSchema == nil || rawSchema! < 3 {
+        // Persist cleaned v3 settings (domain+subdomains defaults & login preferences)
+        saveSettings()
+        migrationNotice = t(
+          "تنظیمات و قوانین شما با موفقیت به نسخه جدید (تطبیق خودکار دامنه و زیردامنه‌ها) به‌روزرسانی شد.",
+          "Your rules were cleanly upgraded to support automatic Domain + Subdomain matching.")
+      }
+    } catch {
+      statusBannerMessage = error.localizedDescription
+    }
+  }
+
+  func saveSettings() {
+    do {
+      try fm.createDirectory(
+        at: appSupportDir, withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+      let data = try encoder.encode(settings)
+      try data.write(to: settingsURL, options: .atomic)
+      try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settingsURL.path)
+    } catch {
+      statusBannerMessage = error.localizedDescription
+    }
+  }
+
+  // MARK: - Monitoring & Daemon Polling
+
+  private func startMonitoring() {
+    let monitor = NWPathMonitor()
+    monitor.pathUpdateHandler = { [weak self] _ in
+      Task { @MainActor [weak self] in
+        self?.scheduleDebouncedPathRefresh()
+      }
+    }
+    monitor.start(queue: DispatchQueue(label: "co.directroute.networkMonitor"))
+    self.pathMonitor = monitor
+
+    pollTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        await self?.refreshStatus()
+      }
+    }
+
+    wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didWakeNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        await self?.refreshStatus()
+      }
+    }
+  }
+
+  private func scheduleDebouncedPathRefresh() {
+    pathUpdateDebounceTask?.cancel()
+    pathUpdateDebounceTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 400_000_000)
+      guard !Task.isCancelled, let self else { return }
+      await self.refreshStatus()
+    }
+  }
+
+  func refreshStatus() async {
+    let snap = await Task.detached(priority: .utility) {
+      NetworkDiscovery.captureSnapshot()
+    }.value
+    self.localSnapshot = snap
+
+    do {
+      let status = try await daemonClient.getStatus()
+      self.daemonStatus = status
+      self.daemonReachable = true
+      self.daemonErrorMessage = status.lastError
+      if status.enabled || status.state == .armed {
+        let recent = try? await daemonClient.getLogs(limit: 40)
+        evaluateDNSPoisoningNotice(fromLogEntries: recent?.entries)
+      } else {
+        evaluateDNSPoisoningNotice(fromLogEntries: nil)
+      }
+      if settings.autoEnableOnLaunch && !didAttemptAutoEnable {
+        didAttemptAutoEnable = true
+        if !isArmed && !busy && !activeProfile.rules.filter(\.enabled).isEmpty {
+          await enableSplitting()
+        }
+      }
+    } catch let err as DaemonError {
+      self.daemonReachable = false
+      self.daemonErrorMessage = err.localizedMessage(fa: fa)
+    } catch {
+      self.daemonReachable = false
+      self.daemonErrorMessage = error.localizedDescription
+    }
+    onMenuChange?()
+  }
+
+  // MARK: - Master ON/OFF & Live Policy Sync
+
+  func toggleMaster() {
+    Task {
+      if isArmed {
+        await disableSplitting()
+      } else {
+        await enableSplitting()
+      }
+    }
+  }
+
+  func enableSplitting() async {
+    guard !busy else { return }
+    busy = true
+    statusBannerMessage = nil
+    defer {
+      busy = false
+      onMenuChange?()
+    }
+
+    let enabledRules = activeProfile.rules.filter(\.enabled)
+    guard !enabledRules.isEmpty else {
+      statusBannerMessage = t(
+        "لطفاً ابتدا حداقل یک مقصد اضافه یا فعال کنید.",
+        "Please add or enable at least one destination first.")
+      return
+    }
+
+    do {
+      let status = try await daemonClient.enable(
+        rules: activeProfile.rules,
+        blockDoH: settings.blockDoH,
+        strictUnlisted: settings.strictUnlisted
+      )
+      self.daemonStatus = status
+      self.daemonReachable = true
+      self.daemonErrorMessage = status.lastError
+      if isArmed {
+        updateBrowserRefreshNoticeIfNeeded()
+        let recent = try? await daemonClient.getLogs(limit: 40)
+        evaluateDNSPoisoningNotice(fromLogEntries: recent?.entries)
+      } else {
+        evaluateDNSPoisoningNotice(fromLogEntries: nil)
+      }
+    } catch let err as DaemonError {
+      if err.isOffline { daemonReachable = false }
+      statusBannerMessage = err.localizedMessage(fa: fa)
+      evaluateDNSPoisoningNotice(fromLogEntries: nil)
+    } catch {
+      statusBannerMessage = error.localizedDescription
+      evaluateDNSPoisoningNotice(fromLogEntries: nil)
+    }
+  }
+
+  func disableSplitting() async {
+    guard !busy else { return }
+    busy = true
+    statusBannerMessage = nil
+    browserRefreshNotice = nil
+    if let key = lastMatchedDNSWarningKey {
+      dismissedDNSWarningKeys.insert(key)
+    }
+    dnsPoisoningNotice = nil
+    lastMatchedDNSWarningKey = nil
+    lastDNSWarningRawMessage = nil
+    defer {
+      busy = false
+      onMenuChange?()
+    }
+
+    do {
+      let status = try await daemonClient.disable()
+      self.daemonStatus = status
+      self.daemonReachable = true
+      self.daemonErrorMessage = status.lastError
+    } catch let err as DaemonError {
+      if err.isOffline { daemonReachable = false }
+      statusBannerMessage = err.localizedMessage(fa: fa)
+    } catch {
+      statusBannerMessage = error.localizedDescription
+    }
+  }
+
+  func disableSplittingForQuit() async {
+    guard isArmed else { return }
+    _ = try? await daemonClient.disable()
+  }
+
+  func applyRulesIfArmed() async {
+    guard isArmed else {
+      onMenuChange?()
+      return
+    }
+    do {
+      let status = try await daemonClient.applyRules(
+        rules: activeProfile.rules,
+        blockDoH: settings.blockDoH
+      )
+      self.daemonStatus = status
+      self.daemonReachable = true
+      self.daemonErrorMessage = status.lastError
+      updateBrowserRefreshNoticeIfNeeded()
+      let recent = try? await daemonClient.getLogs(limit: 40)
+      evaluateDNSPoisoningNotice(fromLogEntries: recent?.entries)
+      onMenuChange?()
+    } catch let err as DaemonError {
+      if err.isOffline { daemonReachable = false }
+      statusBannerMessage = err.localizedMessage(fa: fa)
+      evaluateDNSPoisoningNotice(fromLogEntries: nil)
+    } catch {
+      statusBannerMessage = error.localizedDescription
+      evaluateDNSPoisoningNotice(fromLogEntries: nil)
+    }
+  }
+
+  // MARK: - Rule & Profile Editing
+
+  @discardableResult
+  func addQuickRule(
+    rawInput: String? = nil,
+    action: RuleAction = .direct,
+    group: String = "General",
+    preserveExact: Bool = false
+  ) -> Bool {
+    let source = rawInput ?? quickAddInput
+    let lines = source
+      .components(separatedBy: CharacterSet.newlines.union(CharacterSet(charactersIn: ",")))
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+
+    guard !lines.isEmpty else {
+      quickAddError = t("یک دامنه یا آدرس IP وارد کنید.", "Enter a domain or IP address.")
+      return false
+    }
+
+    var normalizedTargets: [NormalizedRuleTarget] = []
+    for line in lines {
+      guard let parsed = RuleTargetNormalizer.parse(line, preserveExact: preserveExact) else {
+        quickAddError = t(
+          "«\(line)» معتبر نیست. نمونه: example.com یا *.example.com",
+          "\"\(line)\" is not valid. Example: example.com or *.example.com")
+        return false
+      }
+      normalizedTargets.append(parsed)
+    }
+
+    var updated = activeProfile
+    let existing = Set(updated.rules.map(\.target))
+    var addedCount = 0
+    for item in normalizedTargets where !existing.contains(item.target) {
+      if updated.rules.count >= 512 {
+        quickAddError = t("حداکثر ۵۱۲ قانون در هر پروفایل مجاز است.", "Maximum 512 rules per profile.")
+        return false
+      }
+      updated.rules.append(
+        RuleDTO(
+          target: item.target,
+          action: action,
+          kind: item.kind,
+          enabled: true,
+          group: group))
+      addedCount += 1
+    }
+
+    if addedCount == 0 {
+      quickAddError = t("این مورد از قبل در فهرست وجود دارد.", "Already in your destination list.")
+      return false
+    }
+
+    activeProfile = updated
+    saveSettings()
+    if rawInput == nil { quickAddInput = "" }
+    quickAddError = nil
+    Task { await applyRulesIfArmed() }
+    return true
+  }
+
+  func updateRule(_ rule: RuleDTO) {
+    var updated = activeProfile
+    guard let idx = updated.rules.firstIndex(where: { $0.id == rule.id }) else { return }
+    updated.rules[idx] = rule
+    activeProfile = updated
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  func deleteRule(id: String) {
+    var updated = activeProfile
+    updated.rules.removeAll { $0.id == id }
+    activeProfile = updated
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  func setLanguage(persian: Bool) {
+    settings.persian = persian
+    saveSettings()
+    if browserRefreshNotice != nil {
+      updateBrowserRefreshNoticeIfNeeded()
+    }
+    if let raw = lastDNSWarningRawMessage, dnsPoisoningNotice != nil {
+      dnsPoisoningNotice = localizedDNSPoisoningMessage(from: raw)
+    }
+    onMenuChange?()
+  }
+
+  func setBlockDoH(_ value: Bool) {
+    settings.blockDoH = value
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  func setStrictUnlisted(_ value: Bool) {
+    settings.strictUnlisted = value
+    saveSettings()
+    if isArmed {
+      Task { await enableSplitting() }
+    }
+  }
+
+  func setHideDock(_ hide: Bool) {
+    hiddenDock = hide
+    UserDefaults.standard.set(hide, forKey: "hideDock")
+    NSApp.setActivationPolicy(hide ? .accessory : .regular)
+    onMenuChange?()
+  }
+
+  func setLaunchAtLogin(_ enabled: Bool) {
+    settings.launchAtLogin = enabled
+    saveSettings()
+    Task {
+      do {
+        try await LoginItemManager.setEnabled(enabled)
+      } catch let err as LoginItemError {
+        switch err {
+        case .executableMissing(let path):
+          statusBannerMessage = t(
+            "فایل اجرایی برنامه در مسیر \(path) یافت نشد.",
+            "DirectRoute app executable was not found at \(path)."
+          )
+        case .launchctlFailed(let detail):
+          statusBannerMessage = t(
+            "خطا در ثبت اجرای خودکار هنگام ورود: \(detail)",
+            "Failed to update login item: \(detail)"
+          )
+        }
+      } catch {
+        statusBannerMessage = error.localizedDescription
+      }
+    }
+  }
+
+  func setAutoEnableOnLaunch(_ enabled: Bool) {
+    settings.autoEnableOnLaunch = enabled
+    saveSettings()
+  }
+
+  // MARK: - Profile Management
+
+  func selectProfile(index: Int) {
+    guard settings.profiles.indices.contains(index) else { return }
+    settings.selected = index
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  func createProfile(name: String) {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, settings.profiles.count < 32 else { return }
+    settings.profiles.append(ProfileModel(name: trimmed, rules: []))
+    settings.selected = settings.profiles.count - 1
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  func deleteSelectedProfile() {
+    guard settings.profiles.count > 1 else { return }
+    settings.profiles.remove(at: settings.selected)
+    settings.selected = max(0, min(settings.selected, settings.profiles.count - 1))
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  // MARK: - Preset Packs
+
+  func isPackInstalled(_ pack: PresetPack) -> Bool {
+    let existing = Set(activeProfile.rules.map(\.target))
+    return pack.targets.allSatisfy { existing.contains($0) }
+  }
+
+  func installPack(_ pack: PresetPack) {
+    var updated = activeProfile
+    let existing = Set(updated.rules.map(\.target))
+    for target in pack.targets where !existing.contains(target) {
+      if updated.rules.count >= 512 { break }
+      updated.rules.append(
+        RuleDTO(target: target, action: .direct, enabled: true, group: pack.groupKey))
+    }
+    activeProfile = updated
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  func removePack(_ pack: PresetPack) {
+    let targets = Set(pack.targets)
+    var updated = activeProfile
+    updated.rules.removeAll { targets.contains($0.target) && $0.group == pack.groupKey }
+    activeProfile = updated
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  // MARK: - Bulk Import / Export
+
+  func exportPlainText() -> String {
+    activeProfile.rules.map { rule in
+      let prefix = rule.kind == .exact ? "=" : ""
+      return "\(prefix)\(rule.target)\t\(rule.action.rawValue)\t\(rule.group)"
+    }.joined(separator: "\n")
+  }
+
+  func exportJSON() -> String {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    guard let data = try? encoder.encode(activeProfile.rules) else { return "[]" }
+    return String(decoding: data, as: UTF8.self)
+  }
+
+  func importBulk(text: String, defaultGroup: String = "General") -> (added: Int, skipped: Int) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return (0, 0) }
+
+    var updated = activeProfile
+    var existing = Set(updated.rules.map(\.target))
+    var added = 0
+    var skipped = 0
+
+    // Attempt JSON array of RuleDTO first
+    if trimmed.hasPrefix("["), let data = trimmed.data(using: .utf8),
+      let decoded = try? JSONDecoder().decode([RuleDTO].self, from: data)
+    {
+      for item in decoded {
+        guard let parsed = RuleTargetNormalizer.parse(item.target, preserveExact: item.kind == .exact),
+          !existing.contains(parsed.target),
+          updated.rules.count < 512
+        else {
+          skipped += 1
+          continue
+        }
+        updated.rules.append(
+          RuleDTO(
+            target: parsed.target,
+            action: item.action,
+            kind: item.kind == .exact ? .exact : parsed.kind,
+            enabled: item.enabled,
+            group: item.group))
+        existing.insert(parsed.target)
+        added += 1
+      }
+      activeProfile = updated
+      saveSettings()
+      Task { await applyRulesIfArmed() }
+      return (added, skipped)
+    }
+
+    // Parse line-based text (supports TSV target<tab>action<tab>group or plain domain list)
+    let lines = trimmed.components(separatedBy: .newlines)
+    for rawLine in lines {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if line.isEmpty || line.hasPrefix("#") { continue }
+      let parts = line.components(separatedBy: CharacterSet(charactersIn: "\t,;"))
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+      guard let first = parts.first, let parsed = RuleTargetNormalizer.parse(first) else {
+        skipped += 1
+        continue
+      }
+      guard !existing.contains(parsed.target), updated.rules.count < 512 else {
+        skipped += 1
+        continue
+      }
+      var action: RuleAction = .direct
+      if parts.count >= 2, let parsedAction = RuleAction(rawValue: parts[1].lowercased()) {
+        action = parsedAction
+      }
+      let group = parts.count >= 3 ? parts[2] : defaultGroup
+      updated.rules.append(
+        RuleDTO(
+          target: parsed.target,
+          action: action,
+          kind: parsed.kind,
+          enabled: true,
+          group: group))
+      existing.insert(parsed.target)
+      added += 1
+    }
+
+    activeProfile = updated
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+    return (added, skipped)
+  }
+
+  // MARK: - Verification Helper
+
+  func runLeakVerification(autoAddCanary: Bool = false) {
+    if autoAddCanary, let host = URL(string: settings.directCanaryURL)?.host?.lowercased() {
+      _ = addQuickRule(rawInput: host, action: .direct, group: "Verification")
+    }
+    Task {
+      if autoAddCanary && isArmed {
+        try? await Task.sleep(nanoseconds: 350_000_000)
+      }
+      await verifier.runVerification(
+        rules: activeProfile.rules,
+        directCanaryURLString: settings.directCanaryURL,
+        vpnCanaryURLString: settings.vpnCanaryURL,
+        vpnHasIPv6: effectiveVPN.hasIPv6,
+        daemonArmed: isArmed,
+        fa: fa
+      )
+    }
+  }
+
+  // MARK: - Diagnostics & Uninstall
+
+  func fetchLogs(limit: Int = 200) async {
+    guard !logsLoading else { return }
+    logsLoading = true
+    logsError = nil
+    defer { logsLoading = false }
+
+    do {
+      let res = try await daemonClient.getLogs(limit: limit)
+      self.logs = res.entries
+      evaluateDNSPoisoningNotice(fromLogEntries: res.entries)
+    } catch let err as DaemonError {
+      self.logsError = err.localizedMessage(fa: fa)
+    } catch {
+      self.logsError = error.localizedDescription
+    }
+  }
+
+  func performUninstall(removeUserData: Bool) async {
+    guard !busy else { return }
+    busy = true
+    uninstalledNotice = nil
+    defer { busy = false }
+
+    do {
+      try? await LoginItemManager.setEnabled(false)
+      let res = try await daemonClient.selfUninstall(removeUserData: removeUserData)
+      if removeUserData {
+        try? fm.removeItem(at: appSupportDir)
+      }
+      self.daemonReachable = false
+      self.daemonStatus = DaemonStatus()
+      self.uninstalledNotice =
+        res.message
+        ?? t(
+          "سرویس DirectRoute با موفقیت حذف و تنظیمات شبکه بازگردانی شد.",
+          "DirectRoute background service was removed and network settings were restored.")
+      onMenuChange?()
+    } catch let err as DaemonError {
+      self.uninstalledNotice = err.localizedMessage(fa: fa)
+    } catch {
+      self.uninstalledNotice = error.localizedDescription
+    }
+  }
+
+  // MARK: - Browser & ISP DNS Advisories
+
+  func dismissDNSPoisoningNotice() {
+    if let key = lastMatchedDNSWarningKey {
+      dismissedDNSWarningKeys.insert(key)
+    }
+    dnsPoisoningNotice = nil
+  }
+
+  private func updateBrowserRefreshNoticeIfNeeded() {
+    guard isArmed, Self.hasOpenBrowser() else { return }
+    browserRefreshNotice = t(
+      "مرورگر شما باز است: اگر تب‌های باز قبلی به دلیل اتصال‌های فعال HTTP/2 هنوز روی VPN مانده‌اند، صفحه را رفرش (Refresh) کنید.",
+      "A browser is open: if an existing tab stays on VPN due to HTTP/2 connection pooling, refresh the tab."
+    )
+  }
+
+  private func evaluateDNSPoisoningNotice(fromLogEntries entries: [DaemonLogEntry]?) {
+    if let banner = statusBannerMessage, Self.isDNSPoisoningMessage(banner) {
+      let key = "banner|\(banner)"
+      if !dismissedDNSWarningKeys.contains(key) {
+        lastMatchedDNSWarningKey = key
+        lastDNSWarningRawMessage = banner
+        dnsPoisoningNotice = localizedDNSPoisoningMessage(from: banner)
+        return
+      }
+    }
+
+    if let err = daemonErrorMessage, Self.isDNSPoisoningMessage(err) {
+      let key = "lastError|\(err)"
+      if !dismissedDNSWarningKeys.contains(key) {
+        lastMatchedDNSWarningKey = key
+        lastDNSWarningRawMessage = err
+        dnsPoisoningNotice = localizedDNSPoisoningMessage(from: err)
+        return
+      }
+    }
+
+    if let entries {
+      for entry in entries.reversed() {
+        let isDNSOrWarning =
+          entry.component.lowercased() == "dns"
+          || entry.level.uppercased() == "WARN"
+          || entry.level.uppercased() == "ERROR"
+        guard isDNSOrWarning, Self.isDNSPoisoningMessage(entry.message) else { continue }
+        let key = "log|\(entry.timestamp)|\(entry.message)"
+        if !dismissedDNSWarningKeys.contains(key) {
+          lastMatchedDNSWarningKey = key
+          lastDNSWarningRawMessage = entry.message
+          dnsPoisoningNotice = localizedDNSPoisoningMessage(from: entry.message)
+        }
+        return
+      }
+    }
+  }
+
+  private func localizedDNSPoisoningMessage(from rawMessage: String) -> String {
+    if let domain = Self.extractPoisonedDomain(from: rawMessage) {
+      return t(
+        "دامنه «\(domain)» توسط DNS اینترنت اصلی (ISP) مسموم یا مسدود شده است. مسیر مستقیم خام نمی‌تواند سایت‌های فیلترشده توسط ISP (مانند YouTube) را باز کند؛ برای دسترسی با VPN آن را از فهرست مستقیم حذف یا روی «فقط از VPN» بگذارید.",
+        "ISP DNS poisoning/sinkhole detected for \"\(domain)\". Raw Direct bypass cannot unblock ISP-filtered sites (such as YouTube); remove it from Direct or set it to Force VPN."
+      )
+    }
+    return t(
+      "مسمومیت یا مسدودسازی DNS توسط اینترنت اصلی (ISP) شناسایی شد. مسیر مستقیم خام نمی‌تواند سایت‌های فیلترشده توسط ISP (مانند YouTube) را باز کند؛ برای دسترسی با VPN آن دامنه را از فهرست مستقیم حذف یا روی «فقط از VPN» بگذارید.",
+      "ISP DNS poisoning/sinkhole detected. Raw Direct bypass cannot unblock ISP-filtered sites (such as YouTube); remove filtered domains from Direct or set them to Force VPN."
+    )
+  }
+
+  static func isDNSPoisoningMessage(_ message: String) -> Bool {
+    let lower = message.lowercased()
+    if lower.contains("sinkhole")
+      || lower.contains("poison")
+      || lower.contains("errdnssinkholed")
+      || lower.contains("blocked by isp")
+      || lower.contains("10.10.34.")
+    {
+      return true
+    }
+    return lower.contains("dns")
+      && (lower.contains("hijack") || lower.contains("spoof") || lower.contains("filtered"))
+  }
+
+  static func extractPoisonedDomain(from message: String) -> String? {
+    let tokens = message.split(whereSeparator: { $0.isWhitespace })
+    guard let idx = tokens.firstIndex(where: { $0.lowercased() == "domain" }),
+      tokens.indices.contains(idx + 1)
+    else { return nil }
+    let candidate = String(tokens[idx + 1])
+      .trimmingCharacters(in: CharacterSet(charactersIn: ".,:;\"'()[]"))
+    return candidate.contains(".") ? candidate : nil
+  }
+
+  static func hasOpenBrowser() -> Bool {
+    let knownBundleIDs: Set<String> = [
+      "com.apple.safari",
+      "com.google.chrome",
+      "com.google.chrome.canary",
+      "org.chromium.chromium",
+      "com.brave.browser",
+      "org.mozilla.firefox",
+      "org.mozilla.firefoxdeveloperedition",
+      "com.microsoft.edgemac",
+      "company.thebrowser.browser",
+      "com.operasoftware.opera",
+      "com.vivaldi.vivaldi",
+    ]
+    let knownNames: Set<String> = [
+      "safari", "google chrome", "chrome", "brave browser", "brave",
+      "firefox", "microsoft edge", "arc", "opera", "vivaldi", "chromium",
+    ]
+    return NSWorkspace.shared.runningApplications.contains { app in
+      if let bundle = app.bundleIdentifier?.lowercased(), knownBundleIDs.contains(bundle) {
+        return true
+      }
+      if let name = app.localizedName?.lowercased(), knownNames.contains(name) {
+        return true
+      }
+      return false
+    }
+  }
+}

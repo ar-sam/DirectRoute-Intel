@@ -1,5 +1,5 @@
-.DS_Store
 *.pkg
-.pytest_cache/
-__pycache__/
+daemon/bin/
+.DS_Store
 .antigravity/
+__pycache__/
