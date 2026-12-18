@@ -119,6 +119,8 @@ func TestFilterVPNPIDsAndNetConfigMonitor(t *testing.T) {
 		{PID: 11, Name: "amneziawg-go", Path: "/Applications/AmneziaVPN.app/Contents/MacOS/amneziawg-go"},
 		{PID: 12, Name: "nesessionmanager", Path: "/usr/libexec/nesessionmanager"},
 		{PID: 13, Name: "xray", Path: "/usr/local/bin/xray"},
+		{PID: 18, Name: "OpenVPN Connect", Path: "/Applications/OpenVPN Connect/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect"},
+		{PID: 19, Name: "ovpnhelper", Path: "/Library/Frameworks/OVPNHelper.framework/Versions/Current/usr/sbin/ovpnhelper"},
 		{PID: 14, Name: "Google Chrome Helper", Path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"},
 		{PID: 15, Name: "language_server_macos_arm64", Path: "/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server"},
 		{PID: 16, Name: "DirectRoute", Path: "/Applications/DirectRoute.app/Contents/MacOS/DirectRoute"},
@@ -129,7 +131,7 @@ func TestFilterVPNPIDsAndNetConfigMonitor(t *testing.T) {
 		{PID: 21, Proto: 6, LocalPort: 443, IsListen: false, ProcName: "ssh"},
 	}
 	got := filterVPNPIDs(procs, eps, []uint16{10808, 10820}, 999)
-	want := []int{10, 11, 12, 13, 20}
+	want := []int{10, 11, 12, 13, 18, 19, 20}
 	if len(got) != len(want) {
 		t.Fatalf("filterVPNPIDs got %v, want %v", got, want)
 	}

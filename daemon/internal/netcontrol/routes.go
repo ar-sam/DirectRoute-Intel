@@ -134,6 +134,15 @@ func (rm *RouteManager) ConfigureUTUN(ctx context.Context, utunName string, gwIP
 	if rm.fakePrefix.IsValid() && rm.fakePrefix != fakePrefix {
 		_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", rm.fakePrefix.String())
 	}
+	// Remove any leftover candidate Fake-IP /16 routes still pointing to utunName
+	ownIdx := rm.getIfaceIndex(utunName)
+	if ownIdx > 0 {
+		for _, r := range rm.getV4Routes() {
+			if r.ifIndex == ownIdx && isCandidateFakePrefix(r.dst) && r.dst != fakePrefix {
+				_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", r.dst.String())
+			}
+		}
+	}
 	_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", fakePrefix.String())
 	if err := rm.runner.RunRoute(ctx, "-n", "add", "-net", fakePrefix.String(), "-interface", utunName); err != nil {
 		return false, err

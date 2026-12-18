@@ -2,6 +2,7 @@ package logbuf
 
 import (
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,6 +51,9 @@ func (b *Buffer) Logf(level, component, format string, args ...any) {
 		b.entries = append(b.entries, e)
 	}
 	b.mu.Unlock()
+	if level == "WARN" || level == "ERROR" || component == "daemon" || component == "ipc" || component == "netcontrol" || component == "power" || component == "uninstall" {
+		fmt.Fprintf(os.Stderr, "%s [%s] %s: %s\n", e.Timestamp, e.Level, e.Component, e.Message)
+	}
 }
 
 func (b *Buffer) Info(component, format string, args ...any) {

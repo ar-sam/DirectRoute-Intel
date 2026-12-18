@@ -224,9 +224,9 @@ func (sm *StateMachine) watchLoop(ctx context.Context, stopCh chan struct{}, don
 	processSignal := func(fromSC bool) {
 		recentlySelf := false
 		if fromSC {
-			recentlySelf = sm.recentlySelfDNS(350 * time.Millisecond)
+			recentlySelf = sm.recentlySelfDNS(1500 * time.Millisecond)
 		} else {
-			recentlySelf = sm.routes.RecentlyMutated(250 * time.Millisecond)
+			recentlySelf = sm.routes.RecentlyMutated(500 * time.Millisecond)
 		}
 
 		needSettle, refreshNow := sm.handleTransitionEvent(ctx, fromSC, recentlySelf)
@@ -327,9 +327,10 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 		return false, false
 	}
 
-	// Already armed with same VPN interface/kind: check for in-place node switch / DNS / peer / PID change
+	// Already armed with same VPN interface/kind: refresh ONLY when discovered targets changed
+	// (avoids self-triggered SCDynamicStore DNS / route reconcile storms).
 	if curState == ipc.StateArmed {
-		if fromSC || snapshotTargetsChanged(prevSnap, snap) {
+		if snapshotTargetsChanged(prevSnap, snap) {
 			return false, true
 		}
 		return false, false

@@ -2,10 +2,10 @@
 set -euo pipefail
 export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
-# DirectRoute v1.0.0 live root packet-capture & leak verification suite.
+# DirectRoute v1.0.1 live root packet-capture & leak verification suite.
 # Requires:
 #   - Root privileges (sudo) for simultaneous tcpdump captures and kill -9 recovery checks
-#   - DirectRoute-1.0.0.pkg installed and DirectRoute armed with rules covering DIRECT_HOST
+#   - DirectRoute-1.0.1.pkg installed and DirectRoute armed with rules covering DIRECT_HOST
 #   - Active VPN session(s) (Happ TUN, Happ Proxy, OpenVPN, AmneziaVPN)
 
 if [[ "$(uname -s)" != "Darwin" ]]; then

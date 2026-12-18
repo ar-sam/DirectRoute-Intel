@@ -1,18 +1,18 @@
-# DirectRoute 1.0.0 for Intel macOS 12+
+# DirectRoute 1.0.1 for Intel macOS 12+
 
 [فارسی](README-fa.md) · [Technical Audit (FA)](AUDIT-fa.md) · [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases/latest)
 
 DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling utility built so selected websites and services (such as Iranian banking portals, government services, and local platforms) bypass your VPN directly over your physical connection, while all other TCP, UDP, DNS, QUIC, and WebRTC traffic remains protected inside your active VPN.
 
-## Key Capabilities (v1.0.0)
+## Key Capabilities (v1.0.1)
 
 - **Smart Domain & URL Matching (Default `domain` Rule):** Pasting a bare domain (`myip.com`) or full URL (`https://www.example.com/path?x=1`) defaults to matching both the apex domain and all subdomains (`example.com` + `*.example.com`). Explicit `=host` (or *Exact host only*), `*.subdomain`, `IP`, `CIDR`, and `block` / `vpn` overrides remain supported with strict precedence (`block` > `exact` > `domain`/`wildcard` > `ip`/`cidr` > default `vpn` or `block`).
-- **Order-Independent Operation:** Start your VPN first and then DirectRoute—or enable DirectRoute first (`ArmedWaitingForVPN` standby) and connect your VPN later. An event-driven `PF_ROUTE` + `SCDynamicStore` watcher settles new tunnels cleanly before arming and flushes capture routes immediately on VPN drop.
+- **Order-Independent Operation & Collision-Free Fake-IP:** Start your VPN first and then DirectRoute—or enable DirectRoute first (`ArmedWaitingForVPN` standby) and connect your VPN later. An event-driven `PF_ROUTE` + `SCDynamicStore` watcher settles new tunnels cleanly before arming, excludes DirectRoute's own `utun*` Fake-IP routes from collision checks so the Fake-IP subnet stays rock-solid, and flushes capture routes immediately on VPN drop.
 - **Zero-Disruption Isolation for Unrelated Apps:**
   - Pre-existing OS `-ifscope` routes (`configd`) are preserved on enable and disable.
-  - Active VPN/proxy daemon PIDs (`Tunnel`, `openvpn`, `ovpnagent`, `amneziawg-go`, `wireguard-go`, `xray`, `sing-box`, `clash`, `mihomo`, `racoon`, `nesessionmanager`) are exempt in both TUN and Proxy modes.
-  - Unrelated established connections (IDEs, SSH, terminals, downloads, and VPN outer tunnels) pass through unmodified via Darwin `SOCK_RAW` (`IP_HDRINCL` + `IP_BOUND_IF`)—never reset.
-  - Existing browser tabs (`Chrome`, `Safari`, `WebKit`, `Firefox`, `Brave`, `Arc`, `Edge`, `Opera`) matching Direct rules are reset surgically on ports `80`/`443` alongside live rule-change flow eviction and DNS cache flushing, so open tabs switch without restarting the browser.
+  - Active VPN/proxy daemon PIDs (`Tunnel`, `OpenVPN Connect`, `openvpn`, `ovpnagent`, `ovpnhelper`, `amneziawg-go`, `wireguard-go`, `xray`, `sing-box`, `clash`, `mihomo`, `racoon`, `nesessionmanager`) are exempt in both TUN and Proxy modes.
+  - Unrelated established connections (`AntiGravity`, `SSH`, terminals, downloads, and VPN outer tunnels) pass through unmodified via Darwin `SOCK_RAW` (`IP_HDRINCL` + `IP_BOUND_IF`)—never reset.
+  - Pre-existing browser HTTP/HTTPS & HTTP/3 QUIC sessions (`Chrome`, `Safari`, `WebKit`/`com.apple.WebKi`, `Firefox`, `Brave`, `Arc`, `Edge`, `Opera`) bound to the VPN tunnel on ports `80`/`443` are reset cleanly (`TCP RST` / `ICMPv4 Port Unreachable`) alongside live rule-change flow eviction and DNS cache flushing, so open tabs switch immediately without restarting the browser.
 - **Unified Fake-IP, Fast DNS & Strict Anti-Poisoning:**
   - Both `direct` and `vpn` lookups receive collision-avoiding `Fake-IP` (`TTL=1s`) responses while suppressing `AAAA` (when physical IPv6 is absent) and `HTTPS` (Type 65) `ech` negotiation so TLS ECH cannot force Direct sites back through the VPN.
   - Direct upstream resolution uses a hedged DoH/DoT circuit breaker (`200ms` head-start, `120s` cooldown when blocked) with physical `UDP/53` fallback and an internal `A` cache (`30s–300s`).
@@ -42,16 +42,16 @@ DirectRoute v1.0.0 replaces the legacy v0.6.0 PAC/SOCKS5 gateway (`engine.c`) wi
 
 ## Installation & macOS 15–26 Gatekeeper Note
 
-DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.0.0.pkg`. Daily toggling, rule edits, login startup, and VPN switches require no password prompt.
+DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.0.1.pkg`. Daily toggling, rule edits, login startup, and VPN switches require no password prompt.
 
-1. Verify the SHA-256 checksum of `DirectRoute-1.0.0.pkg`:
+1. Verify the SHA-256 checksum of `DirectRoute-1.0.1.pkg`:
    ```text
-   43525019d9b8d42112970c0094b36ea52791caf868e8193d6e0436700760da38
+   b72685a7827371af2c7cb2fe944efd0f9d5b7defd974747e86e337a464c8469c
    ```
 2. Because binaries are ad-hoc signed (`codesign --sign - --options runtime`) and the `.pkg` is not Apple-notarized, Gatekeeper on **macOS 15–26** may block double-clicking a downloaded `.pkg`. Install from Terminal after clearing quarantine (or use **System Settings → Privacy & Security → Open Anyway**):
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.0.0.pkg
-   sudo installer -pkg DirectRoute-1.0.0.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.0.1.pkg
+   sudo installer -pkg DirectRoute-1.0.1.pkg -target /
    open /Applications/DirectRoute.app
    ```
 3. To remove DirectRoute completely, use the in-app **Uninstall** button or run `./Uninstall.command`.
@@ -72,4 +72,4 @@ DirectRoute requires administrator privileges **once during installation** via `
   ```
 
 > [!IMPORTANT]
-> **Verification boundary:** Automated shell lint, Go `-race` tests across all 9 testable packages, Swift model/migration tests (`tests/test_swift_models.swift`), and `.pkg` `CDHash`/signature/`otool -L`/`plutil` verification (`tests/test_pkg_verify.py`) pass in `./tests/run_all.sh`. Live `sudo`/`tcpdump` capture tests in `tests/verify_live_leaks.sh` require interactive root execution on the target host alongside active VPN connections.
+> **Verification boundary:** Automated shell lint, Go `-race` tests across all 9 testable packages, Swift model/migration tests (`tests/test_swift_models.swift`), and `.pkg` `CDHash`/signature/`otool -L`/`plutil` verification (`tests/test_pkg_verify.py`) pass in `./tests/run_all.sh`, and live non-root OpenVPN Connect split-egress, DNS stability, DoH block, and AntiGravity isolation probes passed on `macOS 26.7.1 x86_64`. Full packet-capture (`sudo`/`tcpdump`) tests in `tests/verify_live_leaks.sh` require interactive root execution on the target host alongside active VPN connections.

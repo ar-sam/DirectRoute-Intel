@@ -1,6 +1,6 @@
-# گزارش ممیزی، رفع اشکال و بازطراحی DirectRoute نسخهٔ ۱٫۰٫۰ (۱۷ دسامبر ۲۰۲۶)
+# گزارش ممیزی، رفع اشکال و بازطراحی DirectRoute نسخهٔ ۱٫۰٫۱ (۱۸ دسامبر ۲۰۲۶)
 
-این گزارش وضعیت معماری **DirectRoute v1.0.0**، تمام اصلاحات امنیتی و شبکه‌ای انجام‌شده پس از بازنگری نسخهٔ ۰٫۶٫۰ و آزمایش‌های زنده روی `macOS 26.7.1 x86_64`، و تفکیک دقیق میان **آزمون‌های خودکار تأییدشده** و **آزمون‌های زندهٔ نیازمند `sudo` / `tcpdump`** را مستند می‌کند.
+این گزارش وضعیت معماری **DirectRoute v1.0.1**، تمام اصلاحات امنیتی و شبکه‌ای انجام‌شده پس از بازنگری نسخهٔ ۰٫۶٫۰ و آزمایش‌های زنده با **Happ** و **OpenVPN Connect** روی `macOS 26.7.1 x86_64`، و تفکیک دقیق میان **آزمون‌های تأییدشده** و **آزمون‌های نیازمند `sudo` / `tcpdump`** را مستند می‌کند.
 
 ## ۱. تغییر معماری از ۰٫۶٫۰ به ۱٫۰٫۰
 
@@ -26,13 +26,19 @@
    - شنودگر `SCDynamicStore` (`netwatch.go`) به `PF_ROUTE` اضافه شد و `ifaceSnapHasRoutableTunnel` همراه با پنجرهٔ تثبیت `500ms` (حداکثر `3s`) حالت `VPN -> DirectRoute` و `DirectRoute -> VPN` را یکسان پشتیبانی می‌کند.
    - نوع پیش‌فرض `domain` (`KindDomain` / `RuleKind.domain`) برای تطبیق خودکار دامنه و زیردامنه‌ها (`www.`) به‌همراه مهاجرت خودکار اسکیمای ۳ و ارتقای اسکریپت‌های نصب (`preinstall`/`postinstall` با انتظار برای خروج آسنکرون `launchd` و تلاش مجدد `launchctl bootstrap`) تکمیل شد.
 
+5. **رفع چرخهٔ خودبرخورد Fake-IP و هم‌سازی کامل با OpenVPN Connect در ۱٫۰٫۱ (`discover.go`، `fakeip.go`، `routes.go`، `main.go`، `manager.go`، `proc.go`، `stack.go`، `logbuf.go`):**
+   - حذف مسیرهای متعلق به خود `ownUTUN` از حلقهٔ `v4Routes` و `SelectNonCollidingSubnetIgnoring` تا Fake-IP هرگز با خودش برخورد نکند و طوفان `198.19 ↔ 100.65` و `FlushSystemDNSCache` برای همیشه متوقف شود.
+   - اجرای `ConfigureUTUN` پیش از `dnsSrv.Start`، پوشش `FlushSystemDNSCache` در `MarkSelfDNSMutation`، و محدودسازی `fromSC` در `StateArmed` فقط به زمان تغییر واقعی هدف‌ها (`snapshotTargetsChanged`).
+   - نگهداری پول‌های قبلی (`gracePools`) و مسدودسازی Fake-IPهای یتیم، شناسایی پردازش‌های `OpenVPN Connect` و `ovpnhelper` و نام ۱۵ کاراکتری `com.apple.WebKi`، و بازنشانی نشست‌های باز TCP/QUIC مرورگرها روی `VPNIP` (با عبور کامل `AntiGravity` و `OpenVPN Connect`).
+
 ## ۳. وضعیت دقیق راستی‌آزمایی
 
-### الف) موارد تأییدشده در محیط ساخت و آزمون خودکار (`./tests/run_all.sh`)
+### الف) موارد تأییدشده در محیط ساخت، آزمون خودکار و تست زندهٔ غیرروت (`./tests/run_all.sh` + OpenVPN Connect)
 
 - **هستهٔ Go (`daemon/`):** اجرای `GOTOOLCHAIN=local CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=12.0 go test -race -count=1 ./...` روی تمام ۹ بستهٔ تست‌پذیر (`cmd/directrouted`، `internal/darwin`، `internal/dns`، `internal/egress`، `internal/ipc`، `internal/netcontrol`، `internal/policy`، `internal/router`، `internal/sni`) — **همه PASS**.
 - **کامپایل C11 و Swift:** کامپایل `daemon/egress/direct_egress.c` با `-Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2` و `source/*.swift` با `-warnings-as-errors` (`x86_64-apple-macos12.0`)؛ اجرای `tests/test_swift_models.swift` (`SwiftModelsTests: ALL PASS`).
-- **بسته‌بندی و `CDHash` (`tests/test_pkg_verify.py`):** بازکردن `DirectRoute-1.0.0.pkg` (`SHA-256: 43525019d9b8d42112970c0094b36ea52791caf868e8193d6e0436700760da38`)، تطابق `CDHash` اپ (`0f8e0f2495c5d8b937c5f4ff90a608ce5dd32735`) با `main.pinnedAppCDHash` در `co.directroute.daemon`، تأیید `codesign --verify --deep --strict`، بررسی وابستگی‌های سیستمی با `otool -L`، `plutil -lint` و `bash -n` — **OK**.
+- **بسته‌بندی و `CDHash` (`tests/test_pkg_verify.py`):** بازکردن `DirectRoute-1.0.1.pkg` (`SHA-256: b72685a7827371af2c7cb2fe944efd0f9d5b7defd974747e86e337a464c8469c`)، تطابق `CDHash` اپ (`e93a23eef7678ed06e57ff50d2a5e503110992b9`) با `main.pinnedAppCDHash` در `co.directroute.daemon`، تأیید `codesign --verify --deep --strict`، بررسی وابستگی‌های سیستمی با `otool -L`، `plutil -lint` و `bash -n` — **OK**.
+- **راستی‌آزمایی زنده روی `OpenVPN Connect` (`utun11`):** پایداری کامل DNS روی `198.19.0.1` بدون جابه‌جایی، خروج مستقیم سایت‌های هدف و زیردامنه‌ها (`37.148.72.254`) و عبور سایر مقصدها (`15.204.156.222`)، مسدودسازی `DoH` (`1.1.1.1:443`) و سلامت سوکت‌های `AntiGravity` (`language_server`) و `OpenVPN Connect`.
 
 ### ب) موارد نیازمند اجرای دستی زنده با `sudo` / `tcpdump` (`tests/verify_live_leaks.sh`)
 

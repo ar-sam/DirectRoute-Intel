@@ -27,7 +27,7 @@ import (
 
 const (
 	defaultEgressPath = "/Library/PrivilegedHelperTools/direct-egress"
-	daemonVersion     = "1.0.0"
+	daemonVersion     = "1.0.1"
 )
 
 // Set at link time via -ldflags "-X main.pinnedAppCDHash=<40hex>"
@@ -207,8 +207,9 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 		a.lastPhyGW = snap.PhysicalGateway
 	}
 
+	dnsChanged := false
 	if !a.fakeCfg.Prefix.IsValid() || prefixCollides(a.fakeCfg.Prefix, snap.BusyPrefixes) {
-		newCfg := dns.SelectNonCollidingSubnet(snap.BusyPrefixes)
+		newCfg := dns.SelectNonCollidingSubnetIgnoring(snap.BusyPrefixes, a.utunName)
 		pool, err := dns.NewFakeIPPool(newCfg.Prefix, 65000)
 		if err != nil {
 			return err
@@ -217,18 +218,16 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 			a.dnsSrv.Stop()
 			a.dnsSrv = nil
 		}
+		if a.fakeCfg.Prefix.IsValid() && a.fakeCfg.Prefix != newCfg.Prefix {
+			a.logs.Info("netcontrol", "Fake-IP subnet changed %s -> %s to avoid collision", a.fakeCfg.Prefix, newCfg.Prefix)
+		}
 		a.fakeCfg = newCfg
 		a.fakePool = pool
 		if a.dohRes == nil {
 			a.dohRes = dns.NewPhysicalDoHResolver(directDialAdapter{app: a}, snap.PhysicalDNS)
 		}
 		a.dnsSrv = dns.NewServer(a.policy, a.fakePool, a.dohRes, a.logs)
-		if a.rtr != nil {
-			a.rtr.UpdateFakePool(a.fakePool, a.dnsSrv)
-			if err := a.dnsSrv.Start(net.JoinHostPort(a.fakeCfg.GatewayIP.String(), "53")); err != nil {
-				a.logs.Warn("dns", "host socket listener on %s:53 failed: %v", a.fakeCfg.GatewayIP, err)
-			}
-		}
+		dnsChanged = true
 	}
 
 	if a.dohRes != nil {
@@ -255,6 +254,11 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 		a.rtr = rtr
 		a.rtr.Start()
 		newRouter = true
+	} else if dnsChanged {
+		a.rtr.UpdateFakePool(a.fakePool, a.dnsSrv)
+	}
+
+	if newRouter || dnsChanged {
 		if err := a.dnsSrv.Start(net.JoinHostPort(a.fakeCfg.GatewayIP.String(), "53")); err != nil {
 			a.logs.Warn("dns", "host socket listener on %s:53 failed (utun fallback active): %v", a.fakeCfg.GatewayIP, err)
 		}
@@ -275,6 +279,7 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 		}
 		a.ephemeralDNSIP = gwStr
 		darwin.FlushSystemDNSCache()
+		a.sm.MarkSelfDNSMutation()
 	}
 	return nil
 }

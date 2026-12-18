@@ -89,8 +89,9 @@ type Router struct {
 	pf       *netcontrol.PFCoordinator
 	logs     *logbuf.Buffer
 
-	targetMu sync.RWMutex
-	target   RouteTarget
+	targetMu   sync.RWMutex
+	target     RouteTarget
+	gracePools []*dns.FakeIPPool
 
 	tcpFlowsMu     sync.Mutex
 	activeTCPFlows map[tcpFlowKey]*tcpFlowState
@@ -645,19 +646,19 @@ func (r *Router) ingestUTUNPacket(family uint32, ipPkt []byte) {
 			}
 			flags := ipPkt[ihl+13]
 			if (flags&0x02) == 0 && (flags&0x04) == 0 {
-				if !r.hasTCPFlow(flowKey) {
-					t := r.getTarget()
-					if (flowKey.DstPort == 80 || flowKey.DstPort == 443) && r.isBrowserDirectResetCandidate(flowKey, t) {
-						if rst := BuildIPv4TCPRST(ipPkt); rst != nil {
-							r.writeRawUTUNPacket(syscall.AF_INET, rst)
-						}
-						return
+			if !r.hasTCPFlow(flowKey) {
+				t := r.getTarget()
+				if (flowKey.DstPort == 80 || flowKey.DstPort == 443) && r.isBrowserResetCandidate(flowKey.SrcIP, flowKey.SrcPort, flowKey.DstIP, flowKey.DstPort, syscall.IPPROTO_TCP, t) {
+					if rst := BuildIPv4TCPRST(ipPkt); rst != nil {
+						r.writeRawUTUNPacket(syscall.AF_INET, rst)
 					}
-					// Zero-collateral passthrough for all other unknown mid-stream TCP flows
-					// (e.g. AntiGravity language_server, Happ Tunnel, ssh, etc.)
-					r.passthroughIPv4Packet(flowKey.SrcIP, t, ipPkt)
 					return
 				}
+				// Zero-collateral passthrough for all other unknown mid-stream TCP flows
+				// (e.g. AntiGravity language_server, Happ Tunnel, OpenVPN Connect, ssh, etc.)
+				r.passthroughIPv4Packet(flowKey.SrcIP, t, ipPkt)
+				return
+			}
 			} else if (flags&0x02) != 0 && (flags&0x04) == 0 {
 				r.addTCPFlowPending(flowKey)
 			} else if (flags&0x04) != 0 {
@@ -753,10 +754,17 @@ func (r *Router) relayTCPFlow(flowKey tcpFlowKey, clientConn net.Conn, dstIP net
 
 	pool := r.getPool()
 	var fakeDomain string
-	isFakeIP := pool != nil && pool.Contains(dstIP)
-	if isFakeIP {
+	isFakeIP := false
+	if pool != nil && pool.Contains(dstIP) {
+		isFakeIP = true
 		fakeDomain, _ = pool.Acquire(dstIP)
 		defer pool.Release(dstIP)
+	} else if dom, ok := r.lookupGraceFakeDomain(dstIP); ok {
+		isFakeIP = true
+		fakeDomain = dom
+	} else if dns.IsCandidateFakeIP(dstIP) && (!t.VPNIP.IsValid() || !r.isCandidateFakePoolVPNRange(t, dstIP)) {
+		// Orphaned Fake-IP from an older/wiped pool: reject cleanly instead of dialing a synthetic IP.
+		return
 	}
 
 	// VPN-daemon exemption in BOTH TUN and Proxy modes BEFORE transparent DNS interception & ActionVPN
@@ -968,6 +976,13 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 	t := r.getTarget()
 	pool := r.getPool()
 	isFake := pool != nil && pool.Contains(dstIP)
+	var graceDomain string
+	if !isFake {
+		if dom, ok := r.lookupGraceFakeDomain(dstIP); ok {
+			isFake = true
+			graceDomain = dom
+		}
+	}
 
 	// VPN-daemon exemption in BOTH TUN and Proxy modes BEFORE transparent DNS interception & BlockDoH
 	vpnPIDs := allVPNPIDs(t)
@@ -1002,9 +1017,16 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 	key := NATKey{Src: srcAP, Initial: dstAP}
 	ent, ok := r.nat.Get(key)
 	if !ok {
-		// Unknown non-Initial QUIC short-header packets: passthrough if from VPNPID or PhyIP/VPNIP, else drop
+		// Unknown non-Initial QUIC short-header packets:
+		// reset pre-existing browser QUIC sessions bound to VPNIP (User Q1) while passing through VPN/non-browser UDP.
 		if dstPort == 443 && (len(payload) == 0 || (payload[0]&0x80) == 0) {
 			if !isFake {
+				if t.VPNIP.IsValid() && srcIP == t.VPNIP && r.isBrowserResetCandidate(srcIP, srcPort, dstIP, dstPort, syscall.IPPROTO_UDP, t) {
+					if unreach := BuildICMPv4PortUnreachable(ipPkt); unreach != nil {
+						r.writeRawUTUNPacket(syscall.AF_INET, unreach)
+					}
+					return
+				}
 				if (t.PhyIP.IsValid() && srcIP == t.PhyIP) || (t.VPNIP.IsValid() && srcIP == t.VPNIP) {
 					r.passthroughIPv4Packet(srcIP, t, ipPkt)
 				} else if vpnOwned && t.PhyIfIndex > 0 && r.rawSendFn != nil {
@@ -1021,10 +1043,22 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 	}
 
 	if !ok {
+		if !isFake && dns.IsCandidateFakeIP(dstIP) && (!t.VPNIP.IsValid() || !r.isCandidateFakePoolVPNRange(t, dstIP)) {
+			// Orphaned Fake-IP from an older/wiped pool: synthesize ICMP Port Unreachable for QUIC/443 and drop cleanly.
+			if dstPort == 443 {
+				if unreach := BuildICMPv4PortUnreachable(ipPkt); unreach != nil {
+					r.writeRawUTUNPacket(syscall.AF_INET, unreach)
+				}
+			}
+			return
+		}
 		var fip netip.Addr
 		var fdom string
 		if isFake {
-			if dom, aok := pool.Acquire(dstIP); aok {
+			if graceDomain != "" {
+				fip = dstIP
+				fdom = graceDomain
+			} else if dom, aok := pool.Acquire(dstIP); aok {
 				fip = dstIP
 				fdom = dom
 			}
@@ -1304,6 +1338,9 @@ func (r *Router) handleICMPv4(ipPkt []byte, ihl int) {
 	isFake := pool != nil && pool.Contains(dstIP)
 	if isFake {
 		host, _ = pool.Lookup(dstIP)
+	} else if dom, ok := r.lookupGraceFakeDomain(dstIP); ok {
+		isFake = true
+		host = dom
 	}
 	var evalIP netip.Addr
 	if !isFake {
@@ -1625,9 +1662,41 @@ func openICMPBoundIF(ifIdx uint32) (*os.File, error) {
 
 func (r *Router) UpdateFakePool(pool *dns.FakeIPPool, dnsSrv *dns.Server) {
 	r.targetMu.Lock()
+	oldPool := r.pool
 	r.pool = pool
 	r.dnsSrv = dnsSrv
+	if oldPool != nil && oldPool != pool {
+		r.gracePools = append([]*dns.FakeIPPool{oldPool}, r.gracePools...)
+		if len(r.gracePools) > 2 {
+			r.gracePools = r.gracePools[:2]
+		}
+	}
 	r.targetMu.Unlock()
+}
+
+func (r *Router) lookupGraceFakeDomain(ip netip.Addr) (string, bool) {
+	r.targetMu.RLock()
+	gps := append([]*dns.FakeIPPool(nil), r.gracePools...)
+	r.targetMu.RUnlock()
+	for _, gp := range gps {
+		if gp != nil && gp.Contains(ip) {
+			if dom, ok := gp.Lookup(ip); ok {
+				return dom, true
+			}
+		}
+	}
+	return "", false
+}
+
+// isCandidateFakePoolVPNRange distinguishes e.g. Happ's own 198.18.0.0/15 Fake-IP range from orphaned DirectRoute Fake-IPs.
+func (r *Router) isCandidateFakePoolVPNRange(t RouteTarget, dstIP netip.Addr) bool {
+	if !t.VPNIP.IsValid() {
+		return false
+	}
+	if netip.MustParsePrefix("198.18.0.0/15").Contains(t.VPNIP.Unmap()) && netip.MustParsePrefix("198.18.0.0/15").Contains(dstIP.Unmap()) {
+		return true
+	}
+	return false
 }
 
 func (r *Router) dialTCPDirectWithPF(t RouteTarget, dialAP netip.AddrPort) (net.Conn, error) {
@@ -1703,7 +1772,7 @@ func isBrowserProcessName(procName string) bool {
 	if l == "" {
 		return false
 	}
-	for _, tok := range []string{"google chrome", "chrome", "safari", "webkit", "firefox", "brave", "opera"} {
+	for _, tok := range []string{"google chrome", "chrome", "safari", "webkit", "com.apple.webki", "firefox", "brave", "opera"} {
 		if strings.Contains(l, tok) {
 			return true
 		}
@@ -1717,13 +1786,14 @@ func isBrowserProcessName(procName string) bool {
 	return false
 }
 
-func (r *Router) isBrowserDirectResetCandidate(flowKey tcpFlowKey, t RouteTarget) bool {
-	if flowKey.DstPort != 80 && flowKey.DstPort != 443 {
+func (r *Router) isBrowserResetCandidate(srcIP netip.Addr, srcPort uint16, dstIP netip.Addr, dstPort uint16, proto uint8, t RouteTarget) bool {
+	if dstPort != 80 && dstPort != 443 {
 		return false
 	}
-	inResetTargets := r.hasResetTargetIP(flowKey.DstIP)
-	explicitRule := r.policy != nil && r.policy.MatchesExplicitDirectOrBlockIP(flowKey.DstIP)
-	if !inResetTargets && !explicitRule {
+	onVPNIP := t.VPNIP.IsValid() && srcIP.Unmap() == t.VPNIP.Unmap()
+	inResetTargets := r.hasResetTargetIP(dstIP)
+	explicitRule := r.policy != nil && r.policy.MatchesExplicitDirectOrBlockIP(dstIP)
+	if !onVPNIP && !inResetTargets && !explicitRule {
 		return false
 	}
 
@@ -1738,16 +1808,28 @@ func (r *Router) isBrowserDirectResetCandidate(flowKey tcpFlowKey, t RouteTarget
 		}
 	}
 
-	dstIP := flowKey.DstIP.Unmap()
+	dIP := dstIP.Unmap()
 	for _, ep := range eps {
-		if ep.Proto == syscall.IPPROTO_TCP && ep.LocalPort == flowKey.SrcPort && ep.RemotePort == flowKey.DstPort && ep.RemoteAddr.Unmap() == dstIP {
-			if _, isVPN := vpnSet[ep.PID]; isVPN {
-				return false
-			}
-			return isBrowserProcessName(ep.ProcName)
+		if ep.Proto != proto || ep.LocalPort != srcPort {
+			continue
+		}
+		matchedRemote := (ep.RemotePort == dstPort && ep.RemoteAddr.Unmap() == dIP) ||
+			(proto == syscall.IPPROTO_UDP && ep.RemotePort == 0)
+		if !matchedRemote {
+			continue
+		}
+		if _, isVPN := vpnSet[ep.PID]; isVPN {
+			return false
+		}
+		if isBrowserProcessName(ep.ProcName) {
+			return true
 		}
 	}
 	return false
+}
+
+func (r *Router) isBrowserDirectResetCandidate(flowKey tcpFlowKey, t RouteTarget) bool {
+	return r.isBrowserResetCandidate(flowKey.SrcIP, flowKey.SrcPort, flowKey.DstIP, flowKey.DstPort, syscall.IPPROTO_TCP, t)
 }
 
 func (r *Router) passthroughIPv4Packet(srcIP netip.Addr, t RouteTarget, ipPkt []byte) {

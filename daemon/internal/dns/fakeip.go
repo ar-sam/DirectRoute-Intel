@@ -32,11 +32,21 @@ var candidateFakeSubnets = func() []netip.Prefix {
 // SelectNonCollidingSubnet picks a /16 Fake-IP range that does not overlap
 // any currently active interface subnet or explicit avoidPrefixes.
 func SelectNonCollidingSubnet(avoidPrefixes []netip.Prefix) FakeIPConfig {
+	return SelectNonCollidingSubnetIgnoring(avoidPrefixes, "")
+}
+
+// SelectNonCollidingSubnetIgnoring picks a /16 Fake-IP range that does not overlap
+// any currently active interface subnet (excluding ignoreIface, e.g. DirectRoute's own utun)
+// or explicit avoidPrefixes.
+func SelectNonCollidingSubnetIgnoring(avoidPrefixes []netip.Prefix, ignoreIface string) FakeIPConfig {
 	busy := make([]netip.Prefix, 0, len(avoidPrefixes)+16)
 	busy = append(busy, avoidPrefixes...)
 
 	if ifaces, err := net.Interfaces(); err == nil {
 		for _, ifc := range ifaces {
+			if ignoreIface != "" && ifc.Name == ignoreIface {
+				continue
+			}
 			addrs, err := ifc.Addrs()
 			if err != nil {
 				continue
@@ -74,6 +84,24 @@ func SelectNonCollidingSubnet(avoidPrefixes []netip.Prefix) FakeIPConfig {
 		GatewayIP: gw,
 		PeerIP:    peer,
 	}
+}
+
+// IsCandidateFakeIP returns true if ip belongs to any candidate Fake-IP /16
+// range (198.18.0.0/15 or 100.65.0.0..100.126.0.0/16).
+func IsCandidateFakeIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	if !ip.Is4() {
+		return false
+	}
+	for _, cand := range candidateFakeSubnets {
+		if cand.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 type fakeEntry struct {

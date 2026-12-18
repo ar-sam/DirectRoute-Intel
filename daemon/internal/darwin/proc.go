@@ -26,7 +26,10 @@ var knownVPNDaemonNames = []string{
 	"tunnel",
 	"tunnel.appex",
 	"openvpn",
+	"openvpn connect",
+	"openvpn connect helper",
 	"ovpnagent",
+	"ovpnhelper",
 	"amneziawg-go",
 	"wireguard-go",
 	"xray",
@@ -35,6 +38,39 @@ var knownVPNDaemonNames = []string{
 	"mihomo",
 	"racoon",
 	"nesessionmanager",
+}
+
+func isOpenVPNProcess(p ProcessInfo) bool {
+	if p.PID <= 0 || p.PID == os.Getpid() {
+		return false
+	}
+	lname := strings.ToLower(strings.TrimSpace(p.Name))
+	lpath := strings.ToLower(strings.TrimSpace(p.Path))
+	lbase := strings.ToLower(filepath.Base(lpath))
+	if strings.Contains(lbase, "directroute") || strings.Contains(lbase, "direct-egress") {
+		return false
+	}
+	return strings.HasPrefix(lname, "openvpn") ||
+		strings.HasPrefix(lbase, "openvpn") ||
+		lname == "ovpnagent" || lbase == "ovpnagent" ||
+		lname == "ovpnhelper" || lbase == "ovpnhelper" ||
+		strings.Contains(lpath, "openvpnconnect.framework") ||
+		strings.Contains(lpath, "ovpnhelper.framework") ||
+		strings.Contains(lpath, "openvpn connect.app")
+}
+
+// HasOpenVPNProcess returns true if OpenVPN Connect or openvpn daemon processes are running.
+func HasOpenVPNProcess() bool {
+	procs, err := ListProcesses()
+	if err != nil {
+		return false
+	}
+	for _, p := range procs {
+		if isOpenVPNProcess(p) {
+			return true
+		}
+	}
+	return false
 }
 
 func ListProcesses() ([]ProcessInfo, error) {
@@ -70,7 +106,7 @@ func isKnownVPNDaemonProcess(p ProcessInfo) bool {
 	if strings.Contains(lbase, "directroute") || strings.Contains(lbase, "direct-egress") {
 		return false
 	}
-	if strings.Contains(lpath, "tunnel.appex") {
+	if isOpenVPNProcess(p) || strings.Contains(lpath, "tunnel.appex") {
 		return true
 	}
 	for _, known := range knownVPNDaemonNames {

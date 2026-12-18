@@ -53,6 +53,7 @@ type discoverDeps struct {
 	v6Routes     func() []routeEntry
 	proxyScan    func([]uint16) (uint16, int, string, []netip.Addr, error)
 	vpnPIDs      func([]uint16) []int
+	hasOpenVPN   func() bool
 	getDNS       func(string, ...netip.Addr) []netip.Addr
 	littleSnitch func() bool
 }
@@ -83,6 +84,7 @@ func defaultDiscoverDeps() discoverDeps {
 		v6Routes:     fetchIPv6Routes,
 		proxyScan:    darwin.DiscoverProxyListenersAndPeers,
 		vpnPIDs:      darwin.DiscoverVPNPIDs,
+		hasOpenVPN:   darwin.HasOpenVPNProcess,
 		getDNS:       darwin.GetInterfaceDNSServers,
 		littleSnitch: darwin.IsLittleSnitchRunning,
 	}
@@ -103,9 +105,13 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 	ifaces := deps.ifaces()
 	ifByIndex := make(map[int]ifaceSnapshot, len(ifaces))
 	ifByName := make(map[string]ifaceSnapshot, len(ifaces))
+	ownIdx := 0
 	for _, ifc := range ifaces {
 		ifByIndex[ifc.Index] = ifc
 		ifByName[ifc.Name] = ifc
+		if ownUTUN != "" && ifc.Name == ownUTUN {
+			ownIdx = ifc.Index
+		}
 	}
 
 	v4Routes := deps.v4Routes()
@@ -156,6 +162,10 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 		}
 	}
 	for _, r := range v4Routes {
+		// Never treat DirectRoute's own utun Fake-IP route as an external collision
+		if ownIdx > 0 && r.ifIndex == ownIdx {
+			continue
+		}
 		if r.dst.Addr().IsValid() && !r.dst.Addr().IsUnspecified() && !r.dst.Addr().IsMulticast() && r.dst.Bits() >= 8 && r.dst.Bits() <= 24 {
 			snap.BusyPrefixes = append(snap.BusyPrefixes, r.dst)
 		}
@@ -183,7 +193,8 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 
 	if vpnIF != "" {
 		// TUN-Mode VPN: never scrape /32 routes or scan proxy sockets
-		kind, name := classifyVPNInterface(vpnIF, ifByIndex[vpnIdx].Addrs, amnAnchorPresent)
+		hasOpenVPN := deps.hasOpenVPN != nil && deps.hasOpenVPN()
+		kind, name := classifyVPNInterface(vpnIF, ifByIndex[vpnIdx].Addrs, amnAnchorPresent, hasOpenVPN)
 		ifName := vpnIF
 		snap.ActiveVPN = ipc.ActiveVPNInfo{
 			Kind:             kind,
@@ -315,7 +326,7 @@ func ifaceSnapHasRoutableTunnel(ifc ifaceSnapshot, v4Routes, v6Routes []routeEnt
 	return false
 }
 
-func classifyVPNInterface(ifName string, addrs []netip.Prefix, amnAnchor bool) (ipc.ActiveVPNKind, string) {
+func classifyVPNInterface(ifName string, addrs []netip.Prefix, amnAnchor bool, hasOpenVPN bool) (ipc.ActiveVPNKind, string) {
 	if strings.HasPrefix(ifName, "ipsec") {
 		return ipc.VPNKindIKEv2, "IKEv2 (" + ifName + ")"
 	}
@@ -326,6 +337,9 @@ func classifyVPNInterface(ifName string, addrs []netip.Prefix, amnAnchor bool) (
 		if netip.MustParsePrefix("198.18.0.0/15").Contains(p.Addr()) {
 			return ipc.VPNKindHappTun, "Happ (" + ifName + ")"
 		}
+	}
+	if hasOpenVPN {
+		return ipc.VPNKindOpenVPN, "OpenVPN (" + ifName + ")"
 	}
 	if strings.HasPrefix(ifName, "ppp") {
 		return ipc.VPNKindOther, "PPP (" + ifName + ")"

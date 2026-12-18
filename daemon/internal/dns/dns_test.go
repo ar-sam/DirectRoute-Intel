@@ -448,6 +448,12 @@ func TestSelectNonCollidingSubnetAvoidsHapp19818(t *testing.T) {
 	if netip.MustParsePrefix("198.18.0.0/15").Overlaps(cfg.Prefix) {
 		t.Fatalf("chosen Fake-IP prefix %v overlaps Happ 198.18.0.0/15", cfg.Prefix)
 	}
+	if !IsCandidateFakeIP(netip.MustParseAddr("198.19.0.17")) || !IsCandidateFakeIP(netip.MustParseAddr("100.65.0.17")) {
+		t.Fatal("expected IsCandidateFakeIP to match both 198.19.0.17 and 100.65.0.17")
+	}
+	if IsCandidateFakeIP(netip.MustParseAddr("8.8.8.8")) {
+		t.Fatal("expected IsCandidateFakeIP(8.8.8.8) == false")
+	}
 }
 
 func TestIsKnownDoHHostname(t *testing.T) {

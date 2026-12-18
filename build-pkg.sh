@@ -4,7 +4,7 @@ export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 cd "$(/usr/bin/dirname "$0")"
 ROOT="$PWD"
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 PKG_ID="co.directroute.v3.pkg"
 OUT="$ROOT/DirectRoute-$VERSION.pkg"
 
@@ -102,7 +102,7 @@ cp "$ROOT/packaging/preinstall" "$SCRIPTS/preinstall"
 cp "$ROOT/packaging/postinstall" "$SCRIPTS/postinstall"
 chmod 0755 "$SCRIPTS/preinstall" "$SCRIPTS/postinstall"
 
-# Package DirectRoute-1.0.0.pkg.
+# Package DirectRoute-1.0.1.pkg.
 pkgbuild --analyze --root "$PAYLOAD" "$WORK/components.plist"
 plutil -replace 0.BundleIsRelocatable -bool NO "$WORK/components.plist"
 plutil -replace 0.BundleOverwriteAction -string upgrade "$WORK/components.plist"

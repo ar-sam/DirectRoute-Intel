@@ -668,14 +668,37 @@ func TestSurgicalBrowserResetVsZeroCollateralPassthrough(t *testing.T) {
 		t.Fatalf("expected surgical TCP RST for WebKit Direct CIDR, got n=%d err=%v", n2, err2)
 	}
 
-	// 8. After 15s TTL expires, Chrome packet to 142.250.185.78 is passed through instead of RST!
+	// 8. Browser (Chrome) UDP/443 short-header QUIC on VPNIP -> MUST get ICMPv4 Port Unreachable
+	chromeQUIC := makeRawIPv4UDP(vpnIP, [4]byte{142, 250, 185, 78}, 41001, 443, []byte{0x40, 1, 2, 3})
+	r.scanSocketsFn = func() ([]darwin.SocketEndpoint, error) {
+		return []darwin.SocketEndpoint{
+			{PID: 101, Proto: syscall.IPPROTO_TCP, LocalPort: 41001, RemotePort: 443, RemoteAddr: netip.MustParseAddr("142.250.185.78"), ProcName: "Google Chrome Helper"},
+			{PID: 101, Proto: syscall.IPPROTO_UDP, LocalPort: 41001, RemotePort: 443, RemoteAddr: netip.MustParseAddr("142.250.185.78"), ProcName: "Google Chrome Helper"},
+			{PID: 102, Proto: syscall.IPPROTO_TCP, LocalPort: 41002, RemotePort: 443, RemoteAddr: netip.MustParseAddr("5.6.7.8"), ProcName: "com.apple.WebKi"},
+		}, nil
+	}
+	r.ingestUTUNPacket(syscall.AF_INET, chromeQUIC)
+	n3, err3 := pr.Read(buf)
+	if err3 != nil || n3 < 56 || buf[4+9] != 1 || buf[4+20] != 3 || buf[4+21] != 3 {
+		t.Fatalf("expected ICMPv4 Port Unreachable for pre-existing Chrome QUIC on VPNIP, got n=%d err=%v", n3, err3)
+	}
+
+	// 9. After 15s TTL expires: non-VPNIP (phyIP) Chrome packet to non-Direct IP passes through,
+	// while pre-existing VPNIP browser packet STILL resets so tabs switch off VPN cleanly.
 	fakeNow = fakeNow.Add(16 * time.Second)
-	r.ingestUTUNPacket(syscall.AF_INET, chromePkt)
+	chromePhyPkt := makeRawIPv4TCP(phyIP, [4]byte{142, 250, 185, 78}, 41001, 443, 10, 20, 0x18, []byte("GET"))
+	r.ingestUTUNPacket(syscall.AF_INET, chromePhyPkt)
 	rawMu.Lock()
-	if len(rawSent) != 6 || rawSent[5].ifIdx != 12 {
-		t.Fatalf("expected expired ResetTargetIP to passthrough, got rawSent=%d", len(rawSent))
+	if len(rawSent) != 6 || rawSent[5].ifIdx != 5 {
+		t.Fatalf("expected expired ResetTargetIP on phyIP to passthrough, got rawSent=%+v", rawSent)
 	}
 	rawMu.Unlock()
+
+	r.ingestUTUNPacket(syscall.AF_INET, chromePkt)
+	n4, err4 := pr.Read(buf)
+	if err4 != nil || n4 != 44 || buf[4+33] != 0x04 {
+		t.Fatalf("expected pre-existing Chrome TCP on VPNIP to still reset after TTL, got n=%d err=%v", n4, err4)
+	}
 }
 
 func TestEvictChangedFlowsTCPAndQUIC(t *testing.T) {

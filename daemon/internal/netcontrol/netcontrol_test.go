@@ -497,3 +497,57 @@ func TestOrderIndependentStateMachineSettleAndImmediateFlush(t *testing.T) {
 		t.Fatalf("VPN drop flush exceeded 200ms: %v", time.Since(tDrop))
 	}
 }
+
+func TestOwnUTUNRouteExcludedFromBusyPrefixesAndUnchangedFromSCIgnored(t *testing.T) {
+	deps := discoverDeps{
+		ifaces: func() []ifaceSnapshot {
+			return []ifaceSnapshot{
+				{Name: "en0", Index: 5, Flags: net.FlagUp, Addrs: []netip.Prefix{netip.MustParsePrefix("192.168.0.2/24")}},
+				{Name: "utun8", Index: 15, Flags: net.FlagUp, Addrs: []netip.Prefix{netip.MustParsePrefix("198.19.0.1/16")}},
+				{Name: "utun11", Index: 18, Flags: net.FlagUp, Addrs: []netip.Prefix{netip.MustParsePrefix("172.16.7.21/22")}},
+			}
+		},
+		v4Routes: func() []routeEntry {
+			return []routeEntry{
+				{dst: netip.MustParsePrefix("0.0.0.0/0"), gateway: netip.MustParseAddr("192.168.0.1"), ifIndex: 5},
+				// DirectRoute's own Fake-IP /16 route on utun8 must NEVER cause a self-collision!
+				{dst: netip.MustParsePrefix("198.19.0.0/16"), ifIndex: 15},
+				{dst: netip.MustParsePrefix("0.0.0.0/1"), gateway: netip.MustParseAddr("172.16.0.1"), ifIndex: 18},
+				{dst: netip.MustParsePrefix("172.16.4.0/22"), gateway: netip.MustParseAddr("172.16.7.21"), ifIndex: 18},
+			}
+		},
+		v6Routes:     func() []routeEntry { return nil },
+		hasOpenVPN:   func() bool { return true },
+		getDNS:       func(string, ...netip.Addr) []netip.Addr { return nil },
+		littleSnitch: func() bool { return false },
+	}
+	snap := discoverWithDeps("utun8", false, false, deps)
+	if snap.ActiveVPN.Kind != ipc.VPNKindOpenVPN {
+		t.Fatalf("expected OpenVPN classification, got %v (%s)", snap.ActiveVPN.Kind, snap.ActiveVPN.Name)
+	}
+	ownPfx := netip.MustParsePrefix("198.19.0.0/16")
+	for _, b := range snap.BusyPrefixes {
+		if b.Overlaps(ownPfx) {
+			t.Fatalf("own utun8 Fake-IP prefix %s leaked into BusyPrefixes: %v", ownPfx, snap.BusyPrefixes)
+		}
+	}
+
+	// Verify fromSC without target changes does not re-arm in StateArmed
+	mr := &mockRouteRunner{}
+	rm := NewRouteManager(mr)
+	pf := NewPFCoordinator(&mockPFRunner{})
+	var armCount atomic.Int32
+	sm := NewStateMachine(rm, pf, nil, func(Snapshot) error {
+		armCount.Add(1)
+		return nil
+	}, nil)
+	sm.SetUTUNInfo("utun8", "198.19.0.0/16")
+	sm.discoverFn = func(string, bool, bool) Snapshot { return snap }
+	ctx := context.Background()
+	sm.Enable(ctx)
+	before := armCount.Load()
+	needSettle, refreshNow := sm.handleTransitionEvent(ctx, true, false)
+	if needSettle || refreshNow || armCount.Load() != before {
+		t.Fatalf("unchanged fromSC event must not re-reconcile (needSettle=%v refreshNow=%v arms=%d->%d)", needSettle, refreshNow, before, armCount.Load())
+	}
+}
