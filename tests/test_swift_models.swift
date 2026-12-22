@@ -28,6 +28,8 @@ struct SwiftModelsTestRunner {
     testRuleKindAndDTO()
     testSharedCDNAdvisor()
     try testV060SettingsMigration()
+    try testV4SettingsAndDNSMode()
+    try testDaemonStatusV120Fields()
     testLocalization()
 
     if failures > 0 {
@@ -217,7 +219,7 @@ struct SwiftModelsTestRunner {
 
     let reencodedData = try JSONEncoder().encode(decoded)
     let rawObj = try JSONSerialization.jsonObject(with: reencodedData) as? [String: Any]
-    checkEqual(rawObj?["schemaVersion"] as? Int, 3, "re-encoded schemaVersion is 3")
+    checkEqual(rawObj?["schemaVersion"] as? Int, 4, "re-encoded schemaVersion is 4")
     checkEqual(rawObj?["strictUnlisted"] as? Bool, true, "re-encoded strictUnlisted preserved")
     checkEqual(rawObj?["launchAtLogin"] as? Bool, false, "re-encoded launchAtLogin preserved")
     checkEqual(rawObj?["autoEnableOnLaunch"] as? Bool, false, "re-encoded autoEnableOnLaunch preserved")
@@ -285,6 +287,121 @@ struct SwiftModelsTestRunner {
     let emptyProfilesJSON = #"{"profiles":[]}"#.data(using: .utf8)!
     let emptyDecoded = try JSONDecoder().decode(AppSettings.self, from: emptyProfilesJSON)
     checkEqual(emptyDecoded.profiles.count, 1, "empty profiles falls back to default profile")
+  }
+
+  private static func testV4SettingsAndDNSMode() throws {
+    // RuleDTO dnsMode decoding & defaults
+    let defaultModeJSON = #"{"target":"shaparak.ir","action":"direct"}"#.data(using: .utf8)!
+    let defaultModeDTO = try JSONDecoder().decode(RuleDTO.self, from: defaultModeJSON)
+    checkEqual(defaultModeDTO.dnsMode, .auto, "missing dnsMode defaults to .auto")
+
+    let localModeJSON = #"{"target":"intranet.local","action":"direct","dnsMode":"local_dhcp"}"#.data(using: .utf8)!
+    let localModeDTO = try JSONDecoder().decode(RuleDTO.self, from: localModeJSON)
+    checkEqual(localModeDTO.dnsMode, .localDHCP, "local_dhcp alias decodes to .localDHCP")
+
+    let encModeJSON = #"{"target":"api.example.com","action":"direct","dnsMode":"DoH"}"#.data(using: .utf8)!
+    let encModeDTO = try JSONDecoder().decode(RuleDTO.self, from: encModeJSON)
+    checkEqual(encModeDTO.dnsMode, .encrypted, "DoH alias decodes to .encrypted")
+
+    let unknownModeJSON = #"{"target":"example.com","action":"direct","dnsMode":"bogus"}"#.data(using: .utf8)!
+    let unknownModeDTO = try JSONDecoder().decode(RuleDTO.self, from: unknownModeJSON)
+    checkEqual(unknownModeDTO.dnsMode, .auto, "unknown dnsMode falls back to .auto")
+
+    // v3 -> v4 migration sanitizes invalid customProxyPort / non-https customDoHURL and trims whitespace
+    let v3InvalidJSON = """
+    {
+      "schemaVersion": 3,
+      "strictKillSwitch": true,
+      "keepDaemonOnQuit": true,
+      "customProxyPort": 70000,
+      "customDoHURL": "http://1.1.1.1/dns-query",
+      "customDoTHost": "  dns.quad9.net  ",
+      "customDoHBootstrapIP": "   ",
+      "profiles": [
+        {
+          "name": "v3",
+          "rules": [
+            { "target": "shaparak.ir", "action": "direct", "kind": "domain" }
+          ]
+        }
+      ]
+    }
+    """.data(using: .utf8)!
+    let v3Migrated = try JSONDecoder().decode(AppSettings.self, from: v3InvalidJSON)
+    checkEqual(v3Migrated.strictKillSwitch, true, "v3->v4 preserves strictKillSwitch")
+    checkEqual(v3Migrated.keepDaemonOnQuit, true, "v3->v4 preserves keepDaemonOnQuit")
+    checkEqual(v3Migrated.customProxyPort, nil, "v3->v4 clears out-of-range customProxyPort")
+    checkEqual(v3Migrated.customDoHURL, nil, "v3->v4 clears non-HTTPS customDoHURL")
+    checkEqual(v3Migrated.customDoTHost, "dns.quad9.net", "v3->v4 trims customDoTHost")
+    checkEqual(v3Migrated.customDoHBootstrapIP, nil, "v3->v4 clears blank customDoHBootstrapIP")
+    checkEqual(v3Migrated.profiles[0].rules[0].dnsMode, .auto, "v3->v4 defaults rule dnsMode to .auto")
+
+    // v4 round-trip preserves valid values
+    let v4JSON = """
+    {
+      "schemaVersion": 4,
+      "strictKillSwitch": true,
+      "keepDaemonOnQuit": false,
+      "customProxyPort": 10808,
+      "customDoHURL": "https://1.1.1.1/dns-query",
+      "customDoTHost": "cloudflare-dns.com",
+      "customDoHBootstrapIP": "1.1.1.1",
+      "profiles": [
+        {
+          "name": "v4",
+          "rules": [
+            { "target": "bank.ir", "action": "direct", "kind": "domain", "dnsMode": "localDHCP" },
+            { "target": "github.com", "action": "direct", "kind": "domain", "dnsMode": "encrypted" }
+          ]
+        }
+      ]
+    }
+    """.data(using: .utf8)!
+    let v4Decoded = try JSONDecoder().decode(AppSettings.self, from: v4JSON)
+    checkEqual(v4Decoded.schemaVersion, 4, "v4 schemaVersion preserved")
+    checkEqual(v4Decoded.customProxyPort, 10808, "v4 valid customProxyPort preserved")
+    checkEqual(v4Decoded.customDoHURL, "https://1.1.1.1/dns-query", "v4 valid customDoHURL preserved")
+    checkEqual(v4Decoded.customDoTHost, "cloudflare-dns.com", "v4 customDoTHost preserved")
+    checkEqual(v4Decoded.customDoHBootstrapIP, "1.1.1.1", "v4 customDoHBootstrapIP preserved")
+    checkEqual(v4Decoded.profiles[0].rules[0].dnsMode, .localDHCP, "v4 localDHCP preserved")
+    checkEqual(v4Decoded.profiles[0].rules[1].dnsMode, .encrypted, "v4 encrypted preserved")
+
+    let v4Reencoded = try JSONEncoder().encode(v4Decoded)
+    let v4Redecoded = try JSONDecoder().decode(AppSettings.self, from: v4Reencoded)
+    checkEqual(v4Redecoded.customProxyPort, 10808, "v4 round-trip customProxyPort")
+    checkEqual(v4Redecoded.customDoHURL, "https://1.1.1.1/dns-query", "v4 round-trip customDoHURL")
+    checkEqual(v4Redecoded.profiles[0].rules[1].dnsMode, .encrypted, "v4 round-trip dnsMode")
+  }
+
+  private static func testDaemonStatusV120Fields() throws {
+    // Backwards compatibility: older daemon omitting v1.2.0 fields
+    let oldStatusJSON = #"{"state":"armed","enabled":true,"ruleCount":3}"#.data(using: .utf8)!
+    let oldStatus = try JSONDecoder().decode(DaemonStatus.self, from: oldStatusJSON)
+    checkEqual(oldStatus.state, .armed, "old status state")
+    checkEqual(oldStatus.encryptedDNSDegraded, false, "omitted encryptedDNSDegraded defaults false")
+    checkEqual(oldStatus.strictKillSwitch, false, "omitted strictKillSwitch defaults false")
+    checkEqual(oldStatus.transitionGraceActive, false, "omitted transitionGraceActive defaults false")
+    checkEqual(oldStatus.dnsWarning, nil, "omitted dnsWarning defaults nil")
+
+    // v1.2.0 daemon status with new fields and retrying state
+    let newStatusJSON = """
+    {
+      "state": "retrying",
+      "enabled": true,
+      "daemonVersion": "1.2.0",
+      "encryptedDNSDegraded": true,
+      "strictKillSwitch": true,
+      "transitionGraceActive": true,
+      "dnsWarning": "Encrypted DNS degraded"
+    }
+    """.data(using: .utf8)!
+    let newStatus = try JSONDecoder().decode(DaemonStatus.self, from: newStatusJSON)
+    checkEqual(newStatus.state, .retrying, "retrying state decoded")
+    checkEqual(newStatus.daemonVersion, "1.2.0", "daemonVersion 1.2.0 decoded")
+    checkEqual(newStatus.encryptedDNSDegraded, true, "encryptedDNSDegraded decoded")
+    checkEqual(newStatus.strictKillSwitch, true, "strictKillSwitch decoded")
+    checkEqual(newStatus.transitionGraceActive, true, "transitionGraceActive decoded")
+    checkEqual(newStatus.dnsWarning, "Encrypted DNS degraded", "dnsWarning decoded")
   }
 
   private static func testLocalization() {

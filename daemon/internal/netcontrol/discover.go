@@ -1,6 +1,7 @@
 package netcontrol
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"co.directroute/daemon/internal/darwin"
 	"co.directroute/daemon/internal/ipc"
@@ -56,19 +58,27 @@ type DiscoverOptions struct {
 	SkipProxyScan bool
 	// SkipPIDScan skips process-table scanning (reusing caller's cached PIDs/LittleSnitch).
 	SkipPIDScan bool
+	// CustomProxyPort enables probing a user-specified loopback proxy port (1..65535).
+	CustomProxyPort int
 }
 
 type discoverDeps struct {
-	ifaces       func() []ifaceSnapshot
-	v4Routes     func() []routeEntry
-	v6Routes     func() []routeEntry
-	proxyScan    func([]uint16) (uint16, int, string, []netip.Addr, error)
-	listProcs    func() ([]darwin.ProcessInfo, error)
-	vpnPIDs      func([]uint16) []int
-	hasOpenVPN   func() bool
-	getDNS       func(string, ...netip.Addr) []netip.Addr
-	getSetupDNS  func(...netip.Addr) []netip.Addr
-	littleSnitch func() bool
+	ifaces          func() []ifaceSnapshot
+	v4Routes        func() []routeEntry
+	v6Routes        func() []routeEntry
+	proxyScan       func([]uint16) (uint16, int, string, []netip.Addr, error)
+	listProcs       func() ([]darwin.ProcessInfo, error)
+	vpnPIDs         func([]uint16) []int
+	hasOpenVPN      func() bool
+	getDNS          func(string, ...netip.Addr) []netip.Addr
+	getSetupDNS     func(...netip.Addr) []netip.Addr
+	getSetupDNSIF   func(string, ...netip.Addr) []netip.Addr
+	primaryIface    func() string
+	svcIPv4Ifaces   func() []string
+	globalProxies   func() []darwin.GlobalProxyEntry
+	utunOwnerPID    func(string) (int, bool)
+	probeProxy      func(uint16) bool
+	littleSnitch    func() bool
 }
 
 func defaultDiscoverDeps() discoverDeps {
@@ -93,12 +103,18 @@ func defaultDiscoverDeps() discoverDeps {
 			}
 			return out
 		},
-		v4Routes:    fetchIPv4Routes,
-		v6Routes:    fetchIPv6Routes,
-		proxyScan:   darwin.DiscoverProxyListenersAndPeers,
-		listProcs:   darwin.ListProcesses,
-		getDNS:      darwin.GetInterfaceDNSServers,
-		getSetupDNS: darwin.GetSetupDNSServers,
+		v4Routes:      fetchIPv4Routes,
+		v6Routes:      fetchIPv6Routes,
+		proxyScan:     darwin.DiscoverProxyListenersAndPeers,
+		listProcs:     darwin.ListProcesses,
+		getDNS:        darwin.GetInterfaceDNSServers,
+		getSetupDNS:   darwin.GetSetupDNSServers,
+		getSetupDNSIF: darwin.GetSetupDNSServersForInterface,
+		primaryIface:  darwin.GetPrimaryInterface,
+		svcIPv4Ifaces: darwin.GetServiceIPv4Interfaces,
+		globalProxies: darwin.GetGlobalProxies,
+		utunOwnerPID:  darwin.GetUTUNOwnerPID,
+		probeProxy:    probeLocalProxy,
 	}
 }
 
@@ -148,10 +164,12 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 		hasAmnezia   bool
 		littleSnitch bool
 		procVPNPIDs  []int
+		procs        []darwin.ProcessInfo
 		procsLoaded  bool
 	)
 	if !opt.SkipPIDScan && deps.listProcs != nil {
-		if procs, err := deps.listProcs(); err == nil {
+		if list, err := deps.listProcs(); err == nil {
+			procs = list
 			hasOpenVPN, hasAmnezia, littleSnitch, procVPNPIDs = scanProcsForDiscovery(procs)
 			procsLoaded = true
 		}
@@ -238,32 +256,52 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 		}
 	}
 
-	// 2. Discover active VPN interface (utun*, ipsec*, ppp* excluding ownUTUN)
-	var vpnIF string
-	var vpnIdx int
-	var vpnHasIPv6 bool
-	for _, ifc := range ifaces {
-		if ifc.Name == ownUTUN || ifc.Flags&net.FlagUp == 0 {
-			continue
-		}
-		if !isVPNCandidate(ifc.Name) {
-			continue
-		}
-		if !ifaceSnapHasRoutableTunnel(ifc, v4Routes, v6Routes) {
-			continue
-		}
-		vpnIF = ifc.Name
-		vpnIdx = ifc.Index
-		vpnHasIPv6 = hasGlobalIPv6Addrs(ifc.Addrs)
-		break
+	// 2. Deterministically elect active VPN interface (utun*, ipsec*, ppp* excluding ownUTUN):
+	//    (1) PrimaryInterface match, (2) active State:/Network/Service/<svc>/IPv4 reference,
+	//    (3) dual 0/1 + 128/1 route owner.
+	primaryIF := ""
+	if deps.primaryIface != nil {
+		primaryIF = deps.primaryIface()
 	}
+	var svcIFSet map[string]struct{}
+	if deps.svcIPv4Ifaces != nil {
+		if list := deps.svcIPv4Ifaces(); len(list) > 0 {
+			svcIFSet = make(map[string]struct{}, len(list))
+			for _, s := range list {
+				svcIFSet[s] = struct{}{}
+			}
+		}
+	}
+
+	vpnIF, vpnIdx, vpnHasIPv6 := electActiveVPNInterface(ownUTUN, ifaces, v4Routes, v6Routes, primaryIF, svcIFSet)
 
 	if vpnIF != "" {
 		// TUN-Mode VPN: strict TUN > Proxy precedence — never scan proxy sockets or scrape /32 routes.
+		ownerPID := 0
+		ownerOpenVPN := false
+		ownerAmnezia := false
+		ownerHapp := false
+		if strings.HasPrefix(vpnIF, "utun") && deps.utunOwnerPID != nil {
+			if pid, ok := deps.utunOwnerPID(vpnIF); ok && pid > 0 {
+				ownerPID = pid
+				ownerOpenVPN, ownerAmnezia, ownerHapp = classifyOwnerProcess(ownerPID, procs)
+			}
+		}
 		if !procsLoaded && !opt.SkipPIDScan && deps.hasOpenVPN != nil {
 			hasOpenVPN = deps.hasOpenVPN()
 		}
-		kind, name := classifyVPNInterfaceWithSignals(vpnIF, ifByIndex[vpnIdx].Addrs, pfActive, amnAnchorPresent, hasOpenVPN, hasAmnezia)
+		// Prefer per-utun owner PID attribution over global process existence when available.
+		effOpenVPN := hasOpenVPN
+		effAmnezia := hasAmnezia
+		if ownerPID > 0 && len(procs) > 0 {
+			effOpenVPN = ownerOpenVPN
+			effAmnezia = ownerAmnezia
+		}
+		kind, name := classifyVPNInterfaceWithSignals(vpnIF, ifByIndex[vpnIdx].Addrs, pfActive, amnAnchorPresent, effOpenVPN, effAmnezia)
+		if ownerHapp && kind != ipc.VPNKindHappTun {
+			kind = ipc.VPNKindHappTun
+			name = "Happ (" + vpnIF + ")"
+		}
 		ifName := vpnIF
 		snap.ActiveVPN = ipc.ActiveVPNInfo{
 			Kind:             kind,
@@ -274,10 +312,13 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 		}
 		snap.VPNIfIndex = uint32(vpnIdx)
 		snap.VPNIP = firstValidIPv4Addr(ifByIndex[vpnIdx].Addrs)
+		if ownerPID > 0 {
+			snap.VPNPIDs = mergeUniquePIDs(snap.VPNPIDs, []int{ownerPID})
+		}
 		if deps.getDNS != nil {
 			snap.VPNDNS = deps.getDNS(vpnIF)
 		}
-		if len(snap.VPNDNS) == 0 && deps.getSetupDNS != nil {
+		if len(snap.VPNDNS) == 0 && (deps.getSetupDNSIF != nil || deps.getSetupDNS != nil) {
 			var exclude []netip.Addr
 			if snap.PhysicalGateway.IsValid() {
 				exclude = append(exclude, snap.PhysicalGateway)
@@ -287,28 +328,40 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 					exclude = append(exclude, pd)
 				}
 			}
-			snap.VPNDNS = deps.getSetupDNS(exclude...)
+			if deps.getSetupDNSIF != nil {
+				snap.VPNDNS = deps.getSetupDNSIF(vpnIF, exclude...)
+			} else if deps.getSetupDNS != nil {
+				snap.VPNDNS = deps.getSetupDNS(exclude...)
+			}
 		}
 	} else if !opt.SkipProxyScan && deps.proxyScan != nil {
-		// Pure Proxy-Mode only: scan socket endpoints via proc_pidinfo
-		proxyPort, proxyPID, proxyProc, proxyPeers, _ := deps.proxyScan(DefaultProxyPorts)
-		sortAddrs(proxyPeers)
-		snap.ProxyPID = proxyPID
-		snap.ProxyRemoteIPs = proxyPeers
-		if proxyPort > 0 {
-			p := int(proxyPort)
-			name := "Happ (Proxy)"
-			kind := ipc.VPNKindHappProxy
-			if proxyProc != "" && !strings.Contains(strings.ToLower(proxyProc), "tunnel") && !strings.Contains(strings.ToLower(proxyProc), "happ") {
-				kind = ipc.VPNKindOther
-				name = proxyProc + " (Proxy)"
-			}
-			snap.ActiveVPN = ipc.ActiveVPNInfo{
-				Kind:             kind,
-				Name:             name,
-				ProxyPort:        &p,
-				KillSwitchActive: pfActive && amnAnchorPresent,
-				HasIPv6:          false,
+		// Phase 2B Proxy-Mode: only elect when State:/Network/Global/Proxies points to loopback
+		// OR user configured customProxyPort, AND fast liveness probe succeeds.
+		var globalEntries []darwin.GlobalProxyEntry
+		if deps.globalProxies != nil {
+			globalEntries = deps.globalProxies()
+		}
+		candPorts := selectProxyCandidatePorts(globalEntries, opt.CustomProxyPort)
+		if len(candPorts) > 0 {
+			proxyPort, proxyPID, proxyProc, proxyPeers, _ := deps.proxyScan(candPorts)
+			if proxyPort > 0 && (deps.probeProxy == nil || deps.probeProxy(proxyPort)) {
+				sortAddrs(proxyPeers)
+				snap.ProxyPID = proxyPID
+				snap.ProxyRemoteIPs = proxyPeers
+				p := int(proxyPort)
+				name := "Happ (Proxy)"
+				kind := ipc.VPNKindHappProxy
+				if proxyProc != "" && !strings.Contains(strings.ToLower(proxyProc), "tunnel") && !strings.Contains(strings.ToLower(proxyProc), "happ") {
+					kind = ipc.VPNKindOther
+					name = proxyProc + " (Proxy)"
+				}
+				snap.ActiveVPN = ipc.ActiveVPNInfo{
+					Kind:             kind,
+					Name:             name,
+					ProxyPort:        &p,
+					KillSwitchActive: pfActive && amnAnchorPresent,
+					HasIPv6:          false,
+				}
 			}
 		}
 	}
@@ -327,6 +380,160 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 	}
 
 	return snap
+}
+
+func hasDualSplitV4Routes(ifIdx int, v4Routes []routeEntry) bool {
+	hasLow := false
+	hasHigh := false
+	low := netip.MustParsePrefix("0.0.0.0/1")
+	high := netip.MustParsePrefix("128.0.0.0/1")
+	for _, r := range v4Routes {
+		if r.ifIndex != ifIdx || (r.flags&syscall.RTF_IFSCOPE) != 0 {
+			continue
+		}
+		if r.dst == low {
+			hasLow = true
+		} else if r.dst == high {
+			hasHigh = true
+		}
+	}
+	return hasLow && hasHigh
+}
+
+type vpnCandidateScore struct {
+	ifc     ifaceSnapshot
+	primary bool
+	inSvc   bool
+	dual01  bool
+	hasV6   bool
+}
+
+func electActiveVPNInterface(ownUTUN string, ifaces []ifaceSnapshot, v4Routes, v6Routes []routeEntry, primaryIF string, svcIFSet map[string]struct{}) (name string, index int, hasIPv6 bool) {
+	var cands []vpnCandidateScore
+	for _, ifc := range ifaces {
+		if ifc.Name == ownUTUN || ifc.Flags&net.FlagUp == 0 {
+			continue
+		}
+		if !isVPNCandidate(ifc.Name) {
+			continue
+		}
+		if !ifaceSnapHasRoutableTunnel(ifc, v4Routes, v6Routes) {
+			continue
+		}
+		_, inSvc := svcIFSet[ifc.Name]
+		cands = append(cands, vpnCandidateScore{
+			ifc:     ifc,
+			primary: primaryIF != "" && ifc.Name == primaryIF,
+			inSvc:   inSvc,
+			dual01:  hasDualSplitV4Routes(ifc.Index, v4Routes),
+			hasV6:   hasGlobalIPv6Addrs(ifc.Addrs),
+		})
+	}
+	if len(cands) == 0 {
+		return "", 0, false
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		a, b := cands[i], cands[j]
+		if a.primary != b.primary {
+			return a.primary
+		}
+		if a.inSvc != b.inSvc {
+			return a.inSvc
+		}
+		if a.dual01 != b.dual01 {
+			return a.dual01
+		}
+		if a.ifc.Index != b.ifc.Index {
+			return a.ifc.Index > b.ifc.Index
+		}
+		return a.ifc.Name < b.ifc.Name
+	})
+	best := cands[0]
+	return best.ifc.Name, best.ifc.Index, best.hasV6
+}
+
+func classifyOwnerProcess(pid int, procs []darwin.ProcessInfo) (isOpenVPN, isAmnezia, isHapp bool) {
+	for _, p := range procs {
+		if p.PID != pid {
+			continue
+		}
+		lname := strings.ToLower(strings.TrimSpace(p.Name))
+		lpath := strings.ToLower(strings.TrimSpace(p.Path))
+		lbase := strings.ToLower(filepath.Base(lpath))
+		if strings.HasPrefix(lname, "openvpn") || strings.HasPrefix(lbase, "openvpn") ||
+			lname == "ovpnagent" || lbase == "ovpnagent" || lname == "ovpnhelper" || lbase == "ovpnhelper" ||
+			strings.Contains(lpath, "openvpn") {
+			isOpenVPN = true
+		}
+		if strings.Contains(lname, "amnezia") || strings.Contains(lbase, "amnezia") || strings.Contains(lpath, "amnezia") {
+			isAmnezia = true
+		}
+		if strings.Contains(lname, "happ") || strings.Contains(lbase, "happ") ||
+			strings.Contains(lpath, "happ") || strings.Contains(lpath, "tunnel.appex") {
+			isHapp = true
+		}
+		return
+	}
+	return
+}
+
+func isLoopbackProxyHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "127.0.0.1" || h == "::1" || h == "localhost"
+}
+
+func selectProxyCandidatePorts(entries []darwin.GlobalProxyEntry, customPort int) []uint16 {
+	var out []uint16
+	seen := make(map[uint16]struct{})
+	add := func(p uint16) {
+		if p == 0 {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	if customPort >= 1 && customPort <= 65535 {
+		add(uint16(customPort))
+	}
+	for _, e := range entries {
+		if isLoopbackProxyHost(e.Host) {
+			add(e.Port)
+		}
+	}
+	return out
+}
+
+func probeLocalProxy(port uint16) bool {
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	conn, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(250 * time.Millisecond))
+	// Fast SOCKS5 greeting probe (0x05, 0x01, 0x00) -> expects 0x05 reply.
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err == nil {
+		var rep [2]byte
+		if n, rerr := conn.Read(rep[:]); rerr == nil && n >= 2 && rep[0] == 0x05 {
+			return true
+		}
+	}
+	// Fallback HTTP proxy liveness check.
+	hconn, herr := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+	if herr != nil {
+		return false
+	}
+	defer hconn.Close()
+	_ = hconn.SetDeadline(time.Now().Add(250 * time.Millisecond))
+	if _, err := hconn.Write([]byte("HEAD / HTTP/1.0\r\n\r\n")); err != nil {
+		return false
+	}
+	var buf [16]byte
+	n, rerr := hconn.Read(buf[:])
+	return rerr == nil && n >= 4 && strings.HasPrefix(string(buf[:n]), "HTTP/")
 }
 
 func sortAddrs(addrs []netip.Addr) {

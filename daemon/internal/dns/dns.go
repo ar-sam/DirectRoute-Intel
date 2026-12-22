@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,16 +25,28 @@ import (
 const (
 	TypeHTTPS      dnsmessage.Type = 65
 	echSvcParamKey uint16          = 5
-	fakeIPTTLSec   uint32          = 1
+	fakeIPTTLSec   uint32          = 5
 
-	defaultBreakerCooldown = 120 * time.Second
-	defaultHeadStart       = 200 * time.Millisecond
-	defaultResolveBudget   = 1500 * time.Millisecond
-	minRealACacheTTL       = 30 * time.Second
-	maxRealACacheTTL       = 300 * time.Second
+	breakerFailThreshold = 4
+	defaultHeadStart     = 350 * time.Millisecond
+	defaultResolveBudget = 2200 * time.Millisecond
+	minRealACacheTTL     = 30 * time.Second
+	maxRealACacheTTL     = 300 * time.Second
+	staleIfErrorTTL      = 15 * time.Minute
+	staleServeTTLSec     = uint32(5)
 )
 
-var ErrDNSSinkholed = errors.New("dns response poisoned/sinkholed")
+var breakerCooldownSteps = []time.Duration{
+	10 * time.Second,
+	20 * time.Second,
+	45 * time.Second,
+	60 * time.Second,
+}
+
+var (
+	ErrDNSSinkholed            = errors.New("dns response poisoned/sinkholed")
+	ErrEncryptedDNSUnavailable = errors.New("encrypted direct DNS resolvers unavailable")
+)
 
 var sinkholeBogonPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("10.0.0.0/8"),
@@ -44,6 +57,100 @@ var sinkholeBogonPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("192.168.0.0/16"),
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("198.18.0.0/15"),
+}
+
+var iranianSinkholePrefix = netip.MustParsePrefix("10.10.34.0/24")
+
+var iranianServiceSuffixes = []string{
+	"digikala.com",
+	"blubank.com",
+	"zarinpal.com",
+	"torob.com",
+	"aparat.com",
+	"filimo.com",
+	"telewebion.com",
+	"varzesh3.com",
+	"sheypoor.com",
+	"eitaa.com",
+	"basalam.com",
+	"snappfood.com",
+	"digiato.com",
+	"farsnews.com",
+	"tasnimnews.com",
+	"mehrnews.com",
+	"eghtesadonline.com",
+	"boursenews.ir",
+	"tsetmc.com",
+	"emofid.com",
+	"agah.com",
+	"farabixo.com",
+	"sb24.com",
+	"samanbank.com",
+	"parsian-bank.com",
+	"sina-bank.com",
+	"bankshahr.net",
+	"bale.ai",
+	"gap.im",
+	"abantether.com",
+	"banimode.com",
+	"khanoumi.com",
+	"lioncomputer.com",
+	"meghdadit.com",
+	"arzdigital.com",
+	"mihanblockchain.com",
+	"parsonline.com",
+	"sepehr360.com",
+	"flightio.com",
+	"mrbilit.com",
+	"jabama.com",
+	"otaghak.com",
+	"doctoreto.com",
+	"paziresh24.com",
+	"fidibo.com",
+	"taaghche.com",
+	"downloadha.com",
+	"asriran.com",
+	"achareh.co",
+	"ok-ex.io",
+	"sanjesh.org",
+}
+
+// IsDomesticDomain returns true if host is an Iranian .ir domain or matches a built-in
+// Iranian service suffix eligible for Split Direct DNS via en0 DHCP.
+func IsDomesticDomain(host string) bool {
+	h := normalizeDomain(host)
+	if h == "" {
+		return false
+	}
+	if h == "ir" || strings.HasSuffix(h, ".ir") {
+		return true
+	}
+	for _, suf := range iranianServiceSuffixes {
+		if h == suf || strings.HasSuffix(h, "."+suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDomesticSinkholedIP returns true only for targeted ISP sinkhole answers
+// (10.10.34.0/24, 0.0.0.0, ::, and 127.0.0.1/::1 for non-localhost names).
+// Legitimate RFC1918 LAN answers (e.g. 192.168.1.1, 10.0.0.5, 172.16.0.1) are ALLOWED.
+func IsDomesticSinkholedIP(ip netip.Addr, qname string) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	ip = ip.Unmap()
+	if ip.IsUnspecified() {
+		return true
+	}
+	if ip.IsLoopback() && !policy.IsProtectedLocalHost(qname) {
+		return true
+	}
+	if ip.Is4() && iranianSinkholePrefix.Contains(ip) {
+		return true
+	}
+	return false
 }
 
 // IsSinkholedOrBogonIP returns true for RFC1918, loopback, link-local, CGNAT,
@@ -184,55 +291,492 @@ type UpstreamResolver interface {
 	ResolveDirect(ctx context.Context, wireQuery []byte) ([]byte, error)
 }
 
-type aCacheEntry struct {
-	ips       []netip.Addr
-	expiresAt time.Time
+// ForwardFunc forwards non-A/AAAA/HTTPS record types (TXT, SRV, MX, CNAME, PTR, CAA, SVCB)
+// to the upstream resolver matching the policy action.
+type ForwardFunc func(ctx context.Context, action policy.Action, qname string, wireQuery []byte) ([]byte, error)
+
+type dohEndpoint struct {
+	addr       netip.AddrPort
+	url        string
+	serverName string
+	hostHeader string
 }
 
-// PhysicalDoHResolver resolves DNS over TLS/HTTPS or UDP/53 bound explicitly to the physical interface.
+type dotEndpoint struct {
+	addr       netip.AddrPort
+	serverName string
+}
+
+type dohPooledClient struct {
+	transport *http.Transport
+	client    *http.Client
+}
+
+type dotResult struct {
+	resp []byte
+	err  error
+}
+
+// dotConn maintains a persistent RFC 7766 pipelined TLS DoT connection with auto-reconnect.
+type dotConn struct {
+	dialer DirectDialer
+	ep     dotEndpoint
+	cache  tls.ClientSessionCache
+
+	mu      sync.Mutex
+	conn    *tls.Conn
+	writeMu sync.Mutex
+	nextID  uint16
+	pending map[uint16]chan dotResult
+	closed  bool
+}
+
+func newDotConn(dialer DirectDialer, ep dotEndpoint, cache tls.ClientSessionCache) *dotConn {
+	return &dotConn{
+		dialer:  dialer,
+		ep:      ep,
+		cache:   cache,
+		pending: make(map[uint16]chan dotResult),
+	}
+}
+
+func (d *dotConn) closeLocked(err error) {
+	if d.conn != nil {
+		_ = d.conn.Close()
+		d.conn = nil
+	}
+	for id, ch := range d.pending {
+		delete(d.pending, id)
+		ch <- dotResult{err: err}
+		close(ch)
+	}
+}
+
+func (d *dotConn) Close() {
+	d.mu.Lock()
+	d.closed = true
+	d.closeLocked(errors.New("dot connection closed"))
+	d.mu.Unlock()
+}
+
+func (d *dotConn) ensureConn(ctx context.Context) (*tls.Conn, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, errors.New("dot connection closed")
+	}
+	if d.conn != nil {
+		c := d.conn
+		d.mu.Unlock()
+		return c, nil
+	}
+	d.mu.Unlock()
+
+	rawConn, err := d.dialer.DialTCPDirect(ctx, d.ep.addr, 900*time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		ServerName:         d.ep.serverName,
+		MinVersion:         tls.VersionTLS12,
+		ClientSessionCache: d.cache,
+	})
+	hsCtx, hsCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer hsCancel()
+	if err := tlsConn.HandshakeContext(hsCtx); err != nil {
+		_ = tlsConn.Close()
+		return nil, err
+	}
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		_ = tlsConn.Close()
+		return nil, errors.New("dot connection closed")
+	}
+	if d.conn != nil {
+		existing := d.conn
+		d.mu.Unlock()
+		_ = tlsConn.Close()
+		return existing, nil
+	}
+	d.conn = tlsConn
+	go d.readLoop(tlsConn)
+	d.mu.Unlock()
+	return tlsConn, nil
+}
+
+func (d *dotConn) readLoop(c *tls.Conn) {
+	var lenBuf [2]byte
+	for {
+		_ = c.SetReadDeadline(time.Now().Add(90 * time.Second))
+		if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+			d.mu.Lock()
+			if d.conn == c {
+				d.closeLocked(err)
+			}
+			d.mu.Unlock()
+			return
+		}
+		n := int(binary.BigEndian.Uint16(lenBuf[:]))
+		if n < 12 || n > 65535 {
+			d.mu.Lock()
+			if d.conn == c {
+				d.closeLocked(errors.New("invalid DoT response length"))
+			}
+			d.mu.Unlock()
+			return
+		}
+		out := make([]byte, n)
+		if _, err := io.ReadFull(c, out); err != nil {
+			d.mu.Lock()
+			if d.conn == c {
+				d.closeLocked(err)
+			}
+			d.mu.Unlock()
+			return
+		}
+		txID := binary.BigEndian.Uint16(out[0:2])
+		d.mu.Lock()
+		ch, ok := d.pending[txID]
+		if ok {
+			delete(d.pending, txID)
+		}
+		d.mu.Unlock()
+		if ok {
+			ch <- dotResult{resp: out}
+			close(ch)
+		}
+	}
+}
+
+func (d *dotConn) query(ctx context.Context, wireQuery []byte) ([]byte, error) {
+	if len(wireQuery) < 2 || len(wireQuery) > 65535 {
+		return nil, errors.New("invalid dns query length")
+	}
+	c, err := d.ensureConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	origID := wireQuery[0:2]
+	qCopy := append([]byte(nil), wireQuery...)
+	ch := make(chan dotResult, 1)
+
+	d.mu.Lock()
+	var wireID uint16
+	for tries := 0; tries < 65536; tries++ {
+		d.nextID++
+		cand := d.nextID
+		if _, used := d.pending[cand]; !used {
+			wireID = cand
+			break
+		}
+	}
+	if _, used := d.pending[wireID]; used {
+		d.mu.Unlock()
+		return nil, errors.New("dot pipeline full")
+	}
+	d.pending[wireID] = ch
+	d.mu.Unlock()
+
+	binary.BigEndian.PutUint16(qCopy[0:2], wireID)
+	frame := make([]byte, 2+len(qCopy))
+	binary.BigEndian.PutUint16(frame[0:2], uint16(len(qCopy)))
+	copy(frame[2:], qCopy)
+
+	d.writeMu.Lock()
+	dl := time.Now().Add(2500 * time.Millisecond)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = c.SetWriteDeadline(dl)
+	_, werr := c.Write(frame)
+	d.writeMu.Unlock()
+	if werr != nil {
+		d.mu.Lock()
+		delete(d.pending, wireID)
+		if d.conn == c {
+			d.closeLocked(werr)
+		}
+		d.mu.Unlock()
+		return nil, werr
+	}
+
+	select {
+	case res, ok := <-ch:
+		if !ok {
+			return nil, errors.New("dot connection reset")
+		}
+		if res.err != nil {
+			return nil, res.err
+		}
+		if len(res.resp) >= 2 {
+			res.resp[0] = origID[0]
+			res.resp[1] = origID[1]
+		}
+		return res.resp, nil
+	case <-ctx.Done():
+		d.mu.Lock()
+		delete(d.pending, wireID)
+		d.mu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+type aCacheEntry struct {
+	ips        []netip.Addr
+	expiresAt  time.Time
+	staleUntil time.Time
+}
+
+type inflightCall struct {
+	done   chan struct{}
+	resp   []byte
+	ips    []netip.Addr
+	minTTL uint32
+	err    error
+}
+
+type breakerState struct {
+	consecFails int
+	tripLevel   int
+	openUntil   time.Time
+	halfOpen    bool
+}
+
+func (b *breakerState) allow(now time.Time) (allowed bool, isProbe bool) {
+	if b.openUntil.IsZero() {
+		return true, false
+	}
+	if !now.Before(b.openUntil) {
+		if b.halfOpen {
+			// Allow a single half-open probe at a time.
+			return false, false
+		}
+		b.halfOpen = true
+		return true, true
+	}
+	return false, false
+}
+
+func (b *breakerState) recordSuccess() {
+	b.consecFails = 0
+	b.tripLevel = 0
+	b.openUntil = time.Time{}
+	b.halfOpen = false
+}
+
+func (b *breakerState) recordFailure(now time.Time, steps []time.Duration) {
+	if b.halfOpen {
+		b.halfOpen = false
+		cooldown := steps[b.tripLevel]
+		if b.tripLevel < len(steps)-1 {
+			b.tripLevel++
+		}
+		b.openUntil = now.Add(cooldown)
+		return
+	}
+	b.consecFails++
+	if b.consecFails >= breakerFailThreshold {
+		b.consecFails = 0
+		cooldown := steps[b.tripLevel]
+		if b.tripLevel < len(steps)-1 {
+			b.tripLevel++
+		}
+		b.openUntil = now.Add(cooldown)
+	}
+}
+
+func (b *breakerState) reset() {
+	b.consecFails = 0
+	b.tripLevel = 0
+	b.openUntil = time.Time{}
+	b.halfOpen = false
+}
+
+func (b *breakerState) isOpen(now time.Time) bool {
+	return !b.openUntil.IsZero() && now.Before(b.openUntil)
+}
+
+func defaultDoHEndpoints() []dohEndpoint {
+	return []dohEndpoint{
+		{addr: netip.MustParseAddrPort("1.1.1.1:443"), url: "https://1.1.1.1/dns-query", serverName: "1.1.1.1", hostHeader: "1.1.1.1"},
+		{addr: netip.MustParseAddrPort("9.9.9.9:443"), url: "https://9.9.9.9/dns-query", serverName: "9.9.9.9", hostHeader: "9.9.9.9"},
+		{addr: netip.MustParseAddrPort("8.8.8.8:443"), url: "https://8.8.8.8/dns-query", serverName: "8.8.8.8", hostHeader: "8.8.8.8"},
+	}
+}
+
+func defaultDoTEndpoints() []dotEndpoint {
+	return []dotEndpoint{
+		{addr: netip.MustParseAddrPort("1.1.1.1:853"), serverName: "1.1.1.1"},
+		{addr: netip.MustParseAddrPort("8.8.8.8:853"), serverName: "8.8.8.8"},
+	}
+}
+
+// PhysicalDoHResolver implements Split Direct DNS:
+//   - Domestic domains (.ir, Iranian service suffixes, or DNSMode=localDHCP) resolve via en0 DHCP UDP/53
+//     with targeted sinkhole filtering (rejects 10.10.34.0/24, 0.0.0.0, ::, 127.0.0.1 for non-localhost;
+//     allows legitimate RFC1918 LAN answers).
+//   - Non-Iranian Direct domains (or DNSMode=encrypted) resolve STRICTLY via encrypted DoH/DoT
+//     with persistent pooled HTTP/2 / pipelined TLS connections, hedging, adaptive half-open circuit
+//     breakers, singleflight deduplication, and 15m RFC 8767 stale-if-error caching.
 type PhysicalDoHResolver struct {
 	dialer       DirectDialer
-	dohEndpoints []netip.AddrPort
-	dotEndpoints []netip.AddrPort
+	sessionCache tls.ClientSessionCache
 
-	mu           sync.RWMutex
-	udpFallback  []netip.AddrPort
-	dohOpenUntil time.Time
-	dotOpenUntil time.Time
-	dohMisses    int
-	dotMisses    int
-	aCache       map[string]aCacheEntry
+	mu            sync.RWMutex
+	policy        *policy.Engine
+	dohEndpoints  []dohEndpoint
+	dotEndpoints  []dotEndpoint
+	dohClients    map[dohEndpoint]*dohPooledClient
+	dotConns      map[dotEndpoint]*dotConn
+	udpFallback   []netip.AddrPort
+	dohBreaker    breakerState
+	dotBreaker    breakerState
+	aCache        map[string]aCacheEntry
+	inflight      map[string]*inflightCall
+	cooldownSteps []time.Duration
 
-	nowFn           func() time.Time
-	breakerCooldown time.Duration
-	headStart       time.Duration
-	totalBudget     time.Duration
+	nowFn       func() time.Time
+	headStart   time.Duration
+	totalBudget time.Duration
 }
 
 func NewPhysicalDoHResolver(dialer DirectDialer, phyDNS []netip.Addr) *PhysicalDoHResolver {
 	r := &PhysicalDoHResolver{
-		dialer: dialer,
-		dohEndpoints: []netip.AddrPort{
-			netip.MustParseAddrPort("1.1.1.1:443"),
-			netip.MustParseAddrPort("9.9.9.9:443"),
-			netip.MustParseAddrPort("8.8.8.8:443"),
-		},
-		dotEndpoints: []netip.AddrPort{
-			netip.MustParseAddrPort("1.1.1.1:853"),
-			netip.MustParseAddrPort("8.8.8.8:853"),
-		},
-		aCache:          make(map[string]aCacheEntry),
-		nowFn:           time.Now,
-		breakerCooldown: defaultBreakerCooldown,
-		headStart:       defaultHeadStart,
-		totalBudget:     defaultResolveBudget,
+		dialer:        dialer,
+		sessionCache:  tls.NewLRUClientSessionCache(64),
+		dohEndpoints:  defaultDoHEndpoints(),
+		dotEndpoints:  defaultDoTEndpoints(),
+		dohClients:    make(map[dohEndpoint]*dohPooledClient),
+		dotConns:      make(map[dotEndpoint]*dotConn),
+		aCache:        make(map[string]aCacheEntry),
+		inflight:      make(map[string]*inflightCall),
+		cooldownSteps: breakerCooldownSteps,
+		nowFn:         time.Now,
+		headStart:     defaultHeadStart,
+		totalBudget:   defaultResolveBudget,
 	}
 	r.SetPhysicalDNS(phyDNS)
 	return r
 }
 
+// SetPolicy attaches the policy engine so ResolveDirect honors per-rule dnsMode overrides.
+func (r *PhysicalDoHResolver) SetPolicy(pol *policy.Engine) {
+	r.mu.Lock()
+	r.policy = pol
+	r.mu.Unlock()
+}
+
+// SetCustomEncryptedUpstreams configures optional custom DoH URL and/or DoT host with an
+// IP-literal bootstrapIP (never bootstrapped via en0 DHCP if bootstrapIP is provided).
+// Passing empty strings resets to built-in IP-literal defaults.
+func (r *PhysicalDoHResolver) SetCustomEncryptedUpstreams(dohURL, dotHost, bootstrapIP string) error {
+	dohURL = strings.TrimSpace(dohURL)
+	dotHost = strings.TrimSpace(dotHost)
+	bootstrapIP = strings.TrimSpace(bootstrapIP)
+
+	var bootAddr netip.Addr
+	if bootstrapIP != "" {
+		addr, err := netip.ParseAddr(bootstrapIP)
+		if err != nil {
+			return fmt.Errorf("invalid bootstrapIP %q: %w", bootstrapIP, err)
+		}
+		bootAddr = addr.Unmap()
+	}
+
+	newDoH := defaultDoHEndpoints()
+	if dohURL != "" {
+		u, err := url.Parse(dohURL)
+		if err != nil {
+			return fmt.Errorf("invalid custom DoH URL %q: %w", dohURL, err)
+		}
+		if u.Scheme != "https" {
+			return fmt.Errorf("custom DoH URL must use https:// scheme, got %q", u.Scheme)
+		}
+		host := u.Hostname()
+		if host == "" {
+			return fmt.Errorf("custom DoH URL missing host")
+		}
+		port := uint16(443)
+		if p := u.Port(); p != "" {
+			pv, perr := net.LookupPort("tcp", p)
+			if perr != nil || pv <= 0 || pv > 65535 {
+				return fmt.Errorf("invalid custom DoH port %q", p)
+			}
+			port = uint16(pv)
+		}
+		var dialIP netip.Addr
+		if parsed, err := netip.ParseAddr(host); err == nil {
+			dialIP = parsed.Unmap()
+		} else if bootAddr.IsValid() {
+			dialIP = bootAddr
+		} else {
+			return fmt.Errorf("custom DoH hostname %q requires an IP-literal bootstrapIP", host)
+		}
+		customEP := dohEndpoint{
+			addr:       netip.AddrPortFrom(dialIP, port),
+			url:        u.String(),
+			serverName: host,
+			hostHeader: u.Host,
+		}
+		newDoH = append([]dohEndpoint{customEP}, newDoH...)
+	}
+
+	newDoT := defaultDoTEndpoints()
+	if dotHost != "" {
+		host := dotHost
+		port := uint16(853)
+		if h, p, err := net.SplitHostPort(dotHost); err == nil {
+			host = h
+			pv, perr := net.LookupPort("tcp", p)
+			if perr != nil || pv <= 0 || pv > 65535 {
+				return fmt.Errorf("invalid custom DoT port %q", p)
+			}
+			port = uint16(pv)
+		}
+		if host == "" {
+			return fmt.Errorf("custom DoT host is empty")
+		}
+		var dialIP netip.Addr
+		if parsed, err := netip.ParseAddr(host); err == nil {
+			dialIP = parsed.Unmap()
+		} else if bootAddr.IsValid() {
+			dialIP = bootAddr
+		} else {
+			return fmt.Errorf("custom DoT hostname %q requires an IP-literal bootstrapIP", host)
+		}
+		customEP := dotEndpoint{
+			addr:       netip.AddrPortFrom(dialIP, port),
+			serverName: host,
+		}
+		newDoT = append([]dotEndpoint{customEP}, newDoT...)
+	}
+
+	r.mu.Lock()
+	r.closePoolsLocked()
+	r.dohEndpoints = newDoH
+	r.dotEndpoints = newDoT
+	r.dohBreaker.reset()
+	r.dotBreaker.reset()
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *PhysicalDoHResolver) closePoolsLocked() {
+	for k, cli := range r.dohClients {
+		cli.transport.CloseIdleConnections()
+		delete(r.dohClients, k)
+	}
+	for k, dc := range r.dotConns {
+		dc.Close()
+		delete(r.dotConns, k)
+	}
+}
+
 func (r *PhysicalDoHResolver) SetPhysicalDNS(phyDNS []netip.Addr) {
-	seen := make(map[netip.Addr]struct{}, len(phyDNS)+2)
+	seen := make(map[netip.Addr]struct{}, len(phyDNS))
 	var list []netip.AddrPort
 	add := func(ip netip.Addr) {
 		if !ip.IsValid() {
@@ -251,22 +795,27 @@ func (r *PhysicalDoHResolver) SetPhysicalDNS(phyDNS []netip.Addr) {
 	for _, ip := range phyDNS {
 		add(ip)
 	}
-	add(netip.MustParseAddr("1.1.1.1"))
-	add(netip.MustParseAddr("8.8.8.8"))
-
 	r.mu.Lock()
 	r.udpFallback = list
 	r.mu.Unlock()
 }
 
-// ResetBreakers closes both DoH and DoT circuit breakers (e.g. on physical link/gateway change).
+// ResetBreakers closes both DoH and DoT circuit breakers and refreshes pooled connections
+// (e.g. on physical link/gateway change).
 func (r *PhysicalDoHResolver) ResetBreakers() {
 	r.mu.Lock()
-	r.dohOpenUntil = time.Time{}
-	r.dotOpenUntil = time.Time{}
-	r.dohMisses = 0
-	r.dotMisses = 0
+	r.dohBreaker.reset()
+	r.dotBreaker.reset()
+	r.closePoolsLocked()
 	r.mu.Unlock()
+}
+
+// IsEncryptedDegraded returns true when both DoH and DoT circuit breakers are currently open.
+func (r *PhysicalDoHResolver) IsEncryptedDegraded() bool {
+	now := r.now()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.dohBreaker.isOpen(now) && r.dotBreaker.isOpen(now)
 }
 
 // ClearCache clears the cached real-A answers (e.g. on physical link/gateway change).
@@ -281,6 +830,28 @@ func (r *PhysicalDoHResolver) now() time.Time {
 		return r.nowFn()
 	}
 	return time.Now()
+}
+
+func (r *PhysicalDoHResolver) getCooldownSteps() []time.Duration {
+	if len(r.cooldownSteps) > 0 {
+		return r.cooldownSteps
+	}
+	return breakerCooldownSteps
+}
+
+func (r *PhysicalDoHResolver) isDomesticForDNS(qname string) bool {
+	r.mu.RLock()
+	pol := r.policy
+	r.mu.RUnlock()
+	if pol != nil {
+		switch pol.LookupDNSMode(qname) {
+		case policy.DNSModeLocalDHCP:
+			return true
+		case policy.DNSModeEncrypted:
+			return false
+		}
+	}
+	return IsDomesticDomain(qname)
 }
 
 type transportOutcome struct {
@@ -337,22 +908,61 @@ func ExtractValidARecords(raw []byte, qname string) ([]netip.Addr, uint32, error
 	return ips, minTTL, nil
 }
 
-func (r *PhysicalDoHResolver) validateWireResponse(resp []byte, qname string, isTypeA bool) ([]netip.Addr, uint32, error) {
+// ExtractValidDomesticARecords parses all IPv4 A records for domestic Split Direct DNS
+// queries using targeted sinkhole filtering (rejects 10.10.34.0/24, 0.0.0.0, 127.0.0.1
+// for non-localhost; allows legitimate RFC1918 LAN answers).
+func ExtractValidDomesticARecords(raw []byte, qname string) ([]netip.Addr, uint32, error) {
+	var p dnsmessage.Parser
+	if _, err := p.Start(raw); err != nil {
+		return nil, 0, err
+	}
+	_, _ = p.AllQuestions()
+	ans, err := p.AllAnswers()
+	if err != nil {
+		return nil, 0, err
+	}
+	var ips []netip.Addr
+	var minTTL uint32
+	for _, a := range ans {
+		ar, ok := a.Body.(*dnsmessage.AResource)
+		if !ok {
+			continue
+		}
+		ip := netip.AddrFrom4(ar.A)
+		if IsDomesticSinkholedIP(ip, qname) {
+			return nil, 0, ErrDNSSinkholed
+		}
+		if len(ips) == 0 || a.Header.TTL < minTTL {
+			minTTL = a.Header.TTL
+		}
+		ips = append(ips, ip)
+	}
+	return ips, minTTL, nil
+}
+
+func (r *PhysicalDoHResolver) validateWireResponse(resp []byte, qname string, isTypeA bool, domestic bool) ([]netip.Addr, uint32, error) {
 	if len(resp) < 12 {
 		return nil, 0, errors.New("short dns response")
 	}
 	if !isTypeA || qname == "" {
 		return nil, 0, nil
 	}
+	if domestic {
+		return ExtractValidDomesticARecords(resp, qname)
+	}
 	return ExtractValidARecords(resp, qname)
 }
 
-func (r *PhysicalDoHResolver) cacheRealA(qname string, ips []netip.Addr, minTTL uint32) {
+func (r *PhysicalDoHResolver) cacheRealA(qname string, ips []netip.Addr, minTTL uint32, domestic bool) {
 	if qname == "" || len(ips) == 0 || policy.IsProtectedLocalHost(qname) {
 		return
 	}
 	for _, ip := range ips {
-		if IsSinkholedOrBogonIP(ip) {
+		if domestic {
+			if IsDomesticSinkholedIP(ip, qname) {
+				return
+			}
+		} else if IsSinkholedOrBogonIP(ip) {
 			return
 		}
 	}
@@ -363,15 +973,26 @@ func (r *PhysicalDoHResolver) cacheRealA(qname string, ips []netip.Addr, minTTL 
 		ttl = maxRealACacheTTL
 	}
 	cp := append([]netip.Addr(nil), ips...)
+	now := r.now()
 	r.mu.Lock()
 	if r.aCache == nil {
 		r.aCache = make(map[string]aCacheEntry)
 	}
 	r.aCache[qname] = aCacheEntry{
-		ips:       cp,
-		expiresAt: r.now().Add(ttl),
+		ips:        cp,
+		expiresAt:  now.Add(ttl),
+		staleUntil: now.Add(ttl + staleIfErrorTTL),
 	}
 	r.mu.Unlock()
+}
+
+func rewriteDNSID(resp []byte, id uint16) []byte {
+	if len(resp) < 2 {
+		return resp
+	}
+	out := append([]byte(nil), resp...)
+	binary.BigEndian.PutUint16(out[0:2], id)
+	return out
 }
 
 func (r *PhysicalDoHResolver) ResolveDirect(ctx context.Context, wireQuery []byte) ([]byte, error) {
@@ -380,22 +1001,85 @@ func (r *PhysicalDoHResolver) ResolveDirect(ctx context.Context, wireQuery []byt
 	}
 
 	hdr, q, qname, isTypeA := parseSingleQuestion(wireQuery)
-	if isTypeA && qname != "" && !policy.IsProtectedLocalHost(qname) {
+	canCache := isTypeA && qname != "" && !policy.IsProtectedLocalHost(qname)
+
+	var staleEnt aCacheEntry
+	var hasStale bool
+	if canCache {
 		now := r.now()
 		r.mu.RLock()
 		ent, ok := r.aCache[qname]
 		r.mu.RUnlock()
-		if ok && now.Before(ent.expiresAt) && len(ent.ips) > 0 {
-			rem := uint32(ent.expiresAt.Sub(now).Seconds())
-			if rem == 0 {
-				rem = 1
-			}
-			if cachedWire, err := buildAResponseMulti(hdr, q, ent.ips, rem); err == nil {
-				return cachedWire, nil
+		if ok && len(ent.ips) > 0 {
+			if now.Before(ent.expiresAt) {
+				rem := uint32(ent.expiresAt.Sub(now).Seconds())
+				if rem == 0 {
+					rem = 1
+				}
+				if cachedWire, err := buildAResponseMulti(hdr, q, ent.ips, rem); err == nil {
+					return cachedWire, nil
+				}
+			} else if now.Before(ent.staleUntil) {
+				staleEnt = ent
+				hasStale = true
 			}
 		}
 	}
 
+	// Singleflight deduplication for TypeA queries
+	if canCache {
+		r.mu.Lock()
+		if r.inflight == nil {
+			r.inflight = make(map[string]*inflightCall)
+		}
+		if existing, ok := r.inflight[qname]; ok {
+			r.mu.Unlock()
+			select {
+			case <-existing.done:
+				if existing.err == nil && len(existing.resp) > 0 {
+					return rewriteDNSID(existing.resp, hdr.ID), nil
+				}
+				if hasStale && !errors.Is(existing.err, ErrDNSSinkholed) {
+					if staleWire, err := buildAResponseMulti(hdr, q, staleEnt.ips, staleServeTTLSec); err == nil {
+						return staleWire, nil
+					}
+				}
+				return nil, existing.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		call := &inflightCall{done: make(chan struct{})}
+		r.inflight[qname] = call
+		r.mu.Unlock()
+
+		resp, ips, minTTL, err := r.resolveUncached(ctx, qname, isTypeA, wireQuery)
+		call.resp = resp
+		call.ips = ips
+		call.minTTL = minTTL
+		call.err = err
+
+		r.mu.Lock()
+		delete(r.inflight, qname)
+		close(call.done)
+		r.mu.Unlock()
+
+		if err != nil {
+			if hasStale && !errors.Is(err, ErrDNSSinkholed) {
+				if staleWire, serr := buildAResponseMulti(hdr, q, staleEnt.ips, staleServeTTLSec); serr == nil {
+					return staleWire, nil
+				}
+			}
+			return nil, err
+		}
+		return resp, nil
+	}
+
+	resp, _, _, err := r.resolveUncached(ctx, qname, isTypeA, wireQuery)
+	return resp, err
+}
+
+func (r *PhysicalDoHResolver) resolveUncached(ctx context.Context, qname string, isTypeA bool, wireQuery []byte) ([]byte, []netip.Addr, uint32, error) {
 	budget := r.totalBudget
 	if budget <= 0 {
 		budget = defaultResolveBudget
@@ -403,55 +1087,68 @@ func (r *PhysicalDoHResolver) ResolveDirect(ctx context.Context, wireQuery []byt
 	resolveCtx, resolveCancel := context.WithTimeout(ctx, budget)
 	defer resolveCancel()
 
-	now := r.now()
-	r.mu.RLock()
-	dohAllowed := !now.Before(r.dohOpenUntil)
-	dotAllowed := !now.Before(r.dotOpenUntil)
-	r.mu.RUnlock()
-
-	if !dohAllowed && !dotAllowed {
-		resp, ips, minTTL, err := r.runUDPFallback(resolveCtx, qname, isTypeA, wireQuery)
+	// Split Direct DNS: domestic domains use physical en0 DHCP UDP/53 with targeted sinkhole filter.
+	if r.isDomesticForDNS(qname) {
+		resp, ips, minTTL, err := r.runUDPFallback(resolveCtx, qname, isTypeA, true, wireQuery)
 		if err != nil {
-			return nil, err
+			return nil, nil, 0, err
 		}
 		if isTypeA && len(ips) > 0 {
-			r.cacheRealA(qname, ips, minTTL)
+			r.cacheRealA(qname, ips, minTTL, true)
 		}
-		return resp, nil
+		return resp, ips, minTTL, nil
+	}
+
+	// Non-Iranian Direct domains (or DNSMode=encrypted): STRICTLY encrypted DoH/DoT ONLY.
+	// NO plaintext UDP/53 fallback!
+	now := r.now()
+	r.mu.Lock()
+	dohAllowed, dohProbe := r.dohBreaker.allow(now)
+	dotAllowed, dotProbe := r.dotBreaker.allow(now)
+	r.mu.Unlock()
+
+	if !dohAllowed && !dotAllowed {
+		return nil, nil, 0, ErrEncryptedDNSUnavailable
 	}
 
 	raceCtx, raceCancel := context.WithCancel(resolveCtx)
 	defer raceCancel()
 
-	resCh := make(chan transportOutcome, 3)
-	pendingEnc := 0
-	if dohAllowed {
-		pendingEnc++
+	resCh := make(chan transportOutcome, 2)
+	started := 0
+	var dohStarted, dotStarted bool
+	var dohFinished, dotFinished bool
+	var dohErr, dotErr error
+
+	startDoH := func() {
+		if !dohAllowed || dohStarted {
+			return
+		}
+		dohStarted = true
+		started++
 		go func() {
 			resp, ips, minTTL, err := r.raceDoH(raceCtx, qname, isTypeA, wireQuery)
 			resCh <- transportOutcome{kind: "doh", resp: resp, ips: ips, minTTL: minTTL, err: err}
 		}()
 	}
-	if dotAllowed {
-		pendingEnc++
+	startDoT := func() {
+		if !dotAllowed || dotStarted {
+			return
+		}
+		dotStarted = true
+		started++
 		go func() {
 			resp, ips, minTTL, err := r.raceDoT(raceCtx, qname, isTypeA, wireQuery)
 			resCh <- transportOutcome{kind: "dot", resp: resp, ips: ips, minTTL: minTTL, err: err}
 		}()
 	}
 
-	udpStarted := false
-	udpFinished := false
-	var udpErr error
-	startUDP := func() {
-		if udpStarted {
-			return
-		}
-		udpStarted = true
-		go func() {
-			resp, ips, minTTL, err := r.runUDPFallback(raceCtx, qname, isTypeA, wireQuery)
-			resCh <- transportOutcome{kind: "udp", resp: resp, ips: ips, minTTL: minTTL, err: err}
-		}()
+	// Hedged encrypted queries: start primary (DoH) immediately, hedge secondary (DoT) after 350ms
+	// (or immediately if DoH is not allowed).
+	if dohAllowed {
+		startDoH()
+	} else {
+		startDoT()
 	}
 
 	headStart := r.headStart
@@ -461,140 +1158,184 @@ func (r *PhysicalDoHResolver) ResolveDirect(ctx context.Context, wireQuery []byt
 	headTimer := time.NewTimer(headStart)
 	defer headTimer.Stop()
 
-	var dohFinished, dotFinished bool
-	var dohErr, dotErr error
-	var sawSinkhole bool
-
-	recordFailure := func(winKind string) {
+	finishBreakers := func(winKind string) {
 		tNow := r.now()
-		cooldown := r.breakerCooldown
-		if cooldown <= 0 {
-			cooldown = defaultBreakerCooldown
-		}
+		steps := r.getCooldownSteps()
 		r.mu.Lock()
 		defer r.mu.Unlock()
 
+		releaseProbe := func(b *breakerState, wasProbe bool) {
+			if wasProbe {
+				b.halfOpen = false
+			}
+		}
+
 		switch winKind {
 		case "doh":
-			r.dohOpenUntil = time.Time{}
-			r.dohMisses = 0
-			if dotAllowed && dotFinished && dotErr != nil && !errors.Is(dotErr, context.Canceled) {
-				r.dotOpenUntil = tNow.Add(cooldown)
+			r.dohBreaker.recordSuccess()
+			if dotStarted {
+				if dotFinished && dotErr != nil && !errors.Is(dotErr, context.Canceled) {
+					r.dotBreaker.recordFailure(tNow, steps)
+				} else {
+					releaseProbe(&r.dotBreaker, dotProbe)
+				}
+			} else if dotProbe {
+				r.dotBreaker.halfOpen = false
 			}
 		case "dot":
-			r.dotOpenUntil = time.Time{}
-			r.dotMisses = 0
-			if dohAllowed && dohFinished && dohErr != nil && !errors.Is(dohErr, context.Canceled) {
-				r.dohOpenUntil = tNow.Add(cooldown)
-			}
-		case "udp":
-			if dohAllowed {
+			r.dotBreaker.recordSuccess()
+			if dohStarted {
 				if dohFinished && dohErr != nil && !errors.Is(dohErr, context.Canceled) {
-					r.dohOpenUntil = tNow.Add(cooldown)
-				} else if !dohFinished {
-					r.dohMisses++
-					if r.dohMisses >= 2 {
-						r.dohOpenUntil = tNow.Add(cooldown)
-						r.dohMisses = 0
-					}
+					r.dohBreaker.recordFailure(tNow, steps)
+				} else {
+					releaseProbe(&r.dohBreaker, dohProbe)
+				}
+			} else if dohProbe {
+				r.dohBreaker.halfOpen = false
+			}
+		default:
+			if dohAllowed {
+				if dohStarted && (!dohFinished || (dohErr != nil && !errors.Is(dohErr, context.Canceled))) {
+					r.dohBreaker.recordFailure(tNow, steps)
+				} else {
+					releaseProbe(&r.dohBreaker, dohProbe)
 				}
 			}
 			if dotAllowed {
-				if dotFinished && dotErr != nil && !errors.Is(dotErr, context.Canceled) {
-					r.dotOpenUntil = tNow.Add(cooldown)
-				} else if !dotFinished {
-					r.dotMisses++
-					if r.dotMisses >= 2 {
-						r.dotOpenUntil = tNow.Add(cooldown)
-						r.dotMisses = 0
-					}
+				if dotStarted && (!dotFinished || (dotErr != nil && !errors.Is(dotErr, context.Canceled))) {
+					r.dotBreaker.recordFailure(tNow, steps)
+				} else {
+					releaseProbe(&r.dotBreaker, dotProbe)
 				}
-			}
-		default:
-			if dohAllowed && (!dohFinished || (dohErr != nil && !errors.Is(dohErr, context.Canceled))) {
-				r.dohOpenUntil = tNow.Add(cooldown)
-			}
-			if dotAllowed && (!dotFinished || (dotErr != nil && !errors.Is(dotErr, context.Canceled))) {
-				r.dotOpenUntil = tNow.Add(cooldown)
 			}
 		}
 	}
 
+	var sawSinkhole bool
+	received := 0
 	for {
 		select {
 		case out := <-resCh:
+			received++
 			if out.err == nil && len(out.resp) > 0 {
 				raceCancel()
-				recordFailure(out.kind)
+				finishBreakers(out.kind)
 				if isTypeA && len(out.ips) > 0 {
-					r.cacheRealA(qname, out.ips, out.minTTL)
+					r.cacheRealA(qname, out.ips, out.minTTL, false)
 				}
-				return out.resp, nil
+				return out.resp, out.ips, out.minTTL, nil
 			}
 			if errors.Is(out.err, ErrDNSSinkholed) {
 				sawSinkhole = true
 			}
-			switch out.kind {
-			case "doh":
+			if out.kind == "doh" {
 				dohFinished = true
 				dohErr = out.err
-				pendingEnc--
-			case "dot":
+				if dotAllowed && !dotStarted {
+					startDoT()
+				}
+			} else if out.kind == "dot" {
 				dotFinished = true
 				dotErr = out.err
-				pendingEnc--
-			case "udp":
-				udpFinished = true
-				udpErr = out.err
+				if dohAllowed && !dohStarted {
+					startDoH()
+				}
 			}
-			if pendingEnc == 0 && !udpStarted {
-				startUDP()
-			}
-			if pendingEnc == 0 && udpFinished {
-				recordFailure("")
+			if received >= started {
+				finishBreakers("")
 				if sawSinkhole {
-					return nil, ErrDNSSinkholed
+					return nil, nil, 0, ErrDNSSinkholed
 				}
-				if udpErr != nil {
-					return nil, udpErr
+				if dohErr != nil {
+					return nil, nil, 0, dohErr
 				}
-				return nil, errors.New("all direct DNS resolvers failed")
+				if dotErr != nil {
+					return nil, nil, 0, dotErr
+				}
+				return nil, nil, 0, ErrEncryptedDNSUnavailable
 			}
 
 		case <-headTimer.C:
-			startUDP()
+			if dohAllowed && !dohStarted {
+				startDoH()
+			} else if dotAllowed && !dotStarted {
+				startDoT()
+			}
 
 		case <-resolveCtx.Done():
-			recordFailure("")
+			finishBreakers("")
 			if sawSinkhole {
-				return nil, ErrDNSSinkholed
+				return nil, nil, 0, ErrDNSSinkholed
 			}
-			return nil, resolveCtx.Err()
+			return nil, nil, 0, resolveCtx.Err()
 		}
 	}
 }
 
 func (r *PhysicalDoHResolver) raceDoH(ctx context.Context, qname string, isTypeA bool, wireQuery []byte) ([]byte, []netip.Addr, uint32, error) {
-	if len(r.dohEndpoints) == 0 {
+	r.mu.RLock()
+	eps := append([]dohEndpoint(nil), r.dohEndpoints...)
+	r.mu.RUnlock()
+	if len(eps) == 0 {
 		return nil, nil, 0, errors.New("no doh endpoints")
 	}
-	return r.raceValidatedEndpoints(ctx, r.dohEndpoints, qname, isTypeA, wireQuery, r.queryDoH)
+	return r.raceDoHEndpoints(ctx, eps, qname, isTypeA, wireQuery)
 }
 
 func (r *PhysicalDoHResolver) raceDoT(ctx context.Context, qname string, isTypeA bool, wireQuery []byte) ([]byte, []netip.Addr, uint32, error) {
-	if len(r.dotEndpoints) == 0 {
+	r.mu.RLock()
+	eps := append([]dotEndpoint(nil), r.dotEndpoints...)
+	r.mu.RUnlock()
+	if len(eps) == 0 {
 		return nil, nil, 0, errors.New("no dot endpoints")
 	}
-	return r.raceValidatedEndpoints(ctx, r.dotEndpoints, qname, isTypeA, wireQuery, r.queryDoT)
+	return r.raceDoTEndpoints(ctx, eps, qname, isTypeA, wireQuery)
 }
 
-func (r *PhysicalDoHResolver) raceValidatedEndpoints(
+func (r *PhysicalDoHResolver) raceDoHEndpoints(
 	ctx context.Context,
-	endpoints []netip.AddrPort,
+	endpoints []dohEndpoint,
 	qname string,
 	isTypeA bool,
 	wireQuery []byte,
-	fn func(context.Context, netip.AddrPort, []byte) ([]byte, error),
+) ([]byte, []netip.Addr, uint32, error) {
+	return raceGeneric(ctx, endpoints, func(subCtx context.Context, ep dohEndpoint) ([]byte, []netip.Addr, uint32, error) {
+		resp, err := r.queryDoH(subCtx, ep, wireQuery)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		ips, minTTL, verr := r.validateWireResponse(resp, qname, isTypeA, false)
+		if verr != nil {
+			return nil, nil, 0, verr
+		}
+		return resp, ips, minTTL, nil
+	})
+}
+
+func (r *PhysicalDoHResolver) raceDoTEndpoints(
+	ctx context.Context,
+	endpoints []dotEndpoint,
+	qname string,
+	isTypeA bool,
+	wireQuery []byte,
+) ([]byte, []netip.Addr, uint32, error) {
+	return raceGeneric(ctx, endpoints, func(subCtx context.Context, ep dotEndpoint) ([]byte, []netip.Addr, uint32, error) {
+		resp, err := r.queryDoT(subCtx, ep, wireQuery)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		ips, minTTL, verr := r.validateWireResponse(resp, qname, isTypeA, false)
+		if verr != nil {
+			return nil, nil, 0, verr
+		}
+		return resp, ips, minTTL, nil
+	})
+}
+
+func raceGeneric[T any](
+	ctx context.Context,
+	endpoints []T,
+	fn func(context.Context, T) ([]byte, []netip.Addr, uint32, error),
 ) ([]byte, []netip.Addr, uint32, error) {
 	type epRes struct {
 		resp   []byte
@@ -607,18 +1348,9 @@ func (r *PhysicalDoHResolver) raceValidatedEndpoints(
 
 	resCh := make(chan epRes, len(endpoints))
 	for _, ep := range endpoints {
-		go func(target netip.AddrPort) {
-			resp, err := fn(subCtx, target, wireQuery)
-			if err != nil {
-				resCh <- epRes{err: err}
-				return
-			}
-			ips, minTTL, verr := r.validateWireResponse(resp, qname, isTypeA)
-			if verr != nil {
-				resCh <- epRes{err: verr}
-				return
-			}
-			resCh <- epRes{resp: resp, ips: ips, minTTL: minTTL}
+		go func(target T) {
+			resp, ips, minTTL, err := fn(subCtx, target)
+			resCh <- epRes{resp: resp, ips: ips, minTTL: minTTL, err: err}
 		}(ep)
 	}
 
@@ -653,12 +1385,12 @@ func (r *PhysicalDoHResolver) raceValidatedEndpoints(
 	return nil, nil, 0, errors.New("dns endpoint race failed")
 }
 
-func (r *PhysicalDoHResolver) runUDPFallback(ctx context.Context, qname string, isTypeA bool, wireQuery []byte) ([]byte, []netip.Addr, uint32, error) {
+func (r *PhysicalDoHResolver) runUDPFallback(ctx context.Context, qname string, isTypeA bool, domestic bool, wireQuery []byte) ([]byte, []netip.Addr, uint32, error) {
 	r.mu.RLock()
 	udps := append([]netip.AddrPort(nil), r.udpFallback...)
 	r.mu.RUnlock()
 	if len(udps) == 0 {
-		return nil, nil, 0, errors.New("no udp fallback resolvers")
+		return nil, nil, 0, errors.New("no physical dhcp dns resolvers configured")
 	}
 
 	type udpRes struct {
@@ -675,14 +1407,13 @@ func (r *PhysicalDoHResolver) runUDPFallback(ctx context.Context, qname string, 
 		if err != nil {
 			return udpRes{err: err}
 		}
-		ips, minTTL, verr := r.validateWireResponse(resp, qname, isTypeA)
+		ips, minTTL, verr := r.validateWireResponse(resp, qname, isTypeA, domestic)
 		if verr != nil {
 			return udpRes{err: verr}
 		}
 		return udpRes{resp: resp, ips: ips, minTTL: minTTL}
 	}
 
-	// Try primary physical DNS (e.g. en0 DHCP DNS) first; hedge secondary servers after 180ms or immediately on error/sinkhole
 	resCh := make(chan udpRes, len(udps))
 	go func() {
 		resCh <- queryOne(udps[0])
@@ -733,7 +1464,7 @@ func (r *PhysicalDoHResolver) runUDPFallback(ctx context.Context, qname string, 
 				if lastErr != nil {
 					return nil, nil, 0, lastErr
 				}
-				return nil, nil, 0, errors.New("udp fallback resolvers failed")
+				return nil, nil, 0, errors.New("udp resolvers failed")
 			}
 		case <-hedgeTimer.C:
 			startRest()
@@ -746,21 +1477,42 @@ func (r *PhysicalDoHResolver) runUDPFallback(ctx context.Context, qname string, 
 	}
 }
 
-func (r *PhysicalDoHResolver) queryDoH(ctx context.Context, ep netip.AddrPort, wireQuery []byte) ([]byte, error) {
+func (r *PhysicalDoHResolver) getDoHClient(ep dohEndpoint) *http.Client {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dohClients == nil {
+		r.dohClients = make(map[dohEndpoint]*dohPooledClient)
+	}
+	if pooled, ok := r.dohClients[ep]; ok {
+		return pooled.client
+	}
 	tr := &http.Transport{
 		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-			return r.dialer.DialTCPDirect(dctx, ep, 700*time.Millisecond)
+			return r.dialer.DialTCPDirect(dctx, ep.addr, 900*time.Millisecond)
 		},
 		TLSClientConfig: &tls.Config{
-			ServerName: ep.Addr().String(),
-			MinVersion: tls.VersionTLS12,
+			ServerName:         ep.serverName,
+			MinVersion:         tls.VersionTLS12,
+			ClientSessionCache: r.sessionCache,
 		},
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     90 * time.Second,
 	}
-	defer tr.CloseIdleConnections()
 	cli := &http.Client{Transport: tr, Timeout: 2500 * time.Millisecond}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+ep.Addr().String()+"/dns-query", bytes.NewReader(wireQuery))
+	r.dohClients[ep] = &dohPooledClient{transport: tr, client: cli}
+	return cli
+}
+
+func (r *PhysicalDoHResolver) queryDoH(ctx context.Context, ep dohEndpoint, wireQuery []byte) ([]byte, error) {
+	cli := r.getDoHClient(ep)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.url, bytes.NewReader(wireQuery))
 	if err != nil {
 		return nil, err
+	}
+	if ep.hostHeader != "" {
+		req.Host = ep.hostHeader
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
@@ -775,44 +1527,23 @@ func (r *PhysicalDoHResolver) queryDoH(ctx context.Context, ep netip.AddrPort, w
 	return io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 }
 
-func (r *PhysicalDoHResolver) queryDoT(ctx context.Context, ep netip.AddrPort, wireQuery []byte) ([]byte, error) {
-	rawConn, err := r.dialer.DialTCPDirect(ctx, ep, 650*time.Millisecond)
-	if err != nil {
-		return nil, err
+func (r *PhysicalDoHResolver) getDotConn(ep dotEndpoint) *dotConn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dotConns == nil {
+		r.dotConns = make(map[dotEndpoint]*dotConn)
 	}
-	tlsConn := tls.Client(rawConn, &tls.Config{
-		ServerName: ep.Addr().String(),
-		MinVersion: tls.VersionTLS12,
-	})
-	defer tlsConn.Close()
-	dl := time.Now().Add(2500 * time.Millisecond)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
+	if dc, ok := r.dotConns[ep]; ok {
+		return dc
 	}
-	_ = tlsConn.SetDeadline(dl)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return nil, err
-	}
-	var lenBuf [2]byte
-	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(wireQuery)))
-	if _, err := tlsConn.Write(lenBuf[:]); err != nil {
-		return nil, err
-	}
-	if _, err := tlsConn.Write(wireQuery); err != nil {
-		return nil, err
-	}
-	if _, err := io.ReadFull(tlsConn, lenBuf[:]); err != nil {
-		return nil, err
-	}
-	n := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if n <= 0 || n > 65535 {
-		return nil, errors.New("invalid DoT response length")
-	}
-	out := make([]byte, n)
-	if _, err := io.ReadFull(tlsConn, out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	dc := newDotConn(r.dialer, ep, r.sessionCache)
+	r.dotConns[ep] = dc
+	return dc
+}
+
+func (r *PhysicalDoHResolver) queryDoT(ctx context.Context, ep dotEndpoint, wireQuery []byte) ([]byte, error) {
+	dc := r.getDotConn(ep)
+	return dc.query(ctx, wireQuery)
 }
 
 func (r *PhysicalDoHResolver) queryUDP(ctx context.Context, ep netip.AddrPort, wireQuery []byte) ([]byte, error) {
@@ -846,19 +1577,31 @@ type Server struct {
 
 	hasPhysicalIPv6 atomic.Bool
 
-	mu      sync.Mutex
-	udpConn net.PacketConn
-	tcpLn   net.Listener
-	wg      sync.WaitGroup
+	mu        sync.Mutex
+	forwardFn ForwardFunc
+	udpConn   net.PacketConn
+	tcpLn     net.Listener
+	wg        sync.WaitGroup
 }
 
 func NewServer(pol *policy.Engine, pool *FakeIPPool, upstream UpstreamResolver, logs *logbuf.Buffer) *Server {
+	if pr, ok := upstream.(*PhysicalDoHResolver); ok && pol != nil {
+		pr.SetPolicy(pol)
+	}
 	return &Server{
 		policy:   pol,
 		pool:     pool,
 		upstream: upstream,
 		logs:     logs,
 	}
+}
+
+// SetForwardFunc registers an optional callback used to forward non-A/AAAA/HTTPS record types
+// (TXT, SRV, MX, CNAME, PTR, CAA, SVCB) to the domain's matched upstream resolver.
+func (s *Server) SetForwardFunc(fn ForwardFunc) {
+	s.mu.Lock()
+	s.forwardFn = fn
+	s.mu.Unlock()
 }
 
 func (s *Server) SetHasPhysicalIPv6(v bool) {
@@ -983,11 +1726,11 @@ func (s *Server) HandleQuery(ctx context.Context, rawQuery []byte) ([]byte, erro
 			}
 			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
 		}
-		if s.pool == nil {
-			return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
-		}
 		switch q.Type {
 		case dnsmessage.TypeA:
+			if s.pool == nil {
+				return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+			}
 			fip, err := s.pool.Allocate(qname)
 			if err != nil {
 				return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
@@ -997,6 +1740,19 @@ func (s *Server) HandleQuery(ctx context.Context, rawQuery []byte) ([]byte, erro
 			// Return NODATA for AAAA and HTTPS (Type 65) so clients use Fake-IPv4 and cannot negotiate ECH or leak AAAA
 			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
 		default:
+			// Forward non-A/AAAA/HTTPS record types (TXT, SRV, MX, CNAME, PTR, CAA, SVCB) to matched upstream.
+			s.mu.Lock()
+			fwd := s.forwardFn
+			s.mu.Unlock()
+			if fwd != nil {
+				if resp, ferr := fwd(ctx, act, qname, rawQuery); ferr == nil && len(resp) > 0 {
+					return resp, nil
+				}
+			} else if act == policy.ActionDirect && s.upstream != nil {
+				if resp, ferr := s.upstream.ResolveDirect(ctx, rawQuery); ferr == nil && len(resp) > 0 {
+					return resp, nil
+				}
+			}
 			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
 		}
 	default:
@@ -1037,7 +1793,21 @@ func (s *Server) ResolveDirectA(ctx context.Context, host string) ([]netip.Addr,
 	if err != nil {
 		return nil, err
 	}
-	ips, _, err := ExtractValidARecords(resp, dom)
+	domestic := IsDomesticDomain(dom)
+	if s.policy != nil {
+		switch s.policy.LookupDNSMode(dom) {
+		case policy.DNSModeLocalDHCP:
+			domestic = true
+		case policy.DNSModeEncrypted:
+			domestic = false
+		}
+	}
+	var ips []netip.Addr
+	if domestic {
+		ips, _, err = ExtractValidDomesticARecords(resp, dom)
+	} else {
+		ips, _, err = ExtractValidARecords(resp, dom)
+	}
 	if err != nil {
 		return nil, err
 	}

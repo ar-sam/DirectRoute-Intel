@@ -300,12 +300,22 @@ static void *netwatch_thread_main(void *arg) {
       CFSTR("State:/Network/Global/DNS"),
       CFSTR("State:/Network/Global/Proxies"),
   };
+  CFStringRef patterns[3] = {
+      CFSTR("State:/Network/Service/[^/]+/(IPv4|IPv6|DNS)"),
+      CFSTR("State:/Network/Interface/utun[0-9]+/(IPv4|IPv6|Link)"),
+      CFSTR("Setup:/Network/Service/[^/]+/DNS"),
+  };
   CFArrayRef keyArr = CFArrayCreate(kCFAllocatorDefault, (const void **)keys,
+                                    3, &kCFTypeArrayCallBacks);
+  CFArrayRef patArr = CFArrayCreate(kCFAllocatorDefault, (const void **)patterns,
                                     3, &kCFTypeArrayCallBacks);
   Boolean keysOk = false;
   if (keyArr != NULL) {
-    keysOk = SCDynamicStoreSetNotificationKeys(store, keyArr, NULL);
+    keysOk = SCDynamicStoreSetNotificationKeys(store, keyArr, patArr);
     CFRelease(keyArr);
+  }
+  if (patArr != NULL) {
+    CFRelease(patArr);
   }
   CFRunLoopSourceRef rls =
       keysOk ? SCDynamicStoreCreateRunLoopSource(kCFAllocatorDefault, store, 0)
@@ -1052,7 +1062,26 @@ int32_t dr_dns_get_interface_servers(const char *ifname, char *out_buf,
   return count;
 }
 
-int32_t dr_dns_get_setup_servers(char *out_buf, size_t out_len) {
+static bool dict_matches_device_or_ifname(CFDictionaryRef dict,
+                                         CFStringRef target_if) {
+  if (dict_matches_ifname(dict, target_if)) {
+    return true;
+  }
+  if (dict == NULL || CFGetTypeID(dict) != CFDictionaryGetTypeID()) {
+    return false;
+  }
+  CFStringRef devVal =
+      (CFStringRef)CFDictionaryGetValue(dict, CFSTR("DeviceName"));
+  if (devVal != NULL && CFGetTypeID(devVal) == CFStringGetTypeID()) {
+    if (CFStringCompare(devVal, target_if, 0) == kCFCompareEqualTo) {
+      return true;
+    }
+  }
+  return false;
+}
+
+int32_t dr_dns_get_setup_servers(const char *ifname_filter, char *out_buf,
+                                 size_t out_len) {
   if (out_buf == NULL || out_len == 0) {
     return -1;
   }
@@ -1064,9 +1093,18 @@ int32_t dr_dns_get_setup_servers(char *out_buf, size_t out_len) {
     return -1;
   }
 
+  CFStringRef cfFilterIf = NULL;
+  if (ifname_filter != NULL && ifname_filter[0] != '\0') {
+    cfFilterIf = CFStringCreateWithCString(kCFAllocatorDefault, ifname_filter,
+                                           kCFStringEncodingUTF8);
+  }
+
   CFArrayRef keys = SCDynamicStoreCopyKeyList(
       store, CFSTR("Setup:/Network/Service/[^/]+/DNS"));
   if (keys == NULL) {
+    if (cfFilterIf != NULL) {
+      CFRelease(cfFilterIf);
+    }
     CFRelease(store);
     return 0;
   }
@@ -1083,17 +1121,338 @@ int32_t dr_dns_get_setup_servers(char *out_buf, size_t out_len) {
         kCFNotFound) {
       continue;
     }
+
     CFPropertyListRef dnsVal = SCDynamicStoreCopyValue(store, dnsKey);
-    if (dnsVal != NULL) {
+    if (dnsVal == NULL) {
+      continue;
+    }
+    if (CFGetTypeID(dnsVal) != CFDictionaryGetTypeID()) {
+      CFRelease(dnsVal);
+      continue;
+    }
+
+    bool include = (cfFilterIf == NULL);
+    if (!include) {
+      include = dict_matches_device_or_ifname((CFDictionaryRef)dnsVal, cfFilterIf);
+    }
+    if (!include) {
+      char keyBuf[256];
+      if (CFStringGetCString(dnsKey, keyBuf, sizeof(keyBuf),
+                             kCFStringEncodingUTF8)) {
+        const char *prefix = "Setup:/Network/Service/";
+        const char *suffix = "/DNS";
+        size_t plen = strlen(prefix);
+        size_t slen = strlen(suffix);
+        size_t klen = strlen(keyBuf);
+        if (klen > plen + slen && strncmp(keyBuf, prefix, plen) == 0 &&
+            strcmp(keyBuf + klen - slen, suffix) == 0) {
+          size_t idLen = klen - plen - slen;
+          if (idLen > 0 && idLen < 192) {
+            char svcID[192];
+            memcpy(svcID, keyBuf + plen, idLen);
+            svcID[idLen] = '\0';
+
+            const char *checkPaths[3] = {
+                "State:/Network/Service/%s/IPv4",
+                "State:/Network/Service/%s/IPv6",
+                "Setup:/Network/Service/%s/Interface",
+            };
+            for (int c = 0; c < 3 && !include; c++) {
+              char subKeyBuf[256];
+              snprintf(subKeyBuf, sizeof(subKeyBuf), checkPaths[c], svcID);
+              CFStringRef cfSubKey = CFStringCreateWithCString(
+                  kCFAllocatorDefault, subKeyBuf, kCFStringEncodingUTF8);
+              if (cfSubKey == NULL) {
+                continue;
+              }
+              CFPropertyListRef subVal = SCDynamicStoreCopyValue(store, cfSubKey);
+              CFRelease(cfSubKey);
+              if (subVal != NULL) {
+                include = dict_matches_device_or_ifname((CFDictionaryRef)subVal,
+                                                        cfFilterIf);
+                CFRelease(subVal);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (include) {
       append_dns_addrs_from_dict((CFDictionaryRef)dnsVal, out_buf, out_len,
                                  &used, &count);
-      CFRelease(dnsVal);
     }
+    CFRelease(dnsVal);
   }
 
   CFRelease(keys);
+  if (cfFilterIf != NULL) {
+    CFRelease(cfFilterIf);
+  }
   CFRelease(store);
   return count;
+}
+
+static bool append_cstr_line(char *out_buf, size_t out_len, size_t *used,
+                             const char *line) {
+  size_t l = strlen(line);
+  if (l == 0 || *used + l + 2 > out_len) {
+    return false;
+  }
+  memcpy(out_buf + *used, line, l);
+  *used += l;
+  out_buf[(*used)++] = '\n';
+  out_buf[*used] = '\0';
+  return true;
+}
+
+int32_t dr_get_primary_interface(char *out_buf, size_t out_len) {
+  if (out_buf == NULL || out_len == 0) {
+    return -1;
+  }
+  out_buf[0] = '\0';
+  SCDynamicStoreRef store = SCDynamicStoreCreate(
+      kCFAllocatorDefault, CFSTR("co.directroute.primaryif"), NULL, NULL);
+  if (store == NULL) {
+    return -1;
+  }
+  CFPropertyListRef val =
+      SCDynamicStoreCopyValue(store, CFSTR("State:/Network/Global/IPv4"));
+  int32_t ok = 0;
+  if (val != NULL && CFGetTypeID(val) == CFDictionaryGetTypeID()) {
+    CFStringRef ifStr = (CFStringRef)CFDictionaryGetValue(
+        (CFDictionaryRef)val, kSCDynamicStorePropNetPrimaryInterface);
+    if (ifStr != NULL && CFGetTypeID(ifStr) == CFStringGetTypeID()) {
+      if (CFStringGetCString(ifStr, out_buf, (CFIndex)out_len,
+                             kCFStringEncodingUTF8) &&
+          out_buf[0] != '\0') {
+        ok = 1;
+      }
+    }
+  }
+  if (val != NULL) {
+    CFRelease(val);
+  }
+  CFRelease(store);
+  return ok;
+}
+
+int32_t dr_get_service_ipv4_ifaces(char *out_buf, size_t out_len) {
+  if (out_buf == NULL || out_len == 0) {
+    return -1;
+  }
+  out_buf[0] = '\0';
+  SCDynamicStoreRef store = SCDynamicStoreCreate(
+      kCFAllocatorDefault, CFSTR("co.directroute.svcifaces"), NULL, NULL);
+  if (store == NULL) {
+    return -1;
+  }
+  CFArrayRef keys = SCDynamicStoreCopyKeyList(
+      store, CFSTR("State:/Network/Service/[^/]+/IPv4"));
+  if (keys == NULL) {
+    CFRelease(store);
+    return 0;
+  }
+  int32_t count = 0;
+  size_t used = 0;
+  CFIndex n = CFArrayGetCount(keys);
+  for (CFIndex i = 0; i < n; i++) {
+    CFStringRef k = (CFStringRef)CFArrayGetValueAtIndex(keys, i);
+    if (k == NULL || CFGetTypeID(k) != CFStringGetTypeID()) {
+      continue;
+    }
+    CFPropertyListRef val = SCDynamicStoreCopyValue(store, k);
+    if (val != NULL && CFGetTypeID(val) == CFDictionaryGetTypeID()) {
+      CFStringRef ifStr = (CFStringRef)CFDictionaryGetValue(
+          (CFDictionaryRef)val, kSCPropInterfaceName);
+      if (ifStr != NULL && CFGetTypeID(ifStr) == CFStringGetTypeID()) {
+        char buf[IFNAMSIZ + 16];
+        if (CFStringGetCString(ifStr, buf, sizeof(buf),
+                               kCFStringEncodingUTF8) &&
+            buf[0] != '\0') {
+          if (append_cstr_line(out_buf, out_len, &used, buf)) {
+            count++;
+          }
+        }
+      }
+    }
+    if (val != NULL) {
+      CFRelease(val);
+    }
+  }
+  CFRelease(keys);
+  CFRelease(store);
+  return count;
+}
+
+static bool cfdict_int_enabled(CFDictionaryRef d, CFStringRef key) {
+  CFNumberRef n = (CFNumberRef)CFDictionaryGetValue(d, key);
+  if (n == NULL || CFGetTypeID(n) != CFNumberGetTypeID()) {
+    return false;
+  }
+  int v = 0;
+  return CFNumberGetValue(n, kCFNumberIntType, &v) && v != 0;
+}
+
+static int cfdict_get_int(CFDictionaryRef d, CFStringRef key) {
+  CFNumberRef n = (CFNumberRef)CFDictionaryGetValue(d, key);
+  if (n == NULL || CFGetTypeID(n) != CFNumberGetTypeID()) {
+    return 0;
+  }
+  int v = 0;
+  if (!CFNumberGetValue(n, kCFNumberIntType, &v)) {
+    return 0;
+  }
+  return v;
+}
+
+static void append_proxy_entry(CFDictionaryRef d, const char *kind,
+                               CFStringRef enKey, CFStringRef hostKey,
+                               CFStringRef portKey, char *out_buf,
+                               size_t out_len, size_t *used, int32_t *count) {
+  if (!cfdict_int_enabled(d, enKey)) {
+    return;
+  }
+  int port = cfdict_get_int(d, portKey);
+  if (port <= 0 || port > 65535) {
+    return;
+  }
+  CFStringRef host = (CFStringRef)CFDictionaryGetValue(d, hostKey);
+  if (host == NULL || CFGetTypeID(host) != CFStringGetTypeID()) {
+    return;
+  }
+  char hostBuf[128];
+  if (!CFStringGetCString(host, hostBuf, sizeof(hostBuf),
+                          kCFStringEncodingUTF8) ||
+      hostBuf[0] == '\0') {
+    return;
+  }
+  char line[200];
+  snprintf(line, sizeof(line), "%s %s %d", kind, hostBuf, port);
+  if (append_cstr_line(out_buf, out_len, used, line)) {
+    (*count)++;
+  }
+}
+
+int32_t dr_get_global_proxies(char *out_buf, size_t out_len) {
+  if (out_buf == NULL || out_len == 0) {
+    return -1;
+  }
+  out_buf[0] = '\0';
+  SCDynamicStoreRef store = SCDynamicStoreCreate(
+      kCFAllocatorDefault, CFSTR("co.directroute.proxies"), NULL, NULL);
+  if (store == NULL) {
+    return -1;
+  }
+  CFPropertyListRef val =
+      SCDynamicStoreCopyValue(store, CFSTR("State:/Network/Global/Proxies"));
+  int32_t count = 0;
+  size_t used = 0;
+  if (val != NULL && CFGetTypeID(val) == CFDictionaryGetTypeID()) {
+    CFDictionaryRef d = (CFDictionaryRef)val;
+    append_proxy_entry(d, "socks", CFSTR("SOCKSEnable"), CFSTR("SOCKSProxy"),
+                       CFSTR("SOCKSPort"), out_buf, out_len, &used, &count);
+    append_proxy_entry(d, "http", CFSTR("HTTPEnable"), CFSTR("HTTPProxy"),
+                       CFSTR("HTTPPort"), out_buf, out_len, &used, &count);
+    append_proxy_entry(d, "https", CFSTR("HTTPSEnable"), CFSTR("HTTPSProxy"),
+                       CFSTR("HTTPSPort"), out_buf, out_len, &used, &count);
+  }
+  if (val != NULL) {
+    CFRelease(val);
+  }
+  CFRelease(store);
+  return count;
+}
+
+int32_t dr_utun_owner_pid(const char *ifname) {
+  if (ifname == NULL || strncmp(ifname, "utun", 4) != 0) {
+    return -1;
+  }
+  char *endptr = NULL;
+  long unit = strtol(ifname + 4, &endptr, 10);
+  if (endptr == ifname + 4 || *endptr != '\0' || unit < 0 || unit > 65534) {
+    return -1;
+  }
+  uint32_t want_sc_unit = (uint32_t)(unit + 1);
+
+  int bytes_needed = proc_listallpids(NULL, 0);
+  if (bytes_needed <= 0) {
+    return -1;
+  }
+  int cap_pids = bytes_needed + 128;
+  pid_t *pids = (pid_t *)calloc((size_t)cap_pids, sizeof(pid_t));
+  if (pids == NULL) {
+    return -1;
+  }
+  int pid_count = proc_listallpids(pids, cap_pids * (int)sizeof(pid_t));
+  if (pid_count <= 0) {
+    free(pids);
+    return -1;
+  }
+  if (pid_count > cap_pids) {
+    pid_count = cap_pids;
+  }
+
+  int fd_cap = 256;
+  struct proc_fdinfo *fds =
+      (struct proc_fdinfo *)calloc((size_t)fd_cap, sizeof(struct proc_fdinfo));
+  if (fds == NULL) {
+    free(pids);
+    return -1;
+  }
+
+  int32_t owner_pid = -1;
+  for (int i = 0; i < pid_count && owner_pid < 0; i++) {
+    pid_t pid = pids[i];
+    if (pid <= 0) {
+      continue;
+    }
+    int fd_bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (fd_bytes <= 0) {
+      continue;
+    }
+    int n_est = fd_bytes / (int)sizeof(struct proc_fdinfo) + 16;
+    if (n_est > fd_cap) {
+      struct proc_fdinfo *nfds = (struct proc_fdinfo *)realloc(
+          fds, (size_t)n_est * sizeof(struct proc_fdinfo));
+      if (nfds == NULL) {
+        continue;
+      }
+      fds = nfds;
+      fd_cap = n_est;
+    }
+    int got_bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds,
+                                 fd_cap * (int)sizeof(struct proc_fdinfo));
+    if (got_bytes <= 0) {
+      continue;
+    }
+    int nfds = got_bytes / (int)sizeof(struct proc_fdinfo);
+    for (int j = 0; j < nfds; j++) {
+      if (fds[j].proc_fdtype != PROX_FDTYPE_SOCKET) {
+        continue;
+      }
+      struct socket_fdinfo si;
+      memset(&si, 0, sizeof(si));
+      int sret = proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &si,
+                                (int)sizeof(si));
+      if (sret != (int)sizeof(si)) {
+        continue;
+      }
+      if (si.psi.soi_kind != SOCKINFO_KERN_CTL) {
+        continue;
+      }
+      const struct kern_ctl_info *kci = &si.psi.soi_proto.pri_kern_ctl;
+      if (strcmp(kci->kcsi_name, UTUN_CONTROL_NAME) == 0 &&
+          kci->kcsi_unit == want_sc_unit) {
+        owner_pid = (int32_t)pid;
+        break;
+      }
+    }
+  }
+
+  free(fds);
+  free(pids);
+  return owner_pid;
 }
 
 /* --- utun creation --- */

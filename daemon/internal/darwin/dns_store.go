@@ -10,14 +10,45 @@ import (
 	"errors"
 	"net/netip"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 )
 
 const EphemeralDNSStoreKey = "State:/Network/Service/co.directroute.dns/DNS"
 
-var defaultExcludedDNSIP = netip.MustParseAddr("198.19.0.1")
+var (
+	excludedDNSMu sync.RWMutex
+	excludedDNSIP netip.Addr
+)
+
+// SetExcludedDNSIP updates the active Fake-IP gateway IP dynamically excluded
+// when reading interface or setup DNS servers from SCDynamicStore.
+func SetExcludedDNSIP(ip netip.Addr) {
+	excludedDNSMu.Lock()
+	if ip.IsValid() {
+		excludedDNSIP = ip.Unmap()
+	} else {
+		excludedDNSIP = netip.Addr{}
+	}
+	excludedDNSMu.Unlock()
+}
+
+func getExcludedDNSIP() netip.Addr {
+	excludedDNSMu.RLock()
+	ip := excludedDNSIP
+	excludedDNSMu.RUnlock()
+	return ip
+}
+
+// GlobalProxyEntry describes an enabled loopback/host proxy from State:/Network/Global/Proxies.
+type GlobalProxyEntry struct {
+	Kind string // "socks", "http", "https"
+	Host string
+	Port uint16
+}
 
 func SetEphemeralDNS(dnsIP string) error {
 	cKey := C.CString(EphemeralDNSStoreKey)
@@ -38,7 +69,7 @@ func ClearEphemeralDNS() error {
 }
 
 // GetInterfaceDNSServers reads active IPv4 DNS servers from SCDynamicStore for ifName,
-// excluding loopback, 198.19.0.1, and any additional excludeIPs.
+// excluding loopback, the active Fake-IP gateway IP, and any additional excludeIPs.
 func GetInterfaceDNSServers(ifName string, excludeIPs ...netip.Addr) []netip.Addr {
 	if ifName == "" {
 		return nil
@@ -56,17 +87,90 @@ func GetInterfaceDNSServers(ifName string, excludeIPs ...netip.Addr) []netip.Add
 // GetSetupDNSServers reads configured IPv4 DNS servers from Setup:/Network/Service/*/DNS
 // (used as fallback when OpenVPN Connect's MacDNSAction writes DNS there instead of per-utun State keys).
 func GetSetupDNSServers(excludeIPs ...netip.Addr) []netip.Addr {
+	return GetSetupDNSServersForInterface("", excludeIPs...)
+}
+
+// GetSetupDNSServersForInterface reads configured IPv4 DNS servers from Setup:/Network/Service/*/DNS,
+// restricting to services matching ifNameFilter when non-empty so stale DNS from disconnected VPNs never leaks.
+func GetSetupDNSServersForInterface(ifNameFilter string, excludeIPs ...netip.Addr) []netip.Addr {
+	var cIf *C.char
+	if ifNameFilter != "" {
+		cIf = C.CString(ifNameFilter)
+		defer C.free(unsafe.Pointer(cIf))
+	}
 	buf := make([]byte, 4096)
-	n := C.dr_dns_get_setup_servers((*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	n := C.dr_dns_get_setup_servers(cIf, (*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
 	if n <= 0 {
 		return nil
 	}
 	return parseDNSAddressList(C.GoString((*C.char)(unsafe.Pointer(&buf[0]))), excludeIPs...)
 }
 
+// GetPrimaryInterface returns State:/Network/Global/IPv4 PrimaryInterface if present.
+func GetPrimaryInterface() string {
+	buf := make([]byte, 256)
+	if C.dr_get_primary_interface((*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf))) <= 0 {
+		return ""
+	}
+	return strings.TrimSpace(C.GoString((*C.char)(unsafe.Pointer(&buf[0]))))
+}
+
+// GetServiceIPv4Interfaces returns interface names referenced by active State:/Network/Service/*/IPv4 keys.
+func GetServiceIPv4Interfaces() []string {
+	buf := make([]byte, 4096)
+	n := C.dr_get_service_ipv4_ifaces((*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	if n <= 0 {
+		return nil
+	}
+	raw := C.GoString((*C.char)(unsafe.Pointer(&buf[0])))
+	seen := make(map[string]struct{})
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+// GetGlobalProxies reads enabled proxy entries from State:/Network/Global/Proxies.
+func GetGlobalProxies() []GlobalProxyEntry {
+	buf := make([]byte, 4096)
+	n := C.dr_get_global_proxies((*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	if n <= 0 {
+		return nil
+	}
+	raw := C.GoString((*C.char)(unsafe.Pointer(&buf[0])))
+	var out []GlobalProxyEntry
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 3 {
+			continue
+		}
+		port, err := strconv.Atoi(fields[2])
+		if err != nil || port <= 0 || port > 65535 {
+			continue
+		}
+		out = append(out, GlobalProxyEntry{
+			Kind: fields[0],
+			Host: fields[1],
+			Port: uint16(port),
+		})
+	}
+	return out
+}
+
 func parseDNSAddressList(raw string, excludeIPs ...netip.Addr) []netip.Addr {
 	excluded := make(map[netip.Addr]struct{}, len(excludeIPs)+1)
-	excluded[defaultExcludedDNSIP] = struct{}{}
+	if ex := getExcludedDNSIP(); ex.IsValid() {
+		excluded[ex] = struct{}{}
+	}
 	for _, ex := range excludeIPs {
 		if ex.IsValid() {
 			excluded[ex.Unmap()] = struct{}{}

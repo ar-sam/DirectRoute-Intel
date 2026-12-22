@@ -155,3 +155,46 @@ func TestKindDomainPrecedenceAndExplicitIPMatching(t *testing.T) {
 	}
 }
 
+func TestDNSModeValidationAndLookup(t *testing.T) {
+	norm, err := ValidateAndNormalizeRule(Rule{
+		ID: "m0", Target: "example.com", Action: ActionDirect, Kind: KindDomain, Enabled: true,
+	})
+	if err != nil || norm.DNSMode != DNSModeAuto {
+		t.Fatalf("expected empty dnsMode to default to %q, got %q err=%v", DNSModeAuto, norm.DNSMode, err)
+	}
+	if _, err := ValidateAndNormalizeRule(Rule{
+		ID: "mbad", Target: "example.com", Action: ActionDirect, Kind: KindDomain, Enabled: true, DNSMode: "bogus",
+	}); err == nil {
+		t.Fatal("expected invalid dnsMode to be rejected")
+	}
+
+	eng, err := NewEngine([]Rule{
+		{ID: "m1", Target: "varzesh3.com", Action: ActionDirect, Kind: KindDomain, Enabled: true, DNSMode: DNSModeEncrypted},
+		{ID: "m2", Target: "custom.ir", Action: ActionDirect, Kind: KindDomain, Enabled: true, DNSMode: DNSModeLocalDHCP},
+		{ID: "m3", Target: "api.custom.ir", Action: ActionDirect, Kind: KindExact, Enabled: true, DNSMode: DNSModeEncrypted},
+		{ID: "m4", Target: "plain.com", Action: ActionDirect, Kind: KindDomain, Enabled: true, DNSMode: DNSModeAuto},
+	}, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	if got := eng.LookupDNSMode("varzesh3.com"); got != DNSModeEncrypted {
+		t.Fatalf("varzesh3.com dnsMode = %q, want %q", got, DNSModeEncrypted)
+	}
+	if got := eng.LookupDNSMode("www.varzesh3.com"); got != DNSModeEncrypted {
+		t.Fatalf("www.varzesh3.com dnsMode = %q, want %q", got, DNSModeEncrypted)
+	}
+	if got := eng.LookupDNSMode("custom.ir"); got != DNSModeLocalDHCP {
+		t.Fatalf("custom.ir dnsMode = %q, want %q", got, DNSModeLocalDHCP)
+	}
+	if got := eng.LookupDNSMode("api.custom.ir"); got != DNSModeEncrypted {
+		t.Fatalf("api.custom.ir dnsMode = %q, want %q", got, DNSModeEncrypted)
+	}
+	if got := eng.LookupDNSMode("plain.com"); got != "" {
+		t.Fatalf("plain.com dnsMode = %q, want empty", got)
+	}
+	if got := eng.LookupDNSMode("unmatched.org"); got != "" {
+		t.Fatalf("unmatched.org dnsMode = %q, want empty", got)
+	}
+}
+

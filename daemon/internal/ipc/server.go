@@ -9,8 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +40,48 @@ const (
 // adjust background polling cadence based on whether a UI window/popover is open.
 type UIActivityHandler interface {
 	SetUIActive(ctx context.Context, active bool)
+}
+
+// RuntimeOptions carries optional v1.2.0 runtime settings passed on enable/apply_rules.
+type RuntimeOptions struct {
+	StrictKillSwitch     *bool
+	CustomProxyPort      *int
+	CustomDoHURL         *string
+	CustomDoTHost        *string
+	CustomDoHBootstrapIP *string
+}
+
+// RuntimeOptionsHandler is optionally implemented by Handler implementations that
+// consume v1.2.0 runtime settings (strictKillSwitch, customProxyPort, custom DoH/DoT).
+type RuntimeOptionsHandler interface {
+	ApplyRuntimeOptions(ctx context.Context, opts RuntimeOptions) error
+}
+
+func validateRuntimeOptions(opts RuntimeOptions) error {
+	if opts.CustomProxyPort != nil {
+		p := *opts.CustomProxyPort
+		if p < 1 || p > 65535 {
+			return fmt.Errorf("customProxyPort must be between 1 and 65535 (got %d)", p)
+		}
+	}
+	if opts.CustomDoHURL != nil {
+		raw := strings.TrimSpace(*opts.CustomDoHURL)
+		if raw != "" {
+			u, err := url.Parse(raw)
+			if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+				return fmt.Errorf("customDoHURL must be a valid https:// URL")
+			}
+		}
+	}
+	if opts.CustomDoHBootstrapIP != nil {
+		raw := strings.TrimSpace(*opts.CustomDoHBootstrapIP)
+		if raw != "" {
+			if _, err := netip.ParseAddr(raw); err != nil {
+				return fmt.Errorf("customDoHBootstrapIP must be a valid IP literal: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 type subscriber struct {
@@ -376,6 +421,21 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 		if err != nil {
 			return errResp(req.ID, "invalid_rules", err.Error())
 		}
+		opts := RuntimeOptions{
+			StrictKillSwitch:     p.StrictKillSwitch,
+			CustomProxyPort:      p.CustomProxyPort,
+			CustomDoHURL:         p.CustomDoHURL,
+			CustomDoTHost:        p.CustomDoTHost,
+			CustomDoHBootstrapIP: p.CustomDoHBootstrapIP,
+		}
+		if err := validateRuntimeOptions(opts); err != nil {
+			return errResp(req.ID, "invalid_params", err.Error())
+		}
+		if oh, ok := s.handler.(RuntimeOptionsHandler); ok {
+			if err := oh.ApplyRuntimeOptions(ctx, opts); err != nil {
+				return errResp(req.ID, "invalid_params", err.Error())
+			}
+		}
 		st, err := s.handler.Enable(ctx, rules, p.BlockDoH, p.StrictUnlisted)
 		if err != nil {
 			return errResp(req.ID, "enable_failed", err.Error())
@@ -384,7 +444,11 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 		return Response{ID: req.ID, OK: true, Result: st}
 
 	case "disable":
-		st, err := s.handler.Disable(ctx)
+		// Detach teardown onto an independent context so a GUI quit timeout (e.g. 1.5s)
+		// never aborts route/DNS cleanup mid-way.
+		disableCtx, disableCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer disableCancel()
+		st, err := s.handler.Disable(disableCtx)
 		if err != nil {
 			return errResp(req.ID, "disable_failed", err.Error())
 		}
@@ -401,6 +465,21 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 		rules, err := normalizeRules(p.Rules)
 		if err != nil {
 			return errResp(req.ID, "invalid_rules", err.Error())
+		}
+		opts := RuntimeOptions{
+			StrictKillSwitch:     p.StrictKillSwitch,
+			CustomProxyPort:      p.CustomProxyPort,
+			CustomDoHURL:         p.CustomDoHURL,
+			CustomDoTHost:        p.CustomDoTHost,
+			CustomDoHBootstrapIP: p.CustomDoHBootstrapIP,
+		}
+		if err := validateRuntimeOptions(opts); err != nil {
+			return errResp(req.ID, "invalid_params", err.Error())
+		}
+		if oh, ok := s.handler.(RuntimeOptionsHandler); ok {
+			if err := oh.ApplyRuntimeOptions(ctx, opts); err != nil {
+				return errResp(req.ID, "invalid_params", err.Error())
+			}
 		}
 		st, err := s.handler.ApplyRules(ctx, rules, p.BlockDoH)
 		if err != nil {

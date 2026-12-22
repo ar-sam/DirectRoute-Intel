@@ -19,7 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_INFLIGHT 64
+#define MAX_INFLIGHT 256
 #define DEFAULT_TIMEOUT_MS 5000u
 #define MIN_TIMEOUT_MS 100u
 #define MAX_TIMEOUT_MS 30000u
@@ -122,7 +122,7 @@ static void build_sockaddr(const dr_egress_req_t *req, struct sockaddr_storage *
 }
 
 static int send_response(int sock_fd, uint64_t req_id, int32_t err_no,
-                         uint16_t local_port, int pass_fd) {
+                         uint16_t local_port, int pass_fd, uint32_t caps) {
   dr_egress_resp_t resp;
   memset(&resp, 0, sizeof(resp));
   resp.magic = DR_EGRESS_MAGIC_RESP;
@@ -130,6 +130,7 @@ static int send_response(int sock_fd, uint64_t req_id, int32_t err_no,
   resp.local_port = local_port;
   resp.req_id = req_id;
   resp.err_no = err_no;
+  resp.reserved = caps;
 
   struct iovec iov;
   iov.iov_base = &resp;
@@ -177,26 +178,51 @@ static void finish_inflight(int sock_fd, inflight_conn_t *slot, int32_t err_no) 
     lport = read_local_port(slot->fd, slot->family);
     pass_fd = slot->fd;
   }
-  (void)send_response(sock_fd, slot->req_id, err_no, lport, pass_fd);
+  (void)send_response(sock_fd, slot->req_id, err_no, lport, pass_fd, 0);
   close(slot->fd);
   slot->active = false;
   slot->fd = -1;
+  slot->req_id = 0;
+}
+
+static void handle_cancel(const dr_egress_req_t *req,
+                          inflight_conn_t inflight[MAX_INFLIGHT]) {
+  if (req->req_id == 0) {
+    return;
+  }
+  for (int i = 0; i < MAX_INFLIGHT; i++) {
+    if (inflight[i].active && inflight[i].req_id == req->req_id) {
+      if (inflight[i].fd >= 0) {
+        close(inflight[i].fd);
+      }
+      inflight[i].active = false;
+      inflight[i].fd = -1;
+      inflight[i].req_id = 0;
+      return;
+    }
+  }
 }
 
 static void handle_request(int sock_fd, const dr_egress_req_t *req,
                            inflight_conn_t inflight[MAX_INFLIGHT]) {
   if (req->magic != DR_EGRESS_MAGIC_REQ || req->version != DR_EGRESS_PROTO_VER) {
-    (void)send_response(sock_fd, req->req_id, EPROTO, 0, -1);
+    (void)send_response(sock_fd, req->req_id, EPROTO, 0, -1, 0);
     return;
   }
 
   if (req->op == DR_EGRESS_OP_PING) {
-    (void)send_response(sock_fd, req->req_id, 0, 0, -1);
+    (void)send_response(sock_fd, req->req_id, 0, 0, -1, DR_EGRESS_CAP_CANCEL);
+    return;
+  }
+
+  if (req->op == DR_EGRESS_OP_CANCEL) {
+    /* Advisory cancel: no-op if already finished, no response packet sent. */
+    handle_cancel(req, inflight);
     return;
   }
 
   if (req->family != AF_INET && req->family != AF_INET6) {
-    (void)send_response(sock_fd, req->req_id, EAFNOSUPPORT, 0, -1);
+    (void)send_response(sock_fd, req->req_id, EAFNOSUPPORT, 0, -1, 0);
     return;
   }
 
@@ -216,13 +242,13 @@ static void handle_request(int sock_fd, const dr_egress_req_t *req,
     proto = (req->family == AF_INET) ? IPPROTO_ICMP : IPPROTO_ICMPV6;
     break;
   default:
-    (void)send_response(sock_fd, req->req_id, EINVAL, 0, -1);
+    (void)send_response(sock_fd, req->req_id, EINVAL, 0, -1, 0);
     return;
   }
 
   int fd = socket((int)req->family, sock_type, proto);
   if (fd < 0) {
-    (void)send_response(sock_fd, req->req_id, errno, 0, -1);
+    (void)send_response(sock_fd, req->req_id, errno, 0, -1, 0);
     return;
   }
 
@@ -232,7 +258,7 @@ static void handle_request(int sock_fd, const dr_egress_req_t *req,
   if (set_bound_interface(fd, req->family, req->if_index) != 0) {
     int err = errno;
     close(fd);
-    (void)send_response(sock_fd, req->req_id, err, 0, -1);
+    (void)send_response(sock_fd, req->req_id, err, 0, -1, 0);
     return;
   }
 
@@ -246,14 +272,14 @@ static void handle_request(int sock_fd, const dr_egress_req_t *req,
     }
     if (free_idx < 0) {
       close(fd);
-      (void)send_response(sock_fd, req->req_id, EBUSY, 0, -1);
+      (void)send_response(sock_fd, req->req_id, EBUSY, 0, -1, 0);
       return;
     }
 
     if (set_nonblocking(fd, true) != 0) {
       int err = errno;
       close(fd);
-      (void)send_response(sock_fd, req->req_id, err, 0, -1);
+      (void)send_response(sock_fd, req->req_id, err, 0, -1, 0);
       return;
     }
 
@@ -265,14 +291,14 @@ static void handle_request(int sock_fd, const dr_egress_req_t *req,
     if (rc == 0) {
       (void)set_nonblocking(fd, false);
       uint16_t lport = read_local_port(fd, req->family);
-      (void)send_response(sock_fd, req->req_id, 0, lport, fd);
+      (void)send_response(sock_fd, req->req_id, 0, lport, fd, 0);
       close(fd);
       return;
     }
     if (errno != EINPROGRESS) {
       int err = errno;
       close(fd);
-      (void)send_response(sock_fd, req->req_id, err, 0, -1);
+      (void)send_response(sock_fd, req->req_id, err, 0, -1, 0);
       return;
     }
 
@@ -293,7 +319,7 @@ static void handle_request(int sock_fd, const dr_egress_req_t *req,
     if (connect(fd, (const struct sockaddr *)&ss, slen) != 0) {
       int err = errno;
       close(fd);
-      (void)send_response(sock_fd, req->req_id, err, 0, -1);
+      (void)send_response(sock_fd, req->req_id, err, 0, -1, 0);
       return;
     }
   } else {
@@ -318,13 +344,13 @@ static void handle_request(int sock_fd, const dr_egress_req_t *req,
     if (bind(fd, (const struct sockaddr *)&ss, slen) != 0) {
       int err = errno;
       close(fd);
-      (void)send_response(sock_fd, req->req_id, err, 0, -1);
+      (void)send_response(sock_fd, req->req_id, err, 0, -1, 0);
       return;
     }
   }
 
   uint16_t lport = read_local_port(fd, req->family);
-  (void)send_response(sock_fd, req->req_id, 0, lport, fd);
+  (void)send_response(sock_fd, req->req_id, 0, lport, fd, 0);
   close(fd);
 }
 
@@ -433,22 +459,33 @@ int main(int argc, char **argv) {
       }
     }
     if (pfds[0].revents & POLLIN) {
-      dr_egress_req_t req;
-      ssize_t n = recv(sock_fd, &req, sizeof(req), 0);
-      if (n == 0) {
-        /* Peer closed socketpair */
-        break;
-      }
-      if (n < 0) {
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+      bool peer_closed = false;
+      for (int batch = 0; batch < 32; batch++) {
+        dr_egress_req_t req;
+        ssize_t n = recv(sock_fd, &req, sizeof(req), MSG_DONTWAIT);
+        if (n == 0) {
+          /* Peer closed socketpair */
+          peer_closed = true;
+          break;
+        }
+        if (n < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+          }
+          peer_closed = true;
+          break;
+        }
+        if ((size_t)n != sizeof(req)) {
           continue;
         }
+        handle_request(sock_fd, &req, inflight);
+      }
+      if (peer_closed) {
         break;
       }
-      if ((size_t)n != sizeof(req)) {
-        continue;
-      }
-      handle_request(sock_fd, &req, inflight);
     }
   }
 

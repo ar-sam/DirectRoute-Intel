@@ -28,6 +28,16 @@ const (
 	OwnerBrowser
 )
 
+// RouteClass identifies the orthogonal egress class of a flow for surgical epoch invalidation.
+type RouteClass uint8
+
+const (
+	RouteUnknown RouteClass = iota
+	RouteDirect
+	RouteVPN
+	RouteProxy
+)
+
 type NATKey struct {
 	Src     netip.AddrPort
 	Initial netip.AddrPort // initial destination to distinguish client sockets cleanly
@@ -36,6 +46,8 @@ type NATKey struct {
 type NATEntry struct {
 	Key            NATKey
 	Action         policy.Action
+	RouteClass     RouteClass
+	EgressEpoch    uint64
 	TargetHost     string
 	TargetIP       netip.AddrPort
 	FakeIP         netip.Addr
@@ -150,6 +162,82 @@ func (t *NATTable) GetForEpoch(key NATKey, epoch uint64) (*NATEntry, bool) {
 	if ok {
 		ent.mu.Lock()
 		if ent.PolicyEpoch != epoch {
+			ent.mu.Unlock()
+			delete(t.entries, key)
+			stale = ent
+			ent = nil
+			ok = false
+		} else {
+			ent.LastActive = now
+			ent.mu.Unlock()
+		}
+	}
+	t.mu.Unlock()
+	if stale != nil {
+		stale.Close(t.onRelease)
+		if t.onEvict != nil {
+			t.onEvict(stale)
+		}
+	}
+	return ent, ok
+}
+
+// EvictByRouteClass removes and closes ONLY NAT entries matching one of classes.
+// Used on VPN switch so RouteDirect UDP/QUIC flows survive untouched.
+func (t *NATTable) EvictByRouteClass(classes ...RouteClass) int {
+	if len(classes) == 0 {
+		return 0
+	}
+	match := func(rc RouteClass) bool {
+		for _, want := range classes {
+			if rc == want {
+				return true
+			}
+		}
+		return false
+	}
+	var stale []*NATEntry
+	t.mu.Lock()
+	for k, cand := range t.entries {
+		cand.mu.Lock()
+		rc := cand.RouteClass
+		if rc == RouteUnknown {
+			if cand.VPNOwned || cand.Action == policy.ActionDirect {
+				rc = RouteDirect
+			} else if cand.Action == policy.ActionVPN {
+				rc = RouteVPN
+			}
+		}
+		cand.mu.Unlock()
+		if match(rc) {
+			delete(t.entries, k)
+			stale = append(stale, cand)
+		}
+	}
+	t.mu.Unlock()
+	for _, e := range stale {
+		e.Close(t.onRelease)
+		if t.onEvict != nil {
+			t.onEvict(e)
+		}
+	}
+	return len(stale)
+}
+
+// GetForRouteEpoch returns an entry only if its EgressEpoch matches the current epoch for its RouteClass.
+func (t *NATTable) GetForRouteEpoch(key NATKey, directEpoch, vpnEpoch uint64) (*NATEntry, bool) {
+	now := t.nowFn()
+	var stale *NATEntry
+	t.mu.Lock()
+	ent, ok := t.entries[key]
+	if ok {
+		ent.mu.Lock()
+		want := directEpoch
+		if ent.RouteClass == RouteVPN || ent.RouteClass == RouteProxy || (ent.RouteClass == RouteUnknown && ent.Action == policy.ActionVPN) {
+			want = vpnEpoch
+		}
+		mismatch := ent.EgressEpoch != 0 && ent.EgressEpoch != want
+		if mismatch {
 			ent.mu.Unlock()
 			delete(t.entries, key)
 			stale = ent

@@ -19,15 +19,36 @@ type FakeIPConfig struct {
 }
 
 var candidateFakeSubnets = func() []netip.Prefix {
-	out := []netip.Prefix{
-		netip.MustParsePrefix("198.19.0.0/16"),
-		netip.MustParsePrefix("198.18.0.0/16"),
-	}
-	for second := 65; second <= 126; second++ {
+	out := make([]netip.Prefix, 0, 64)
+	for second := 126; second >= 65; second-- {
 		out = append(out, netip.PrefixFrom(netip.AddrFrom4([4]byte{100, byte(second), 0, 0}), 16))
 	}
+	out = append(out,
+		netip.MustParsePrefix("198.19.0.0/16"),
+		netip.MustParsePrefix("198.18.0.0/16"),
+	)
 	return out
 }()
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// IsLegacyOrCandidateFakePrefix returns true if p is a /16 or narrower IPv4 prefix
+// within the legacy or candidate Fake-IP ranges (100.65..126.0.0/16 or 198.18..19.0.0/16).
+func IsLegacyOrCandidateFakePrefix(p netip.Prefix) bool {
+	if !p.IsValid() || !p.Addr().Is4() {
+		return false
+	}
+	p = p.Masked()
+	if p.Bits() < 16 {
+		return false
+	}
+	for _, cand := range candidateFakeSubnets {
+		if cand.Contains(p.Addr()) {
+			return true
+		}
+	}
+	return false
+}
 
 // SelectNonCollidingSubnet picks a /16 Fake-IP range that does not overlap
 // any currently active interface subnet or explicit avoidPrefixes.
@@ -61,7 +82,8 @@ func SelectNonCollidingSubnetIgnoring(avoidPrefixes []netip.Prefix, ignoreIface 
 		}
 	}
 
-	chosen := netip.MustParsePrefix("198.19.0.0/16")
+	chosen := netip.MustParsePrefix("100.126.0.0/16")
+	picked := false
 	for _, cand := range candidateFakeSubnets {
 		overlaps := false
 		for _, b := range busy {
@@ -69,11 +91,20 @@ func SelectNonCollidingSubnetIgnoring(avoidPrefixes []netip.Prefix, ignoreIface 
 				overlaps = true
 				break
 			}
+			// If any active 100.64.0.0/10 route/iface overlaps this candidate, skip it.
+			if cgnatPrefix.Contains(cand.Addr()) && cgnatPrefix.Overlaps(b) && b.Bits() <= 10 {
+				overlaps = true
+				break
+			}
 		}
 		if !overlaps {
 			chosen = cand
+			picked = true
 			break
 		}
+	}
+	if !picked {
+		chosen = netip.MustParsePrefix("198.19.0.0/16")
 	}
 
 	base := chosen.Addr().As4()

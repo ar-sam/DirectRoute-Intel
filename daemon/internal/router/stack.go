@@ -39,7 +39,7 @@ import (
 )
 
 const (
-	UTUNMTU            = 1400
+	UTUNMTU            = 1280
 	nicID              = tcpip.NICID(1)
 	maxPacketBuf       = 2048
 	resetTargetTTL     = 15 * time.Second
@@ -49,6 +49,8 @@ const (
 	browserResetNegCap = 2048
 	socketTombstoneCap = 4096
 	socketTombstoneTTL = 20 * time.Second
+	browserScanMinInt  = 500 * time.Millisecond
+	browserScanCacheTTL = 3 * time.Second
 	noARecordLogTTL    = 30 * time.Minute
 	noARecordLogCap    = 2048
 	epermRetryTimeout  = 3 * time.Second
@@ -92,6 +94,8 @@ type tcpFlowState struct {
 	effectiveHost string
 	evalIP        netip.Addr
 	action        policy.Action
+	routeClass    RouteClass
+	egressEpoch   uint64
 	vpnOwned      bool
 	cancel        context.CancelFunc
 	ep            tcpip.Endpoint
@@ -422,6 +426,18 @@ type Router struct {
 	gracePools  []*dns.FakeIPPool
 	policyEpoch atomic.Uint64
 
+	epochMu           sync.RWMutex
+	vpnEpoch          atomic.Uint64
+	vpnEpochCtx       context.Context
+	vpnEpochCancel    context.CancelFunc
+	directEpoch       atomic.Uint64
+	directEpochCtx    context.Context
+	directEpochCancel context.CancelFunc
+
+	browserScanMu    sync.Mutex
+	browserScanAt    time.Time
+	browserScanItems []darwin.SocketEndpoint
+
 	vpnIDMu       sync.RWMutex
 	vpnIDPIDs     []int
 	vpnIdentities []darwin.ProcessIdentity
@@ -502,6 +518,10 @@ func NewRouter(
 		},
 	}
 	r.policyEpoch.Store(1)
+	r.vpnEpoch.Store(1)
+	r.directEpoch.Store(1)
+	r.vpnEpochCtx, r.vpnEpochCancel = context.WithCancel(ctx)
+	r.directEpochCtx, r.directEpochCancel = context.WithCancel(ctx)
 	r.nat = NewNATTable(MaxUDPNATFlows, func(fip netip.Addr) {
 		if p := r.getPool(); p != nil {
 			p.Release(fip)
@@ -615,10 +635,159 @@ func (r *Router) currentPolicyEpoch() uint64 {
 	return ep
 }
 
+func (r *Router) currentVPNEpoch() uint64 {
+	ep := r.vpnEpoch.Load()
+	if ep == 0 {
+		return 1
+	}
+	return ep
+}
+
+func (r *Router) currentDirectEpoch() uint64 {
+	ep := r.directEpoch.Load()
+	if ep == 0 {
+		return 1
+	}
+	return ep
+}
+
+func (r *Router) getVPNEpochCtx() context.Context {
+	r.epochMu.RLock()
+	c := r.vpnEpochCtx
+	r.epochMu.RUnlock()
+	if c == nil {
+		return r.ctx
+	}
+	return c
+}
+
+func (r *Router) getDirectEpochCtx() context.Context {
+	r.epochMu.RLock()
+	c := r.directEpochCtx
+	r.epochMu.RUnlock()
+	if c == nil {
+		return r.ctx
+	}
+	return c
+}
+
+func (r *Router) routeClassFor(act policy.Action, t RouteTarget, vpnOwned bool) RouteClass {
+	if vpnOwned || act == policy.ActionDirect {
+		return RouteDirect
+	}
+	if t.VPNIfIndex == 0 && t.ProxyPort > 0 {
+		return RouteProxy
+	}
+	return RouteVPN
+}
+
+func (r *Router) epochContextForClass(rc RouteClass) (context.Context, uint64) {
+	if rc == RouteDirect {
+		return r.getDirectEpochCtx(), r.currentDirectEpoch()
+	}
+	return r.getVPNEpochCtx(), r.currentVPNEpoch()
+}
+
+func (r *Router) clearBrowserScanCache() {
+	r.browserScanMu.Lock()
+	r.browserScanAt = time.Time{}
+	r.browserScanItems = nil
+	r.browserScanMu.Unlock()
+}
+
+// abortTCPFlowsByClass cancels and RSTs (ep.Abort()) active TCP flows belonging to classes.
+func (r *Router) abortTCPFlowsByClass(classes ...RouteClass) int {
+	if len(classes) == 0 {
+		return 0
+	}
+	match := func(rc RouteClass) bool {
+		for _, want := range classes {
+			if rc == want {
+				return true
+			}
+		}
+		return false
+	}
+	var toAbort []*tcpFlowState
+	r.tcpFlowsMu.Lock()
+	for k, st := range r.activeTCPFlows {
+		if st.vpnOwned {
+			continue
+		}
+		rc := st.routeClass
+		if rc == RouteUnknown {
+			if st.action == policy.ActionDirect {
+				rc = RouteDirect
+			} else if st.action == policy.ActionVPN {
+				rc = RouteVPN
+			}
+		}
+		if match(rc) {
+			delete(r.activeTCPFlows, k)
+			toAbort = append(toAbort, st)
+		}
+	}
+	r.tcpFlowsMu.Unlock()
+	for _, st := range toAbort {
+		if st.cancel != nil {
+			st.cancel()
+		}
+		if st.ep != nil {
+			st.ep.Abort()
+		}
+		if st.clientConn != nil {
+			_ = st.clientConn.Close()
+		}
+		if st.upConn != nil {
+			_ = st.upConn.Close()
+		}
+	}
+	return len(toAbort)
+}
+
+// BumpVPNEpoch cancels the old vpnEpochCtx, RSTs ONLY VPN/Proxy TCP flows, and evicts
+// ONLY VPN/Proxy UDP NAT entries — leaving 100% of Direct TCP/UDP/QUIC flows alive!
+func (r *Router) BumpVPNEpoch() uint64 {
+	next := r.vpnEpoch.Add(1)
+	r.epochMu.Lock()
+	oldCancel := r.vpnEpochCancel
+	r.vpnEpochCtx, r.vpnEpochCancel = context.WithCancel(r.ctx)
+	r.epochMu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	r.clearBrowserScanCache()
+	r.browserResetNeg.Clear()
+	r.abortTCPFlowsByClass(RouteVPN, RouteProxy)
+	if r.nat != nil {
+		r.nat.EvictByRouteClass(RouteVPN, RouteProxy)
+	}
+	return next
+}
+
+// BumpDirectEpoch cancels the old directEpochCtx, RSTs ONLY Direct TCP flows, and evicts
+// ONLY Direct UDP NAT entries — leaving 100% of VPN/Proxy flows alive!
+func (r *Router) BumpDirectEpoch() uint64 {
+	next := r.directEpoch.Add(1)
+	r.epochMu.Lock()
+	oldCancel := r.directEpochCancel
+	r.directEpochCtx, r.directEpochCancel = context.WithCancel(r.ctx)
+	r.epochMu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	r.abortTCPFlowsByClass(RouteDirect)
+	if r.nat != nil {
+		r.nat.EvictByRouteClass(RouteDirect)
+	}
+	return next
+}
+
 // BumpPolicyEpoch atomically advances the monotonic policy epoch, invalidating cached
 // browser-reset negative entries, post-close tombstones, and stale NAT entries.
 func (r *Router) BumpPolicyEpoch() uint64 {
 	next := r.policyEpoch.Add(1)
+	r.clearBrowserScanCache()
 	r.browserResetNeg.Clear()
 	r.tombstones.Clear()
 	if r.nat != nil {
@@ -667,15 +836,26 @@ func (r *Router) UpdateTarget(t RouteTarget) {
 		r.vpnIDMu.Unlock()
 	}
 
-	vpnOrPolicyChanged := prev.VPNIfIndex != t.VPNIfIndex ||
+	// Surgical orthogonal invalidation matrix:
+	// - VPNPIDs or PhysicalDNS change: zero flows killed.
+	// - VPNDNSServers change on same VPNIfIndex/VPNIP: clear vpnDNSCache only.
+	// - VPNIfIndex/VPNIP/ProxyPort change: BumpVPNEpoch() (Direct TCP/UDP/QUIC survive 100%).
+	// - PhyIfIndex/PhyIP change: BumpDirectEpoch() + proactive dr_bypass reload + ResetEPERMBackoff().
+	vpnEgressChanged := prev.VPNIfIndex != t.VPNIfIndex ||
 		prev.VPNIP != t.VPNIP ||
-		prev.PhyIfIndex != t.PhyIfIndex ||
-		prev.PhyIP != t.PhyIP ||
-		prev.ProxyPort != t.ProxyPort ||
-		prev.VPNTransitioning != t.VPNTransitioning ||
-		pidChanged
-	if vpnOrPolicyChanged {
-		r.BumpPolicyEpoch()
+		prev.ProxyPort != t.ProxyPort
+	directEgressChanged := prev.PhyIfIndex != t.PhyIfIndex ||
+		prev.PhyIP != t.PhyIP
+
+	if vpnEgressChanged {
+		r.BumpVPNEpoch()
+	}
+	if directEgressChanged {
+		r.BumpDirectEpoch()
+		if r.pf != nil && t.PhyIFName != "" {
+			r.pf.ResetEPERMBackoff()
+			_, _ = r.pf.SyncBypassAnchorIfInstalled(r.ctx, t.PhyIFName)
+		}
 	}
 
 	if prev.VPNIfIndex != t.VPNIfIndex || dnsListKey(prev.VPNDNSServers) != dnsListKey(t.VPNDNSServers) {
@@ -991,14 +1171,46 @@ func (r *Router) setTCPFlowDecision(k tcpFlowKey, host string, evalIP netip.Addr
 	if k == (tcpFlowKey{}) {
 		return
 	}
+	t := r.getTarget()
+	rc := r.routeClassFor(act, t, vpnOwned)
+	_, ep := r.epochContextForClass(rc)
 	r.tcpFlowsMu.Lock()
 	if st, ok := r.activeTCPFlows[k]; ok {
 		st.effectiveHost = host
 		st.evalIP = evalIP
 		st.action = act
+		st.routeClass = rc
+		st.egressEpoch = ep
 		st.vpnOwned = vpnOwned
 	}
 	r.tcpFlowsMu.Unlock()
+}
+
+func (r *Router) setTCPFlowCancel(k tcpFlowKey, cancel context.CancelFunc) {
+	if k == (tcpFlowKey{}) {
+		return
+	}
+	r.tcpFlowsMu.Lock()
+	if st, ok := r.activeTCPFlows[k]; ok {
+		st.cancel = cancel
+	}
+	r.tcpFlowsMu.Unlock()
+}
+
+func (r *Router) abortTCPFlowEndpoint(k tcpFlowKey) {
+	if k == (tcpFlowKey{}) {
+		return
+	}
+	r.tcpFlowsMu.Lock()
+	st, ok := r.activeTCPFlows[k]
+	var ep tcpip.Endpoint
+	if ok {
+		ep = st.ep
+	}
+	r.tcpFlowsMu.Unlock()
+	if ep != nil {
+		ep.Abort()
+	}
 }
 
 func (r *Router) setTCPFlowUpConn(k tcpFlowKey, upConn net.Conn) bool {
@@ -1252,6 +1464,7 @@ func (r *Router) ingestUTUNPacket(family uint32, ipPkt []byte) {
 				}
 				r.browserResetNeg.Delete(fk)
 				r.tombstones.Delete(fk)
+				r.clearBrowserScanCache()
 			}
 			if !synSet && !rstSet {
 				if !r.hasTCPFlow(flowKey) {
@@ -1478,8 +1691,16 @@ func (r *Router) handleTCPForward(req *tcp.ForwarderRequest) {
 		return
 	}
 
-	flowCtx, flowCancel := context.WithCancel(r.ctx)
+	rc := r.routeClassFor(act, t, false)
+	classCtx, classEpoch := r.epochContextForClass(rc)
+	flowCtx, flowCancel := context.WithCancel(classCtx)
 	r.markTCPFlowDialing(flowKey, fakeDomain, evalIP, act, flowCancel)
+	r.tcpFlowsMu.Lock()
+	if st, ok := r.activeTCPFlows[flowKey]; ok {
+		st.routeClass = rc
+		st.egressEpoch = classEpoch
+	}
+	r.tcpFlowsMu.Unlock()
 
 	upConn, err := r.dialUpstreamTCP(flowCtx, t, act, isFakeIP, fakeDomain, dstIP, dstPort)
 	if err != nil {
@@ -1605,9 +1826,15 @@ func (r *Router) relayTCPFlowWithOwnership(flowKey tcpFlowKey, clientConn net.Co
 		return
 	}
 	r.setTCPFlowDecision(flowKey, effectiveHost, evalIP, act, false)
+	rc := r.routeClassFor(act, t, false)
+	classCtx, _ := r.epochContextForClass(rc)
+	flowCtx, flowCancel := context.WithCancel(classCtx)
+	defer flowCancel()
+	r.setTCPFlowCancel(flowKey, flowCancel)
 
-	upConn, err := r.dialUpstreamTCP(r.ctx, t, act, isFakeIP, effectiveHost, dstIP, dstPort)
+	upConn, err := r.dialUpstreamTCP(flowCtx, t, act, isFakeIP, effectiveHost, dstIP, dstPort)
 	if err != nil {
+		r.abortTCPFlowEndpoint(flowKey)
 		return
 	}
 	defer upConn.Close()
@@ -1705,6 +1932,9 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 	// pay zero CGO/syscall overhead on the packet hot path.
 	key := NATKey{Src: srcAP, Initial: dstAP}
 	ent, ok := r.nat.GetForEpoch(key, epoch)
+	if ok {
+		ent, ok = r.nat.GetForRouteEpoch(key, r.currentDirectEpoch(), r.currentVPNEpoch())
+	}
 
 	vpnPIDs := allVPNPIDs(t)
 	vpnOwned := false
@@ -1826,6 +2056,8 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 				go t.OnProxyPeerDiscovered(dstIP)
 			}
 			ent.Action = policy.ActionDirect
+			ent.RouteClass = RouteDirect
+			ent.EgressEpoch = r.currentDirectEpoch()
 			ent.Decided = true
 		}
 		if !ent.Decided {
@@ -1931,8 +2163,12 @@ func (r *Router) ensureUDPUpstreamInternal(ent *NATEntry, origIP []byte, retryPa
 		if act == policy.ActionBlock {
 			return false, errors.New("blocked by policy")
 		}
+		rc := r.routeClassFor(act, t, false)
+		_, ep := r.epochContextForClass(rc)
 		ent.mu.Lock()
 		ent.Action = act
+		ent.RouteClass = rc
+		ent.EgressEpoch = ep
 		ent.mu.Unlock()
 	}
 
@@ -2262,21 +2498,107 @@ func (r *Router) dialTCPDirectCandidates(t RouteTarget, ips []netip.Addr, dstPor
 	if r.egress == nil || t.PhyIfIndex == 0 {
 		return nil, errors.New("no physical egress")
 	}
-	timeout := 5 * time.Second
-	if len(ips) > 1 {
-		timeout = 2500 * time.Millisecond
-	}
-	maxTry := len(ips)
-	if maxTry > 4 {
-		maxTry = 4
-	}
-	var lastErr error
-	for i := 0; i < maxTry; i++ {
-		conn, err := r.dialTCPDirectWithPFTimeout(t, netip.AddrPortFrom(ips[i], dstPort), timeout)
-		if err == nil {
-			return conn, nil
+	attempts := make([]netip.Addr, 0, 4)
+	for _, rawIP := range ips {
+		ip := rawIP.Unmap()
+		if !ip.IsValid() {
+			continue
 		}
-		lastErr = err
+		// Gate AAAA dials on HasPhysicalIPv6 so direct-egress slots are never wasted.
+		if ip.Is6() && !t.HasPhysicalIPv6 {
+			continue
+		}
+		attempts = append(attempts, ip)
+		if len(attempts) >= 4 {
+			break
+		}
+	}
+	if len(attempts) == 0 {
+		return nil, errors.New("no direct candidate IPs")
+	}
+	if len(attempts) == 1 {
+		return r.dialTCPDirectWithPFTimeout(t, netip.AddrPortFrom(attempts[0], dstPort), 5*time.Second)
+	}
+
+	// Happy Eyeballs v2: 250ms stagger, cancel losers immediately.
+	const stagger = 250 * time.Millisecond
+	const perAttemptTimeout = 2500 * time.Millisecond
+	dialCtx, dialCancel := context.WithCancel(r.getDirectEpochCtx())
+	defer dialCancel()
+
+	type dialRes struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan dialRes, len(attempts))
+	var won atomic.Bool
+
+	launchAttempt := func(ip netip.Addr) {
+		go func() {
+			conn, err := r.dialTCPDirectWithPFTimeout(t, netip.AddrPortFrom(ip, dstPort), perAttemptTimeout)
+			if err == nil {
+				if !won.CompareAndSwap(false, true) {
+					_ = conn.Close()
+					return
+				}
+			}
+			ch <- dialRes{conn: conn, err: err}
+		}()
+	}
+
+	nextIdx := 0
+	inFlight := 0
+	launchNext := func() bool {
+		if nextIdx >= len(attempts) {
+			return false
+		}
+		launchAttempt(attempts[nextIdx])
+		nextIdx++
+		inFlight++
+		return true
+	}
+
+	launchNext()
+	timer := time.NewTimer(stagger)
+	defer timer.Stop()
+
+	var lastErr error
+	for inFlight > 0 || nextIdx < len(attempts) {
+		var timerC <-chan time.Time
+		if nextIdx < len(attempts) {
+			timerC = timer.C
+		}
+		select {
+		case res := <-ch:
+			inFlight--
+			if res.err == nil && res.conn != nil {
+				dialCancel()
+				return res.conn, nil
+			}
+			if res.err != nil {
+				lastErr = res.err
+			}
+			if nextIdx < len(attempts) {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				if launchNext() && nextIdx < len(attempts) {
+					timer.Reset(stagger)
+				}
+			}
+		case <-timerC:
+			if launchNext() && nextIdx < len(attempts) {
+				timer.Reset(stagger)
+			}
+		case <-dialCtx.Done():
+			if lastErr == nil {
+				lastErr = dialCtx.Err()
+			}
+			return nil, lastErr
+		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no direct candidate IPs")
@@ -3074,6 +3396,32 @@ func isBrowserProcessName(procName string) bool {
 	return false
 }
 
+func (r *Router) cachedBrowserScanSockets() ([]darwin.SocketEndpoint, error) {
+	now := time.Now()
+	r.browserScanMu.Lock()
+	if !r.browserScanAt.IsZero() && now.Sub(r.browserScanAt) < browserScanMinInt {
+		cached := r.browserScanItems
+		r.browserScanMu.Unlock()
+		return cached, nil
+	}
+	if !r.browserScanAt.IsZero() && now.Sub(r.browserScanAt) < browserScanCacheTTL && len(r.browserScanItems) > 0 {
+		cached := r.browserScanItems
+		r.browserScanMu.Unlock()
+		return cached, nil
+	}
+	r.browserScanMu.Unlock()
+
+	eps, err := r.scanSocketsSingleflight()
+	if err != nil {
+		return nil, err
+	}
+	r.browserScanMu.Lock()
+	r.browserScanAt = time.Now()
+	r.browserScanItems = eps
+	r.browserScanMu.Unlock()
+	return eps, nil
+}
+
 func (r *Router) isBrowserResetCandidate(srcIP netip.Addr, srcPort uint16, dstIP netip.Addr, dstPort uint16, proto uint8, t RouteTarget) bool {
 	if dstPort != 80 && dstPort != 443 {
 		return false
@@ -3099,7 +3447,7 @@ func (r *Router) isBrowserResetCandidate(srcIP netip.Addr, srcPort uint16, dstIP
 		return false
 	}
 
-	eps, err := r.scanSocketsSingleflight()
+	eps, err := r.cachedBrowserScanSockets()
 	if err != nil {
 		return false
 	}

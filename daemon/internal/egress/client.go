@@ -22,10 +22,13 @@ const (
 	magicResp uint32 = 0x44524552
 	protoVer  uint16 = 1
 
-	opPing uint16 = 0
-	opTCP  uint16 = 1
-	opUDP  uint16 = 2
-	opICMP uint16 = 3
+	opPing   uint16 = 0
+	opTCP    uint16 = 1
+	opUDP    uint16 = 2
+	opICMP   uint16 = 3
+	opCancel uint16 = 4
+
+	capCancel uint32 = 1 << 0
 
 	reqSize  = 48
 	respSize = 24
@@ -40,9 +43,10 @@ type responseMsg struct {
 }
 
 type helperProc struct {
-	cmd      *exec.Cmd
-	parentFD int
-	done     chan struct{}
+	cmd            *exec.Cmd
+	parentFD       int
+	done           chan struct{}
+	supportsCancel atomic.Bool
 }
 
 type Client struct {
@@ -116,6 +120,14 @@ func (c *Client) startLocked() error {
 	}
 	c.proc = hp
 	go c.readLoop(hp)
+
+	// Send fire-and-forget capability probe ping (reqID=0) to negotiate v2 advisory OP_CANCEL
+	// without breaking backwards compatibility with v1 helpers.
+	var pingReq [reqSize]byte
+	binary.LittleEndian.PutUint32(pingReq[0:4], magicReq)
+	binary.LittleEndian.PutUint16(pingReq[4:6], protoVer)
+	binary.LittleEndian.PutUint16(pingReq[6:8], opPing)
+	_ = syscall.Sendto(parentFD, pingReq[:], 0, nil)
 	return nil
 }
 
@@ -141,12 +153,15 @@ func (c *Client) readLoop(hp *helperProc) {
 			if perr == nil {
 				for _, scm := range scms {
 					fds, ferr := syscall.ParseUnixRights(&scm)
-					if ferr == nil && len(fds) > 0 {
-						recvFD = fds[0]
-						for _, extra := range fds[1:] {
-							_ = syscall.Close(extra)
+					if ferr != nil {
+						continue
+					}
+					for _, passedFD := range fds {
+						if recvFD < 0 {
+							recvFD = passedFD
+						} else {
+							_ = syscall.Close(passedFD)
 						}
-						break
 					}
 				}
 			}
@@ -162,12 +177,16 @@ func (c *Client) readLoop(hp *helperProc) {
 		localPort := binary.LittleEndian.Uint16(buf[6:8])
 		reqID := binary.LittleEndian.Uint64(buf[8:16])
 		errNo := int32(binary.LittleEndian.Uint32(buf[16:20]))
+		reserved := binary.LittleEndian.Uint32(buf[20:24])
 
 		if magic != magicResp || ver != protoVer {
 			if recvFD >= 0 {
 				_ = syscall.Close(recvFD)
 			}
 			continue
+		}
+		if reserved&capCancel != 0 {
+			hp.supportsCancel.Store(true)
 		}
 
 		c.pendingMu.Lock()
@@ -196,11 +215,11 @@ func (c *Client) readLoop(hp *helperProc) {
 	c.pendingMu.Unlock()
 }
 
-func (c *Client) ensureRunning() (int, error) {
+func (c *Client) ensureRunning() (*helperProc, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return -1, errors.New("egress client closed")
+		return nil, errors.New("egress client closed")
 	}
 	if c.proc != nil {
 		select {
@@ -212,10 +231,10 @@ func (c *Client) ensureRunning() (int, error) {
 	}
 	if c.proc == nil {
 		if err := c.startLocked(); err != nil {
-			return -1, err
+			return nil, err
 		}
 	}
-	return c.proc.parentFD, nil
+	return c.proc, nil
 }
 
 func (c *Client) Close() error {
@@ -243,11 +262,24 @@ func (c *Client) Close() error {
 	return nil
 }
 
+func (c *Client) sendCancel(hp *helperProc, reqID uint64) {
+	if hp == nil || reqID == 0 || !hp.supportsCancel.Load() {
+		return
+	}
+	var cancelReq [reqSize]byte
+	binary.LittleEndian.PutUint32(cancelReq[0:4], magicReq)
+	binary.LittleEndian.PutUint16(cancelReq[4:6], protoVer)
+	binary.LittleEndian.PutUint16(cancelReq[6:8], opCancel)
+	binary.LittleEndian.PutUint64(cancelReq[8:16], reqID)
+	_ = syscall.Sendto(hp.parentFD, cancelReq[:], 0, nil)
+}
+
 func (c *Client) request(ctx context.Context, op uint16, addr netip.Addr, port uint16, ifIndex uint32, connected bool, timeout time.Duration) (int, uint16, error) {
-	fd, err := c.ensureRunning()
+	hp, err := c.ensureRunning()
 	if err != nil {
 		return -1, 0, err
 	}
+	fd := hp.parentFD
 
 	reqID := c.nextID.Add(1)
 	var req [reqSize]byte
@@ -302,8 +334,19 @@ func (c *Client) request(ctx context.Context, op uint16, addr netip.Addr, port u
 		return resp.fd, resp.localPort, nil
 	case <-ctx.Done():
 		c.pendingMu.Lock()
-		delete(c.pending, reqID)
+		_, stillPending := c.pending[reqID]
+		if stillPending {
+			delete(c.pending, reqID)
+		}
 		c.pendingMu.Unlock()
+		if !stillPending {
+			// A response arrived concurrently; drain and close any passed FD to guarantee 0 leaks.
+			if resp, ok := <-ch; ok && resp.fd >= 0 {
+				_ = syscall.Close(resp.fd)
+			}
+		} else if op == opTCP {
+			c.sendCancel(hp, reqID)
+		}
 		return -1, 0, ctx.Err()
 	}
 }

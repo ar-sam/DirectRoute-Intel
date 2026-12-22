@@ -25,6 +25,12 @@ const (
 	KindIP       Kind = "ip"
 )
 
+const (
+	DNSModeAuto      = "auto"
+	DNSModeLocalDHCP = "localDHCP"
+	DNSModeEncrypted = "encrypted"
+)
+
 type Rule struct {
 	ID      string `json:"id"`
 	Target  string `json:"target"`
@@ -32,6 +38,7 @@ type Rule struct {
 	Kind    Kind   `json:"kind"`
 	Enabled bool   `json:"enabled"`
 	Group   string `json:"group"`
+	DNSMode string `json:"dnsMode,omitempty"`
 }
 
 var (
@@ -186,6 +193,16 @@ func ValidateAndNormalizeRule(r Rule) (Rule, error) {
 	if strings.TrimSpace(r.Group) == "" {
 		r.Group = "General"
 	}
+	switch strings.TrimSpace(r.DNSMode) {
+	case "", DNSModeAuto:
+		r.DNSMode = DNSModeAuto
+	case DNSModeLocalDHCP:
+		r.DNSMode = DNSModeLocalDHCP
+	case DNSModeEncrypted:
+		r.DNSMode = DNSModeEncrypted
+	default:
+		return Rule{}, fmt.Errorf("invalid dnsMode %q", r.DNSMode)
+	}
 	return r, nil
 }
 
@@ -194,6 +211,7 @@ type compiledWildcard struct {
 	suffix    string // ".example.com"
 	matchApex bool   // true for KindDomain, false for KindWildcard
 	action    Action
+	dnsMode   string // explicit DNSMode ("localDHCP" or "encrypted"), else ""
 }
 
 type compiledPrefix struct {
@@ -210,6 +228,7 @@ type snapshot struct {
 	blockPrefixes []netip.Prefix
 
 	exactRules    map[string]Action // exact host (no www rewriting)
+	exactDNSModes map[string]string // explicit dnsMode for exact rules
 	wildcardRules []compiledWildcard
 	cidrRules     []compiledPrefix
 }
@@ -232,6 +251,7 @@ func (e *Engine) Update(rules []Rule, strictUnlisted bool) error {
 		strictUnlisted: strictUnlisted,
 		blockExact:     make(map[string]struct{}),
 		exactRules:     make(map[string]Action),
+		exactDNSModes:  make(map[string]string),
 	}
 
 	for _, raw := range rules {
@@ -244,6 +264,11 @@ func (e *Engine) Update(rules []Rule, strictUnlisted bool) error {
 		}
 		s.rulesCount++
 
+		explicitDNSMode := ""
+		if r.DNSMode == DNSModeLocalDHCP || r.DNSMode == DNSModeEncrypted {
+			explicitDNSMode = r.DNSMode
+		}
+
 		switch r.Kind {
 		case KindExact:
 			if r.Action == ActionBlock {
@@ -253,6 +278,11 @@ func (e *Engine) Update(rules []Rule, strictUnlisted bool) error {
 				// Fail-closed tie break: vpn > direct
 				if !exists || (prev == ActionDirect && r.Action == ActionVPN) {
 					s.exactRules[r.Target] = r.Action
+				}
+				if explicitDNSMode != "" {
+					if prevMode := s.exactDNSModes[r.Target]; prevMode == "" || (prevMode == DNSModeLocalDHCP && explicitDNSMode == DNSModeEncrypted) {
+						s.exactDNSModes[r.Target] = explicitDNSMode
+					}
 				}
 			}
 		case KindDomain:
@@ -267,6 +297,7 @@ func (e *Engine) Update(rules []Rule, strictUnlisted bool) error {
 					suffix:    suffix,
 					matchApex: true,
 					action:    r.Action,
+					dnsMode:   explicitDNSMode,
 				})
 			}
 		case KindWildcard:
@@ -279,6 +310,7 @@ func (e *Engine) Update(rules []Rule, strictUnlisted bool) error {
 					suffix:    suffix,
 					matchApex: false,
 					action:    r.Action,
+					dnsMode:   explicitDNSMode,
 				})
 			}
 		case KindIP:
@@ -466,4 +498,48 @@ func (e *Engine) MatchesExplicitDirectOrBlockIP(ip netip.Addr) bool {
 		}
 	}
 	return matched && bestAct == ActionDirect
+}
+
+// LookupDNSMode returns the matched rule's explicit DNSMode ("localDHCP" or "encrypted")
+// for host, or "" if no rule sets an explicit DNSMode.
+func (e *Engine) LookupDNSMode(host string) string {
+	h := normalizeHost(host)
+	if h == "" || IsProtectedLocalHost(h) {
+		return ""
+	}
+	e.mu.RLock()
+	s := e.snap
+	e.mu.RUnlock()
+	if s == nil {
+		return ""
+	}
+	if _, ok := s.exactRules[h]; ok {
+		if mode, mok := s.exactDNSModes[h]; mok {
+			return mode
+		}
+		return ""
+	}
+	bestLen := 0
+	bestMode := ""
+	matched := false
+	for _, w := range s.wildcardRules {
+		var hit bool
+		if w.matchApex {
+			hit = h == w.host || (strings.HasSuffix(h, w.suffix) && len(h) > len(w.suffix))
+		} else {
+			hit = strings.HasSuffix(h, w.suffix) && len(h) > len(w.suffix)
+		}
+		if hit {
+			if !matched || len(w.suffix) > bestLen {
+				bestLen = len(w.suffix)
+				bestMode = w.dnsMode
+				matched = true
+			} else if len(w.suffix) == bestLen && bestMode != DNSModeEncrypted && w.dnsMode == DNSModeEncrypted {
+				bestMode = DNSModeEncrypted
+			} else if len(w.suffix) == bestLen && bestMode == "" && w.dnsMode == DNSModeLocalDHCP {
+				bestMode = DNSModeLocalDHCP
+			}
+		}
+	}
+	return bestMode
 }

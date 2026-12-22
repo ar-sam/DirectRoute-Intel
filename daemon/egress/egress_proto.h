@@ -11,8 +11,12 @@ enum {
   DR_EGRESS_OP_PING = 0,
   DR_EGRESS_OP_TCP = 1,
   DR_EGRESS_OP_UDP = 2,
-  DR_EGRESS_OP_ICMP = 3
+  DR_EGRESS_OP_ICMP = 3,
+  DR_EGRESS_OP_CANCEL = 4
 };
+
+/* Capability flags returned in dr_egress_resp.reserved for DR_EGRESS_OP_PING */
+#define DR_EGRESS_CAP_CANCEL (1u << 0)
 
 typedef struct __attribute__((packed)) dr_egress_req {
   uint32_t magic;

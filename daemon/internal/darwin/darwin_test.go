@@ -275,3 +275,23 @@ func TestProcWatcherNoteExit(t *testing.T) {
 		t.Fatalf("timed out waiting for NOTE_EXIT on pid %d", childPID)
 	}
 }
+
+func TestSetExcludedDNSIPDynamic(t *testing.T) {
+	SetExcludedDNSIP(netip.MustParseAddr("100.126.0.1"))
+	defer SetExcludedDNSIP(netip.Addr{})
+
+	got := parseDNSAddressList("100.126.0.1\n198.19.0.1\n1.1.1.1\n")
+	if len(got) != 2 || got[0] != netip.MustParseAddr("198.19.0.1") || got[1] != netip.MustParseAddr("1.1.1.1") {
+		t.Fatalf("expected only active excluded IP 100.126.0.1 dropped (not legacy 198.19.0.1), got %v", got)
+	}
+}
+
+func TestAmneziaVPNServiceInKnownDaemons(t *testing.T) {
+	procs := []ProcessInfo{
+		{PID: 99999, Name: "AmneziaVPN-service", Path: "/Applications/AmneziaVPN.app/Contents/MacOS/AmneziaVPN-service"},
+	}
+	_, pids := FilterOpenVPNAndVPNPIDs(procs, nil)
+	if len(pids) != 1 || pids[0] != 99999 {
+		t.Fatalf("expected AmneziaVPN-service to be recognized in VPN PIDs, got %v", pids)
+	}
+}

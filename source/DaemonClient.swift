@@ -72,6 +72,7 @@ enum DaemonState: String, Codable, Sendable {
   case standby
   case armed
   case reconciling
+  case retrying
   case quiesced
   case error
 
@@ -80,6 +81,7 @@ enum DaemonState: String, Codable, Sendable {
     switch raw {
     case "armed", "active": self = .armed
     case "reconciling": self = .reconciling
+    case "retrying": self = .retrying
     case "quiesced": self = .quiesced
     case "error": self = .error
     default: self = .standby
@@ -106,6 +108,10 @@ struct DaemonStatus: Codable, Equatable, Sendable {
   var poisonedDomains: [String]?
   var daemonVersion: String?
   var uptimeSeconds: Int?
+  var encryptedDNSDegraded: Bool = false
+  var strictKillSwitch: Bool = false
+  var transitionGraceActive: Bool = false
+  var dnsWarning: String?
 
   private enum CodingKeys: String, CodingKey {
     case state, enabled, activeVPN, physicalInterface, physicalGateway
@@ -113,6 +119,7 @@ struct DaemonStatus: Codable, Equatable, Sendable {
     case pfActive, pfAnchorInstalled, littleSnitchDetected, lastError
     case dnsPoisonNotice, poisonedDomains
     case daemonVersion, uptimeSeconds
+    case encryptedDNSDegraded, strictKillSwitch, transitionGraceActive, dnsWarning
   }
 
   init() {}
@@ -137,6 +144,13 @@ struct DaemonStatus: Codable, Equatable, Sendable {
     self.poisonedDomains = try? c.decodeIfPresent([String].self, forKey: .poisonedDomains)
     self.daemonVersion = try? c.decodeIfPresent(String.self, forKey: .daemonVersion)
     self.uptimeSeconds = try? c.decodeIfPresent(Int.self, forKey: .uptimeSeconds)
+    self.encryptedDNSDegraded =
+      (try? c.decodeIfPresent(Bool.self, forKey: .encryptedDNSDegraded)) ?? false
+    self.strictKillSwitch =
+      (try? c.decodeIfPresent(Bool.self, forKey: .strictKillSwitch)) ?? false
+    self.transitionGraceActive =
+      (try? c.decodeIfPresent(Bool.self, forKey: .transitionGraceActive)) ?? false
+    self.dnsWarning = try? c.decodeIfPresent(String.self, forKey: .dnsWarning)
   }
 }
 
@@ -218,11 +232,21 @@ private struct EnableParams: Encodable, Sendable {
   let rules: [RuleDTO]
   let blockDoH: Bool
   let strictUnlisted: Bool
+  let strictKillSwitch: Bool?
+  let customProxyPort: Int?
+  let customDoHURL: String?
+  let customDoTHost: String?
+  let customDoHBootstrapIP: String?
 }
 
 private struct ApplyRulesParams: Encodable, Sendable {
   let rules: [RuleDTO]
   let blockDoH: Bool
+  let strictKillSwitch: Bool?
+  let customProxyPort: Int?
+  let customDoHURL: String?
+  let customDoTHost: String?
+  let customDoHBootstrapIP: String?
 }
 
 private struct GetLogsParams: Encodable, Sendable {
@@ -481,10 +505,28 @@ final class DaemonClient: Sendable {
     return handle
   }
 
-  func enable(rules: [RuleDTO], blockDoH: Bool, strictUnlisted: Bool) async throws -> DaemonStatus {
+  func enable(
+    rules: [RuleDTO],
+    blockDoH: Bool,
+    strictUnlisted: Bool,
+    strictKillSwitch: Bool? = nil,
+    customProxyPort: Int? = nil,
+    customDoHURL: String? = nil,
+    customDoTHost: String? = nil,
+    customDoHBootstrapIP: String? = nil
+  ) async throws -> DaemonStatus {
     try await call(
       method: "enable",
-      params: EnableParams(rules: rules, blockDoH: blockDoH, strictUnlisted: strictUnlisted),
+      params: EnableParams(
+        rules: rules,
+        blockDoH: blockDoH,
+        strictUnlisted: strictUnlisted,
+        strictKillSwitch: strictKillSwitch,
+        customProxyPort: customProxyPort,
+        customDoHURL: customDoHURL,
+        customDoTHost: customDoTHost,
+        customDoHBootstrapIP: customDoHBootstrapIP
+      ),
       timeoutSeconds: 8)
   }
 
@@ -492,10 +534,50 @@ final class DaemonClient: Sendable {
     try await call(method: "disable", params: EmptyParams(), timeoutSeconds: 6)
   }
 
-  func applyRules(rules: [RuleDTO], blockDoH: Bool) async throws -> DaemonStatus {
+  /// Lightweight direct IPC disable used on app quit regardless of cached UI armed state.
+  /// The daemon detaches teardown onto an independent context so a short timeout here
+  /// will not abort route/DNS cleanup mid-way.
+  func disarmForQuit(timeoutSeconds: TimeInterval = 1.5) async {
+    let payload: Data
+    do {
+      let req = RPCRequest(id: UUID().uuidString, method: "disable", params: EmptyParams())
+      var encoded = try JSONEncoder().encode(req)
+      encoded.append(0x0A)
+      payload = encoded
+    } catch {
+      return
+    }
+    let path = self.socketPath
+    let clamped = max(0.2, min(timeoutSeconds, 5.0))
+    await withCheckedContinuation { continuation in
+      ioQueue.async {
+        _ = try? Self.sendAndReceive(
+          socketPath: path, payload: payload, timeoutSeconds: clamped)
+        continuation.resume()
+      }
+    }
+  }
+
+  func applyRules(
+    rules: [RuleDTO],
+    blockDoH: Bool,
+    strictKillSwitch: Bool? = nil,
+    customProxyPort: Int? = nil,
+    customDoHURL: String? = nil,
+    customDoTHost: String? = nil,
+    customDoHBootstrapIP: String? = nil
+  ) async throws -> DaemonStatus {
     try await call(
       method: "apply_rules",
-      params: ApplyRulesParams(rules: rules, blockDoH: blockDoH),
+      params: ApplyRulesParams(
+        rules: rules,
+        blockDoH: blockDoH,
+        strictKillSwitch: strictKillSwitch,
+        customProxyPort: customProxyPort,
+        customDoHURL: customDoHURL,
+        customDoTHost: customDoTHost,
+        customDoHBootstrapIP: customDoHBootstrapIP
+      ),
       timeoutSeconds: 6)
   }
 
@@ -535,7 +617,7 @@ final class DaemonClient: Sendable {
       ioQueue.async {
         do {
           let responseData = try Self.sendAndReceive(
-            socketPath: path, payload: payload, timeoutSeconds: timeoutSeconds)
+            socketPath: path, payload: payload, timeoutSeconds: TimeInterval(timeoutSeconds))
           let decoded = try JSONDecoder().decode(RPCResponse<R>.self, from: responseData)
           if decoded.ok {
             if let result = decoded.result {
@@ -557,7 +639,7 @@ final class DaemonClient: Sendable {
     }
   }
 
-  private static func openConnectedSocket(socketPath: String, timeoutSeconds: Int) throws -> Int32 {
+  private static func openConnectedSocket(socketPath: String, timeoutSeconds: TimeInterval) throws -> Int32 {
     var st = stat()
     guard lstat(socketPath, &st) == 0 else {
       throw DaemonError.socketMissing
@@ -576,7 +658,9 @@ final class DaemonClient: Sendable {
       fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
     if timeoutSeconds > 0 {
-      var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
+      let sec = Int(timeoutSeconds)
+      let usec = Int32((timeoutSeconds - TimeInterval(sec)) * 1_000_000)
+      var tv = timeval(tv_sec: sec, tv_usec: usec)
       _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
       _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
@@ -638,7 +722,7 @@ final class DaemonClient: Sendable {
   private static func sendAndReceive(
     socketPath: String,
     payload: Data,
-    timeoutSeconds: Int
+    timeoutSeconds: TimeInterval
   ) throws -> Data {
     let fd = try openConnectedSocket(socketPath: socketPath, timeoutSeconds: timeoutSeconds)
     defer { Darwin.close(fd) }

@@ -70,7 +70,10 @@ type RouteManager struct {
 	managedExemptsPath    string
 	lastMutAt             time.Time
 	listV4Routes          func() []routeEntry
+	listV6Routes          func() []routeEntry
+	listIfaces            func() []net.Interface
 	ifaceIndexByName      func(string) int
+	logFn                 func(level, component, format string, args ...any)
 }
 
 func NewRouteManager(runner RouteRunner) *RouteManager {
@@ -82,8 +85,41 @@ func NewRouteManager(runner RouteRunner) *RouteManager {
 		managedProxyPeers:  make(map[netip.Addr]netip.Addr),
 		managedExemptsPath: DefaultManagedExemptsPath,
 		listV4Routes:       fetchIPv4Routes,
+		listV6Routes:       fetchIPv6Routes,
+		listIfaces:         func() []net.Interface { ifs, _ := net.Interfaces(); return ifs },
 		ifaceIndexByName:   systemIfaceIndexByName,
 	}
+}
+
+// SetLogger attaches an optional structured log callback for route errors.
+func (rm *RouteManager) SetLogger(fn func(level, component, format string, args ...any)) {
+	rm.mu.Lock()
+	rm.logFn = fn
+	rm.mu.Unlock()
+}
+
+func (rm *RouteManager) logWarn(format string, args ...any) {
+	rm.mu.Lock()
+	fn := rm.logFn
+	rm.mu.Unlock()
+	if fn != nil {
+		fn("WARN", "routes", format, args...)
+	}
+}
+
+func (rm *RouteManager) getV6Routes() []routeEntry {
+	if rm.listV6Routes != nil {
+		return rm.listV6Routes()
+	}
+	return fetchIPv6Routes()
+}
+
+func (rm *RouteManager) getIfaces() []net.Interface {
+	if rm.listIfaces != nil {
+		return rm.listIfaces()
+	}
+	ifs, _ := net.Interfaces()
+	return ifs
 }
 
 func systemIfaceIndexByName(name string) int {
@@ -358,16 +394,46 @@ func (rm *RouteManager) InstallCaptureRoutes(ctx context.Context, utunName strin
 			return err
 		}
 	}
+	var firstV6Err error
 	for _, q := range CaptureV6Quadrants {
-		_ = rm.runner.RunRoute(ctx, "-n", "delete", "-inet6", "-net", q, "-interface", utunName)
+		_ = rm.runner.RunRoute(ctx, "-n", "delete", "-inet6", "-net", q)
 		if err := rm.runner.RunRoute(ctx, "-n", "add", "-inet6", "-net", q, "-interface", utunName); err != nil {
-			_ = err
+			rm.logWarn("install ipv6 quadrant %s on %s failed: %v", q, utunName, err)
+			if firstV6Err == nil {
+				firstV6Err = fmt.Errorf("ipv6 quadrant %s: %w", q, err)
+			}
 		}
 	}
 	rm.utunName = utunName
 	rm.captureInstalled = true
 	rm.lastMutAt = time.Now()
-	return nil
+	return firstV6Err
+}
+
+// ReapplyUTUNRoute verifies/re-applies the utun point-to-point IP and Fake-IP /16 route
+// (used on Standby -> Armed transitions even if cached metadata matches).
+func (rm *RouteManager) ReapplyUTUNRoute(ctx context.Context, utunName string, gwIP, peerIP netip.Addr, fakePrefix netip.Prefix, mtu int) error {
+	rm.mu.Lock()
+	rm.utunName = ""
+	rm.mu.Unlock()
+	_, err := rm.ConfigureUTUN(ctx, utunName, gwIP, peerIP, fakePrefix, mtu)
+	return err
+}
+
+// BringUTUNDown removes the Fake-IP /16 route and brings the utun interface down for clean Standby.
+func (rm *RouteManager) BringUTUNDown(ctx context.Context) {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	if rm.fakePrefix.IsValid() {
+		_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", rm.fakePrefix.String())
+		rm.fakePrefix = netip.Prefix{}
+	}
+	if rm.utunName != "" {
+		_ = rm.runner.RunIfconfig(ctx, rm.utunName, "down")
+	}
+	rm.utunGW = netip.Addr{}
+	rm.utunPeer = netip.Addr{}
+	rm.lastMutAt = time.Now()
 }
 
 func (rm *RouteManager) FlushCaptureRoutes(ctx context.Context) {
@@ -377,26 +443,19 @@ func (rm *RouteManager) FlushCaptureRoutes(ctx context.Context) {
 }
 
 func (rm *RouteManager) flushCaptureLocked(ctx context.Context) {
-	if !rm.captureInstalled {
-		return
-	}
-	utun := rm.utunName
+	// Always delete /2 quadrants unconditionally (without -interface restriction)
+	// so routes left on an older/removed utun are guaranteed cleaned up.
+	wasInstalled := rm.captureInstalled
 	for _, q := range CaptureV4Quadrants {
-		if utun != "" {
-			_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", q, "-interface", utun)
-		} else {
-			_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", q)
-		}
+		_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", q)
 	}
 	for _, q := range CaptureV6Quadrants {
-		if utun != "" {
-			_ = rm.runner.RunRoute(ctx, "-n", "delete", "-inet6", "-net", q, "-interface", utun)
-		} else {
-			_ = rm.runner.RunRoute(ctx, "-n", "delete", "-inet6", "-net", q)
-		}
+		_ = rm.runner.RunRoute(ctx, "-n", "delete", "-inet6", "-net", q)
 	}
 	rm.captureInstalled = false
-	rm.lastMutAt = time.Now()
+	if wasInstalled {
+		rm.lastMutAt = time.Now()
+	}
 }
 
 func (rm *RouteManager) FlushAll(ctx context.Context) {
@@ -453,13 +512,13 @@ func (rm *RouteManager) StartupOrphanSweep(ctx context.Context, ownUTUN string) 
 		}
 	}
 
-	ifaces, _ := net.Interfaces()
+	ifaces := rm.getIfaces()
 	ifNameByIdx := make(map[int]string, len(ifaces))
 	for _, ifc := range ifaces {
 		ifNameByIdx[ifc.Index] = ifc.Name
 	}
 
-	v4 := fetchIPv4Routes()
+	v4 := rm.getV4Routes()
 	for _, r := range v4 {
 		dstStr := r.dst.String()
 		if isCaptureV4(dstStr) {
@@ -476,7 +535,7 @@ func (rm *RouteManager) StartupOrphanSweep(ctx context.Context, ownUTUN string) 
 		}
 	}
 
-	v6 := fetchIPv6Routes()
+	v6 := rm.getV6Routes()
 	for _, r := range v6 {
 		dstStr := r.dst.String()
 		if isCaptureV6(dstStr) {

@@ -105,6 +105,19 @@ func (s *rawSender) invalidateFD(ifIdx uint32, fd int) {
 	s.mu.Unlock()
 }
 
+// shouldInvalidateRawFD reports whether sendto error indicates a dead/stale raw socket FD.
+// ENOBUFS is intentionally NOT invalidated (transient buffer pressure / backpressure only).
+func shouldInvalidateRawFD(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, syscall.EBADF) ||
+		errors.Is(err, syscall.ENETDOWN) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENXIO) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL)
+}
+
 func (s *rawSender) SendBoundIF(ifIdx uint32, pkt []byte) error {
 	var bufPtr *[]byte
 	var scratch []byte
@@ -123,7 +136,7 @@ func (s *rawSender) SendBoundIF(ifIdx uint32, pkt []byte) error {
 	}
 	sa := &syscall.SockaddrInet4{Addr: dst4}
 	if err := syscall.Sendto(fd, rawPkt, 0, sa); err != nil {
-		if errors.Is(err, syscall.EBADF) {
+		if shouldInvalidateRawFD(err) {
 			s.invalidateFD(ifIdx, fd)
 		}
 		return err

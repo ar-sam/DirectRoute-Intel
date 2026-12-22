@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -42,6 +43,7 @@ var knownVPNDaemonNames = []string{
 	"ovpnagent",
 	"ovpnhelper",
 	"amneziawg-go",
+	"amneziavpn-service",
 	"wireguard-go",
 	"xray",
 	"sing-box",
@@ -597,4 +599,58 @@ func IsLittleSnitchRunning() bool {
 	cDaemon := C.CString("at.obdev.littlesnitch")
 	defer C.free(unsafe.Pointer(cDaemon))
 	return C.dr_find_process_by_name_substr(cDaemon) != 0
+}
+
+type utunOwnerCacheEntry struct {
+	pid     int
+	ok      bool
+	expires time.Time
+}
+
+var (
+	utunOwnerMu    sync.Mutex
+	utunOwnerCache = make(map[string]utunOwnerCacheEntry)
+)
+
+const utunOwnerCacheTTL = 30 * time.Second
+
+// GetUTUNOwnerPID returns the owning PID of a utunN interface by inspecting
+// AF_SYSTEM / SYSPROTO_CONTROL com.apple.net.utun_control sockets (sc_unit == N+1).
+// Results are cached per interface name for 30s and MUST NOT be called on the packet hot path.
+func GetUTUNOwnerPID(ifName string) (int, bool) {
+	if !strings.HasPrefix(ifName, "utun") {
+		return 0, false
+	}
+	now := time.Now()
+	utunOwnerMu.Lock()
+	if ent, found := utunOwnerCache[ifName]; found && now.Before(ent.expires) {
+		utunOwnerMu.Unlock()
+		return ent.pid, ent.ok
+	}
+	utunOwnerMu.Unlock()
+
+	cIf := C.CString(ifName)
+	defer C.free(unsafe.Pointer(cIf))
+	pid := int(C.dr_utun_owner_pid(cIf))
+	ok := pid > 0
+
+	utunOwnerMu.Lock()
+	utunOwnerCache[ifName] = utunOwnerCacheEntry{
+		pid:     pid,
+		ok:      ok,
+		expires: now.Add(utunOwnerCacheTTL),
+	}
+	utunOwnerMu.Unlock()
+	return pid, ok
+}
+
+// InvalidateUTUNOwnerCache removes the cached owner PID for ifName (or all if empty).
+func InvalidateUTUNOwnerCache(ifName string) {
+	utunOwnerMu.Lock()
+	if ifName == "" {
+		clear(utunOwnerCache)
+	} else {
+		delete(utunOwnerCache, ifName)
+	}
+	utunOwnerMu.Unlock()
 }

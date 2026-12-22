@@ -2,6 +2,7 @@ package netcontrol
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -415,6 +416,8 @@ func TestOrderIndependentStateMachineSettleAndImmediateFlush(t *testing.T) {
 	sm.SetUTUNInfo("utun9", "198.19.0.0/16")
 	sm.settleQuiet = 120 * time.Millisecond
 	sm.settleMax = 450 * time.Millisecond
+	sm.transitionGrace = 100 * time.Millisecond
+	sm.flushDNSFn = func() {}
 	sm.discoverFn = func(string, bool, bool) Snapshot {
 		snapMu.Lock()
 		defer snapMu.Unlock()
@@ -480,22 +483,25 @@ func TestOrderIndependentStateMachineSettleAndImmediateFlush(t *testing.T) {
 		t.Fatal("in-place node switch must NOT disarm capture routes")
 	}
 
-	// 4. VPN drops -> immediate <200ms flush!
+	// 4. VPN drops -> enters D1 two-phase fail-closed grace window, then disarms cleanly after grace expiry!
 	snapMu.Lock()
 	curSnap.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}
 	curSnap.VPNIfIndex = 0
 	snapMu.Unlock()
-	tDrop := time.Now()
 	sm.injectEventCh <- watchSignal{fromSCDynamicStore: false}
-	deadline = time.Now().Add(200 * time.Millisecond)
+	deadline = time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) && !sm.TransitionGraceActive() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !sm.TransitionGraceActive() {
+		t.Fatal("expected VPN drop to enter two-phase grace window")
+	}
+	deadline = time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) && armed.Load() {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if armed.Load() {
-		t.Fatal("expected immediate (<200ms) disarm/flush on VPN drop")
-	}
-	if time.Since(tDrop) > 200*time.Millisecond {
-		t.Fatalf("VPN drop flush exceeded 200ms: %v", time.Since(tDrop))
+		t.Fatal("expected clean disarm/flush after grace window expiry")
 	}
 }
 
@@ -896,7 +902,11 @@ func TestSinglePassDiscoverAndClassifyPriority(t *testing.T) {
 			proxyScanCalls++
 			return 10808, 777, "Tunnel", []netip.Addr{netip.MustParseAddr("9.9.9.9"), netip.MustParseAddr("1.1.1.1")}, nil
 		},
-		getDNS: func(string, ...netip.Addr) []netip.Addr { return nil },
+		globalProxies: func() []darwin.GlobalProxyEntry {
+			return []darwin.GlobalProxyEntry{{Kind: "socks", Host: "127.0.0.1", Port: 10808}}
+		},
+		probeProxy: func(port uint16) bool { return port == 10808 },
+		getDNS:     func(string, ...netip.Addr) []netip.Addr { return nil },
 	}
 
 	// 1. TUN active with stale amnAnchor and pfActive=false:
@@ -1175,5 +1185,238 @@ func TestDebouncedSingleReconcileOnEventBurst(t *testing.T) {
 	sm.NotifyPIDExit(401)
 	if sm.PolicyEpoch() <= ep0 {
 		t.Fatalf("expected NotifyPIDExit to bump PolicyEpoch, got %d -> %d", ep0, sm.PolicyEpoch())
+	}
+}
+
+func TestMultiUTUNDeterministicElection(t *testing.T) {
+	ifaces := []ifaceSnapshot{
+		{Name: "en0", Index: 4, Flags: net.FlagUp, Addrs: []netip.Prefix{netip.MustParsePrefix("192.168.1.10/24")}},
+		{Name: "utun2", Index: 10, Flags: net.FlagUp, Addrs: []netip.Prefix{netip.MustParsePrefix("10.8.0.2/24")}},
+		{Name: "utun5", Index: 15, Flags: net.FlagUp, Addrs: []netip.Prefix{netip.MustParsePrefix("172.16.0.2/24")}},
+		{Name: "utun8", Index: 20, Flags: net.FlagUp, Addrs: []netip.Prefix{netip.MustParsePrefix("198.18.0.2/15")}},
+	}
+	v4 := []routeEntry{
+		{dst: netip.MustParsePrefix("0.0.0.0/0"), gateway: netip.MustParseAddr("192.168.1.1"), ifIndex: 4},
+		{dst: netip.MustParsePrefix("0.0.0.0/1"), ifIndex: 10},
+		{dst: netip.MustParsePrefix("0.0.0.0/1"), ifIndex: 15},
+		{dst: netip.MustParsePrefix("128.0.0.0/1"), ifIndex: 15},
+		{dst: netip.MustParsePrefix("0.0.0.0/1"), ifIndex: 20},
+		{dst: netip.MustParsePrefix("128.0.0.0/1"), ifIndex: 20},
+	}
+
+	// Tier 1: PrimaryInterface wins
+	deps := discoverDeps{
+		ifaces:        func() []ifaceSnapshot { return ifaces },
+		v4Routes:      func() []routeEntry { return v4 },
+		v6Routes:      func() []routeEntry { return nil },
+		primaryIface:  func() string { return "utun2" },
+		svcIPv4Ifaces: func() []string { return []string{"utun5"} },
+		listProcs: func() ([]darwin.ProcessInfo, error) {
+			return []darwin.ProcessInfo{
+				{PID: 101, Name: "openvpn"},
+				{PID: 202, Name: "amneziavpn-service"},
+				{PID: 303, Name: "Tunnel"},
+			}, nil
+		},
+		utunOwnerPID: func(name string) (int, bool) {
+			if name == "utun2" {
+				return 202, true
+			}
+			return 0, false
+		},
+	}
+	snap := discoverWithDeps("utun9", false, false, deps)
+	if snap.ActiveVPN.Interface == nil || *snap.ActiveVPN.Interface != "utun2" {
+		t.Fatalf("expected PrimaryInterface utun2 elected, got %+v", snap.ActiveVPN)
+	}
+	if snap.ActiveVPN.Kind != ipc.VPNKindAmnezia {
+		t.Fatalf("expected utun2 owner PID 202 (amneziavpn-service) to classify as Amnezia, got %s", snap.ActiveVPN.Kind)
+	}
+
+	// Tier 2: Service IPv4 wins when PrimaryInterface is empty/physical
+	deps.primaryIface = func() string { return "en0" }
+	deps.utunOwnerPID = func(name string) (int, bool) {
+		if name == "utun5" {
+			return 101, true
+		}
+		return 0, false
+	}
+	snap2 := discoverWithDeps("utun9", false, false, deps)
+	if snap2.ActiveVPN.Interface == nil || *snap2.ActiveVPN.Interface != "utun5" {
+		t.Fatalf("expected Service IPv4 utun5 elected, got %+v", snap2.ActiveVPN)
+	}
+	if snap2.ActiveVPN.Kind != ipc.VPNKindOpenVPN {
+		t.Fatalf("expected utun5 owner PID 101 (openvpn) to classify as OpenVPN, got %s", snap2.ActiveVPN.Kind)
+	}
+
+	// Tier 3: Dual 0/1+128/1 with newer index wins when no Primary/Service matches
+	deps.svcIPv4Ifaces = nil
+	snap3 := discoverWithDeps("utun9", false, false, deps)
+	if snap3.ActiveVPN.Interface == nil || *snap3.ActiveVPN.Interface != "utun8" {
+		t.Fatalf("expected dual 0/1+128/1 newer index utun8 elected, got %+v", snap3.ActiveVPN)
+	}
+}
+
+func TestTwoPhaseGraceWindowAndTransitionEpochRace(t *testing.T) {
+	mr := &mockRouteRunner{}
+	rm := NewRouteManager(mr)
+	rm.SetManagedExemptsPath(filepath.Join(t.TempDir(), "managed_exempts.json"))
+	pf := NewPFCoordinator(&threadSafePFRunner{enabled: false})
+
+	utun4 := "utun4"
+	var mu sync.Mutex
+	curSnap := Snapshot{
+		ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindHappTun, Name: "Happ", Interface: &utun4},
+		PhysicalIF:      "en0",
+		PhysicalIfIndex: 5,
+		PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+		VPNIfIndex:      12,
+		VPNPIDs:         []int{400},
+	}
+	var transStates []bool
+	var disarmCalls atomic.Int32
+	sm := NewStateMachine(rm, pf, nil, func(Snapshot) error {
+		smSetUTUN := "utun9"
+		_ = smSetUTUN
+		return nil
+	}, func() {
+		disarmCalls.Add(1)
+	})
+	sm.SetUTUNInfo("utun9", "100.126.0.0/16")
+	sm.transitionGrace = 120 * time.Millisecond
+	sm.flushDNSFn = func() {}
+	sm.SetOnTransitionChange(func(transitioning bool, _ Snapshot) {
+		mu.Lock()
+		transStates = append(transStates, transitioning)
+		mu.Unlock()
+	})
+	sm.discoverFn = func(string, bool, bool) Snapshot {
+		mu.Lock()
+		defer mu.Unlock()
+		return curSnap
+	}
+
+	ctx := context.Background()
+	sm.Enable(ctx)
+	if st, _, _, _, _, _, _, _ := sm.Snapshot(); st != ipc.StateArmed {
+		t.Fatalf("expected StateArmed, got %s", st)
+	}
+
+	// Drop VPN -> must enter grace window WITHOUT disarming/flushing
+	mu.Lock()
+	curSnap.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}
+	curSnap.VPNIfIndex = 0
+	mu.Unlock()
+	sm.handleTransitionEvent(ctx, false, false)
+
+	if !sm.TransitionGraceActive() {
+		t.Fatal("expected TransitionGraceActive=true on drop from Armed")
+	}
+	if disarmCalls.Load() != 0 {
+		t.Fatalf("must NOT disarm during grace window, got %d disarms", disarmCalls.Load())
+	}
+	staleEpoch := sm.TransitionEpoch()
+
+	// Re-arm BEFORE grace expires -> must cancel stale teardown via transitionEpoch
+	utun5 := "utun5"
+	mu.Lock()
+	curSnap.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindOpenVPN, Name: "OpenVPN", Interface: &utun5}
+	curSnap.VPNIfIndex = 13
+	mu.Unlock()
+	sm.Reconcile(ctx)
+	if sm.TransitionGraceActive() {
+		t.Fatal("expected TransitionGraceActive=false after re-arm")
+	}
+
+	// Simulate delayed stale grace timer firing with old epoch -> MUST be a no-op!
+	sm.handleTransitionGraceExpired(ctx, staleEpoch)
+	if st, _, _, _, _, _, _, _ := sm.Snapshot(); st != ipc.StateArmed {
+		t.Fatalf("stale grace teardown clobbered concurrent re-arm: state=%s", st)
+	}
+	if disarmCalls.Load() != 0 {
+		t.Fatalf("stale grace teardown must not call onDisarm, got %d", disarmCalls.Load())
+	}
+
+	// Now drop again and let grace expire cleanly -> ordered Standby teardown
+	mu.Lock()
+	curSnap.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}
+	curSnap.VPNIfIndex = 0
+	mu.Unlock()
+	sm.handleTransitionEvent(ctx, false, false)
+	time.Sleep(220 * time.Millisecond)
+	if st, _, _, _, _, _, _, _ := sm.Snapshot(); st != ipc.StateStandby {
+		t.Fatalf("expected StateStandby after grace expiry, got %s", st)
+	}
+	if disarmCalls.Load() == 0 {
+		t.Fatal("expected onDisarm after grace expiry")
+	}
+}
+
+func TestStateRetryingRecovery(t *testing.T) {
+	mr := &mockRouteRunner{}
+	rm := NewRouteManager(mr)
+	rm.SetManagedExemptsPath(filepath.Join(t.TempDir(), "managed_exempts.json"))
+	pf := NewPFCoordinator(&threadSafePFRunner{enabled: false})
+
+	utun4 := "utun4"
+	var armAttempts atomic.Int32
+	sm := NewStateMachine(rm, pf, nil, func(Snapshot) error {
+		if armAttempts.Add(1) == 1 {
+			return fmt.Errorf("transient utun error")
+		}
+		return nil
+	}, nil)
+	sm.SetUTUNInfo("utun9", "100.126.0.0/16")
+	sm.flushDNSFn = func() {}
+	sm.discoverFn = func(string, bool, bool) Snapshot {
+		return Snapshot{
+			ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindHappTun, Name: "Happ", Interface: &utun4},
+			PhysicalIF:      "en0",
+			PhysicalIfIndex: 5,
+			PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+			VPNIfIndex:      12,
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sm.Enable(ctx)
+	if st, _, _, _, _, _, _, _ := sm.Snapshot(); st != ipc.StateRetrying {
+		t.Fatalf("expected StateRetrying on transient arm error (not dead-end StateError), got %s", st)
+	}
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if st, _, _, _, _, _, _, _ := sm.Snapshot(); st == ipc.StateArmed {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	st, _, _, _, _, _, _, _ := sm.Snapshot()
+	t.Fatalf("expected StateRetrying to auto-recover to StateArmed, got %s (attempts=%d)", st, armAttempts.Load())
+}
+
+func TestStartupOrphanSweepLegacy19819(t *testing.T) {
+	mr := &mockRouteRunner{}
+	rm := NewRouteManager(mr)
+	rm.SetManagedExemptsPath(filepath.Join(t.TempDir(), "none.json"))
+	rm.listIfaces = func() []net.Interface {
+		return []net.Interface{{Index: 9, Name: "utun9"}}
+	}
+	rm.listV4Routes = func() []routeEntry {
+		return []routeEntry{
+			{dst: netip.MustParsePrefix("198.19.0.0/16"), ifIndex: 9},
+			{dst: netip.MustParsePrefix("100.126.0.0/16"), ifIndex: 9},
+			{dst: netip.MustParsePrefix("0.0.0.0/2"), ifIndex: 9},
+		}
+	}
+	rm.listV6Routes = func() []routeEntry { return nil }
+	rm.StartupOrphanSweep(context.Background(), "utun9")
+
+	joined := strings.Join(mr.calls, "\n")
+	for _, want := range []string{"198.19.0.0/16", "100.126.0.0/16", "0.0.0.0/2"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected StartupOrphanSweep to delete %s, got:\n%s", want, joined)
+		}
 	}
 }

@@ -76,7 +76,11 @@ int32_t dr_find_process_by_name_substr(const char *substr);
 int32_t dr_dns_set_ephemeral(const char *key, const char *dns_ip);
 int32_t dr_dns_clear_ephemeral(const char *key);
 int32_t dr_dns_get_interface_servers(const char *ifname, char *out_buf, size_t out_len);
-int32_t dr_dns_get_setup_servers(char *out_buf, size_t out_len);
+int32_t dr_dns_get_setup_servers(const char *ifname_filter, char *out_buf, size_t out_len);
+int32_t dr_get_primary_interface(char *out_buf, size_t out_len);
+int32_t dr_get_service_ipv4_ifaces(char *out_buf, size_t out_len);
+int32_t dr_get_global_proxies(char *out_buf, size_t out_len);
+int32_t dr_utun_owner_pid(const char *ifname);
 
 /* utun creation (returns fd >= 0, writes ifname e.g. utun7) */
 int32_t dr_open_utun(char *out_ifname, size_t out_len);

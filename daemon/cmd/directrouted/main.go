@@ -29,7 +29,7 @@ import (
 
 const (
 	defaultEgressPath = "/Library/PrivilegedHelperTools/direct-egress"
-	daemonVersion     = "1.1.0"
+	daemonVersion     = "1.2.0"
 	maxPoisonDomains  = 16
 )
 
@@ -81,6 +81,11 @@ type DaemonApp struct {
 	lastPhyGW      netip.Addr
 	ephemeralDNSIP string
 	ipcSrv         *ipc.Server
+
+	customDoHURL         string
+	customDoTHost        string
+	customDoHBootstrapIP string
+	vpnTransitioning     bool
 
 	poisonMu        sync.Mutex
 	lastPoisonLogID uint64
@@ -146,11 +151,38 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 		}
 	}
 
+	routes.SetLogger(func(level, component, format string, args ...any) {
+		switch level {
+		case "ERROR":
+			logs.Error(component, format, args...)
+		case "WARN":
+			logs.Warn(component, format, args...)
+		default:
+			logs.Info(component, format, args...)
+		}
+	})
+
 	app.sm = netcontrol.NewStateMachine(routes, pf, logs, app.onArm, app.onDisarm)
+	app.sm.SetOnTransitionChange(func(transitioning bool, snap netcontrol.Snapshot) {
+		app.mu.Lock()
+		app.vpnTransitioning = transitioning
+		rtr := app.rtr
+		if rtr != nil {
+			t := app.buildRouteTargetLocked(snap, app.blockDoH)
+			t.VPNTransitioning = transitioning
+			rtr.UpdateTarget(t)
+		}
+		app.mu.Unlock()
+	})
 	app.sm.SetOnStatusChange(func() {
 		app.broadcastStatusAsync(context.Background())
 	})
-	app.sm.SetOnPolicyEpochBump(func(_ string) {
+	app.sm.SetOnPolicyEpochBump(func(reason string) {
+		// Only bump legacy policyEpoch for cache/tombstone invalidation; orthogonal
+		// VPN/Direct flow eviction is handled surgically inside rtr.UpdateTarget().
+		if reason == "vpn_transition_grace" || reason == "grace_expired_standby" || reason == "disable" {
+			return
+		}
 		app.mu.Lock()
 		rtr := app.rtr
 		app.mu.Unlock()
@@ -199,8 +231,9 @@ func (a *DaemonApp) buildRouteTargetLocked(snap netcontrol.Snapshot, blockDoH bo
 		VPNIP:           snap.VPNIP,
 		VPNHasIPv6:      snap.ActiveVPN.HasIPv6,
 		VPNDNSServers:   append([]netip.Addr(nil), snap.VPNDNS...),
-		VPNPIDs:         append([]int(nil), snap.VPNPIDs...),
-		ProxyPort:       proxyPort,
+		VPNPIDs:          append([]int(nil), snap.VPNPIDs...),
+		VPNTransitioning: a.vpnTransitioning,
+		ProxyPort:        proxyPort,
 		ProxyPID:        snap.ProxyPID,
 		BlockDoH:        blockDoH,
 		FakeDNSIP:       a.fakeCfg.GatewayIP,
@@ -251,8 +284,14 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 		}
 		a.fakeCfg = newCfg
 		a.fakePool = pool
+		darwin.SetExcludedDNSIP(newCfg.GatewayIP)
 		if a.dohRes == nil {
 			a.dohRes = dns.NewPhysicalDoHResolver(directDialAdapter{app: a}, snap.PhysicalDNS)
+		}
+		if a.customDoHURL != "" || a.customDoTHost != "" || a.customDoHBootstrapIP != "" {
+			if cerr := a.dohRes.SetCustomEncryptedUpstreams(a.customDoHURL, a.customDoTHost, a.customDoHBootstrapIP); cerr != nil {
+				a.logs.Warn("dns", "custom encrypted upstream config rejected: %v", cerr)
+			}
 		}
 		a.dnsSrv = dns.NewServer(a.policy, a.fakePool, a.dohRes, a.logs)
 		dnsChanged = true
@@ -266,7 +305,12 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 		}
 	}
 
-	if _, err := a.routes.ConfigureUTUN(context.Background(), a.utunName, a.fakeCfg.GatewayIP, a.fakeCfg.PeerIP, a.fakeCfg.Prefix, router.UTUNMTU); err != nil {
+	wasArmed := a.ephemeralDNSIP != ""
+	if !wasArmed {
+		if err := a.routes.ReapplyUTUNRoute(context.Background(), a.utunName, a.fakeCfg.GatewayIP, a.fakeCfg.PeerIP, a.fakeCfg.Prefix, router.UTUNMTU); err != nil {
+			return fmt.Errorf("configure utun %s: %w", a.utunName, err)
+		}
+	} else if _, err := a.routes.ConfigureUTUN(context.Background(), a.utunName, a.fakeCfg.GatewayIP, a.fakeCfg.PeerIP, a.fakeCfg.Prefix, router.UTUNMTU); err != nil {
 		return fmt.Errorf("configure utun %s: %w", a.utunName, err)
 	}
 
@@ -293,7 +337,6 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 	}
 
 	a.rtr.UpdateTarget(a.buildRouteTargetLocked(snap, a.blockDoH))
-	wasArmed := a.ephemeralDNSIP != ""
 	if (newRouter || !wasArmed) && len(a.lastRules) > 0 {
 		a.rtr.PopulateResetTargets(a.lastRules)
 	}
@@ -306,7 +349,9 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 			return fmt.Errorf("SCDynamicStore ephemeral DNS: %w", err)
 		}
 		a.ephemeralDNSIP = gwStr
-		darwin.FlushSystemDNSCache()
+		if !a.sm.TransitionGraceActive() {
+			darwin.FlushSystemDNSCache()
+		}
 		a.sm.MarkSelfDNSMutation()
 	}
 	return nil
@@ -423,11 +468,12 @@ func (a *DaemonApp) onDisarm() {
 	a.mu.Lock()
 	hadDNS := a.ephemeralDNSIP != ""
 	a.ephemeralDNSIP = ""
+	a.vpnTransitioning = false
 	a.mu.Unlock()
 	if hadDNS {
 		a.sm.MarkSelfDNSMutation()
 	}
-	_ = darwin.ClearEphemeralDNS()
+	// ClearEphemeralDNS is owned solely by netcontrol.StateMachine ordered teardown.
 }
 
 func (a *DaemonApp) GetStatus(_ context.Context) ipc.DaemonStatus {
@@ -439,17 +485,27 @@ func (a *DaemonApp) GetStatus(_ context.Context) ipc.DaemonStatus {
 	ver := daemonVersion
 	up := int(time.Since(a.startedAt).Seconds())
 	res := ipc.DaemonStatus{
-		State:                st,
-		Enabled:              en,
-		ActiveVPN:            snap.ActiveVPN,
-		RuleCount:            a.policy.EnabledRuleCount(),
-		BlockDoH:             blockDoH,
-		StrictUnlisted:       a.policy.StrictUnlisted(),
-		PFActive:             pfActive,
-		PFAnchorInstalled:    pfInstalled,
-		LittleSnitchDetected: snap.LittleSnitch,
-		DaemonVersion:        &ver,
-		UptimeSeconds:        &up,
+		State:                 st,
+		Enabled:               en,
+		ActiveVPN:             snap.ActiveVPN,
+		RuleCount:             a.policy.EnabledRuleCount(),
+		BlockDoH:              blockDoH,
+		StrictUnlisted:        a.policy.StrictUnlisted(),
+		PFActive:              pfActive,
+		PFAnchorInstalled:     pfInstalled,
+		LittleSnitchDetected:  snap.LittleSnitch,
+		DaemonVersion:         &ver,
+		UptimeSeconds:         &up,
+		StrictKillSwitch:      a.sm.StrictKillSwitch(),
+		TransitionGraceActive: a.sm.TransitionGraceActive(),
+	}
+	a.mu.Lock()
+	dohRes := a.dohRes
+	a.mu.Unlock()
+	if dohRes != nil && dohRes.IsEncryptedDegraded() {
+		res.EncryptedDNSDegraded = true
+		w := "Encrypted DNS (DoH/DoT) resolvers are unreachable; foreign direct lookups are failing closed."
+		res.DNSWarning = &w
 	}
 	if snap.PhysicalIF != "" {
 		pif := snap.PhysicalIF
@@ -477,6 +533,36 @@ func (a *DaemonApp) GetStatus(_ context.Context) ipc.DaemonStatus {
 		res.PoisonedDomains = doms
 	}
 	return res
+}
+
+func (a *DaemonApp) ApplyRuntimeOptions(_ context.Context, opts ipc.RuntimeOptions) error {
+	if opts.StrictKillSwitch != nil {
+		a.sm.SetStrictKillSwitch(*opts.StrictKillSwitch)
+	}
+	if opts.CustomProxyPort != nil {
+		a.sm.SetCustomProxyPort(*opts.CustomProxyPort)
+	}
+	a.mu.Lock()
+	if opts.CustomDoHURL != nil {
+		a.customDoHURL = strings.TrimSpace(*opts.CustomDoHURL)
+	}
+	if opts.CustomDoTHost != nil {
+		a.customDoTHost = strings.TrimSpace(*opts.CustomDoTHost)
+	}
+	if opts.CustomDoHBootstrapIP != nil {
+		a.customDoHBootstrapIP = strings.TrimSpace(*opts.CustomDoHBootstrapIP)
+	}
+	dohURL := a.customDoHURL
+	dotHost := a.customDoTHost
+	bootstrapIP := a.customDoHBootstrapIP
+	dohRes := a.dohRes
+	a.mu.Unlock()
+	if dohRes != nil {
+		if err := dohRes.SetCustomEncryptedUpstreams(dohURL, dotHost, bootstrapIP); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (a *DaemonApp) Enable(ctx context.Context, rules []policy.Rule, blockDoH, strictUnlisted bool) (ipc.DaemonStatus, error) {

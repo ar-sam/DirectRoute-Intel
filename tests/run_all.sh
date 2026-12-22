@@ -20,7 +20,7 @@ done
 echo "==> [2/4] Running Go daemon unit & race tests"
 (
     cd "$ROOT/daemon"
-    GOTOOLCHAIN=local CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=12.0 go test -race -count=1 ./...
+    GOTOOLCHAIN=local CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=12.0 go test -p 2 -race -count=1 ./...
 )
 
 echo "==> [3/4] Running Swift UI model & migration tests"
@@ -40,7 +40,7 @@ xcrun --sdk macosx swiftc \
     -o "$TMP_SWIFT_BIN"
 "$TMP_SWIFT_BIN"
 
-echo "==> [4/4] Verifying DirectRoute-1.1.0.pkg (CDHash, codesign, otool -L, plutil)"
+echo "==> [4/4] Verifying DirectRoute-1.2.0.pkg (CDHash, codesign, otool -L, plutil)"
 PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/tests/test_pkg_verify.py"
 
 echo "ALL_AUTOMATED_CHECKS_PASS"

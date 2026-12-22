@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -102,5 +104,114 @@ func TestEgressPingAndLoopbackBoundIF(t *testing.T) {
 	cli.pendingMu.Unlock()
 	if pendingLen != 0 {
 		t.Fatalf("expected 0 pending entries after canceled ctx, got %d", pendingLen)
+	}
+}
+
+func countOpenFDs(t *testing.T) int {
+	t.Helper()
+	f, err := os.Open("/dev/fd")
+	if err != nil {
+		t.Fatalf("Open /dev/fd: %v", err)
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		t.Fatalf("Readdirnames /dev/fd: %v", err)
+	}
+	return len(names)
+}
+
+func buildFreshHelper(t *testing.T) string {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "direct-egress")
+	src := filepath.Join("..", "..", "egress", "direct_egress.c")
+	cmd := exec.Command("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2", src, "-o", out)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile direct-egress failed: %v\n%s", err, string(b))
+	}
+	return out
+}
+
+func TestEgressConcurrentCancelNoFDLeak(t *testing.T) {
+	helper := buildFreshHelper(t)
+	cli, err := NewClient(helper)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cli.Ping(ctx); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if !cli.proc.supportsCancel.Load() {
+		t.Fatal("expected helper to advertise DR_EGRESS_CAP_CANCEL via ping")
+	}
+
+	lo, err := net.InterfaceByName("lo0")
+	if err != nil {
+		t.Fatalf("lo0: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	dst := netip.MustParseAddrPort(ln.Addr().String())
+
+	// Warm up before measuring baseline open FDs.
+	for i := 0; i < 4; i++ {
+		c, err := cli.DialTCP(ctx, uint32(lo.Index), dst, time.Second)
+		if err == nil {
+			_ = c.Close()
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	baseFDs := countOpenFDs(t)
+
+	// Fire 400 concurrent TCP dials with rapid 1-5ms context cancellations across 4 waves.
+	const waves = 4
+	const perWave = 100
+	for w := 0; w < waves; w++ {
+		var wg sync.WaitGroup
+		wg.Add(perWave)
+		for i := 0; i < perWave; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				d := time.Duration(1+(idx%5)) * time.Millisecond
+				dctx, dcancel := context.WithTimeout(context.Background(), d)
+				defer dcancel()
+				conn, err := cli.DialTCP(dctx, uint32(lo.Index), dst, 2*time.Second)
+				if err == nil && conn != nil {
+					_ = conn.Close()
+				}
+			}(i)
+		}
+		wg.Wait()
+	}
+
+	// Give readLoop a moment to drain any late SCM_RIGHTS packets and close canceled FDs.
+	time.Sleep(150 * time.Millisecond)
+
+	cli.pendingMu.Lock()
+	pendingLen := len(cli.pending)
+	cli.pendingMu.Unlock()
+	if pendingLen != 0 {
+		t.Fatalf("expected 0 pending entries after stress test, got %d", pendingLen)
+	}
+
+	afterFDs := countOpenFDs(t)
+	if afterFDs > baseFDs+4 {
+		t.Fatalf("FD leak detected: baseline=%d after=%d (delta=%d)", baseFDs, afterFDs, afterFDs-baseFDs)
 	}
 }

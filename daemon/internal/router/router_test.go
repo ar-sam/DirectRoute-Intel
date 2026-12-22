@@ -677,6 +677,7 @@ func TestSurgicalBrowserResetVsZeroCollateralPassthrough(t *testing.T) {
 			{PID: 102, Proto: syscall.IPPROTO_TCP, LocalPort: 41002, RemotePort: 443, RemoteAddr: netip.MustParseAddr("5.6.7.8"), ProcName: "com.apple.WebKi"},
 		}, nil
 	}
+	r.clearBrowserScanCache()
 	r.ingestUTUNPacket(syscall.AF_INET, chromeQUIC)
 	n3, err3 := pr.Read(buf)
 	if err3 != nil || n3 < 56 || buf[4+9] != 1 || buf[4+20] != 3 || buf[4+21] != 3 {
@@ -1335,6 +1336,7 @@ func TestBrowserResetNegativeLRUAndSYNRSTEviction(t *testing.T) {
 
 	// Mandatory eviction on RST
 	isChrome.Store(false)
+	r.clearBrowserScanCache()
 	r.ingestUTUNPacket(syscall.AF_INET, ackPkt) // now cached negative again (scan #3)
 	if scanCalls.Load() != 3 {
 		t.Fatalf("expected scan #3, got %d", scanCalls.Load())
@@ -1489,5 +1491,86 @@ func TestNoARecordLogDedupe(t *testing.T) {
 	r.logVPNDNSResolveError("vpn dns resolve failed", "example.com", errVPNNoARecord)
 	if n := len(logs.Tail(50)); n != 4 {
 		t.Fatalf("expected no-A-record warning allowed after 30m (total 4), got %d", n)
+	}
+}
+
+func TestENOBUFSNonInvalidation(t *testing.T) {
+	if shouldInvalidateRawFD(syscall.ENOBUFS) {
+		t.Fatal("ENOBUFS must NEVER invalidate a raw socket FD")
+	}
+	for _, err := range []error{syscall.EBADF, syscall.ENETDOWN, syscall.EHOSTUNREACH, syscall.ENXIO, syscall.EADDRNOTAVAIL} {
+		if !shouldInvalidateRawFD(err) {
+			t.Fatalf("expected %v to invalidate raw socket FD", err)
+		}
+	}
+}
+
+func TestOrthogonalEpochCancellation(t *testing.T) {
+	r, err := NewRouter(nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	directKey := NATKey{
+		Src:     netip.MustParseAddrPort("100.126.0.2:50001"),
+		Initial: netip.MustParseAddrPort("185.1.1.1:443"),
+	}
+	vpnKey := NATKey{
+		Src:     netip.MustParseAddrPort("100.126.0.2:50002"),
+		Initial: netip.MustParseAddrPort("1.1.1.1:443"),
+	}
+	r.nat.Insert(&NATEntry{
+		Key:         directKey,
+		Action:      policy.ActionDirect,
+		RouteClass:  RouteDirect,
+		EgressEpoch: r.currentDirectEpoch(),
+		PolicyEpoch: r.currentPolicyEpoch(),
+		Decided:     true,
+	})
+	r.nat.Insert(&NATEntry{
+		Key:         vpnKey,
+		Action:      policy.ActionVPN,
+		RouteClass:  RouteVPN,
+		EgressEpoch: r.currentVPNEpoch(),
+		PolicyEpoch: r.currentPolicyEpoch(),
+		Decided:     true,
+	})
+
+	var directCancelled, vpnCancelled atomic.Bool
+	dCtx, dCancel := context.WithCancel(r.getDirectEpochCtx())
+	defer dCancel()
+	vCtx, vCancel := context.WithCancel(r.getVPNEpochCtx())
+	defer vCancel()
+
+	r.tcpFlowsMu.Lock()
+	r.activeTCPFlows[tcpFlowKey{SrcPort: 1001, DstPort: 443}] = &tcpFlowState{
+		adopted:    true,
+		action:     policy.ActionDirect,
+		routeClass: RouteDirect,
+		cancel:     func() { directCancelled.Store(true); dCancel() },
+	}
+	r.activeTCPFlows[tcpFlowKey{SrcPort: 1002, DstPort: 443}] = &tcpFlowState{
+		adopted:    true,
+		action:     policy.ActionVPN,
+		routeClass: RouteVPN,
+		cancel:     func() { vpnCancelled.Store(true); vCancel() },
+	}
+	r.tcpFlowsMu.Unlock()
+
+	// Switch VPN -> ONLY VPN TCP & UDP evicted; 100% of Direct TCP & UDP survive!
+	r.BumpVPNEpoch()
+
+	if _, ok := r.nat.Get(directKey); !ok {
+		t.Fatal("expected Direct UDP NAT entry to SURVIVE BumpVPNEpoch")
+	}
+	if _, ok := r.nat.Get(vpnKey); ok {
+		t.Fatal("expected VPN UDP NAT entry to be EVICTED by BumpVPNEpoch")
+	}
+	if directCancelled.Load() || dCtx.Err() != nil {
+		t.Fatal("expected Direct TCP flow & context to SURVIVE BumpVPNEpoch")
+	}
+	if !vpnCancelled.Load() || vCtx.Err() == nil {
+		t.Fatal("expected VPN TCP flow & context to be CANCELLED/RST by BumpVPNEpoch")
 	}
 }

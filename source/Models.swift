@@ -48,6 +48,26 @@ enum RuleKind: String, Codable, CaseIterable, Sendable {
   }
 }
 
+enum DNSMode: String, Codable, CaseIterable, Sendable {
+  case auto
+  case localDHCP
+  case encrypted
+
+  init(from decoder: Decoder) throws {
+    let raw = try decoder.singleValueContainer().decode(String.self)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    switch raw {
+    case "localdhcp", "local_dhcp", "local", "dhcp":
+      self = .localDHCP
+    case "encrypted", "doh", "dot":
+      self = .encrypted
+    default:
+      self = .auto
+    }
+  }
+}
+
 struct RuleDTO: Codable, Identifiable, Equatable, Sendable {
   var id: String
   var target: String
@@ -55,6 +75,7 @@ struct RuleDTO: Codable, Identifiable, Equatable, Sendable {
   var kind: RuleKind
   var enabled: Bool
   var group: String
+  var dnsMode: DNSMode
 
   init(
     id: String = UUID().uuidString,
@@ -62,7 +83,8 @@ struct RuleDTO: Codable, Identifiable, Equatable, Sendable {
     action: RuleAction = .direct,
     kind: RuleKind? = nil,
     enabled: Bool = true,
-    group: String = "General"
+    group: String = "General",
+    dnsMode: DNSMode = .auto
   ) {
     self.id = id
     self.target = target
@@ -70,10 +92,11 @@ struct RuleDTO: Codable, Identifiable, Equatable, Sendable {
     self.kind = kind ?? RuleKind.detect(for: target)
     self.enabled = enabled
     self.group = group
+    self.dnsMode = dnsMode
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, target, action, kind, enabled, group
+    case id, target, action, kind, enabled, group, dnsMode
   }
 
   init(from decoder: Decoder) throws {
@@ -95,6 +118,7 @@ struct RuleDTO: Codable, Identifiable, Equatable, Sendable {
     let decodedGroup = (try? c.decode(String.self, forKey: .group)) ?? "General"
     self.group = decodedGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       ? "General" : decodedGroup
+    self.dnsMode = (try? c.decodeIfPresent(DNSMode.self, forKey: .dnsMode)) ?? .auto
   }
 }
 
@@ -276,7 +300,7 @@ struct ProfileModel: Codable, Identifiable, Equatable, Sendable {
 }
 
 struct AppSettings: Codable, Equatable, Sendable {
-  var schemaVersion: Int = 3
+  var schemaVersion: Int = 4
   var profiles: [ProfileModel] = [ProfileModel()]
   var selected: Int = 0
   var persian: Bool = true
@@ -286,10 +310,18 @@ struct AppSettings: Codable, Equatable, Sendable {
   var autoEnableOnLaunch: Bool = false
   var directCanaryURL: String = "https://ipv4.icanhazip.com"
   var vpnCanaryURL: String = "https://api.ipify.org"
+  var strictKillSwitch: Bool = false
+  var customProxyPort: Int? = nil
+  var customDoHURL: String? = nil
+  var customDoTHost: String? = nil
+  var customDoHBootstrapIP: String? = nil
+  var keepDaemonOnQuit: Bool = false
 
   private enum CodingKeys: String, CodingKey {
     case schemaVersion, profiles, selected, persian, strictUnlisted, strict
     case blockDoH, launchAtLogin, autoEnableOnLaunch, directCanaryURL, vpnCanaryURL
+    case strictKillSwitch, customProxyPort, customDoHURL, customDoTHost, customDoHBootstrapIP
+    case keepDaemonOnQuit
   }
 
   init() {}
@@ -314,15 +346,24 @@ struct AppSettings: Codable, Equatable, Sendable {
       (try? c.decode(String.self, forKey: .directCanaryURL)) ?? "https://ipv4.icanhazip.com"
     self.vpnCanaryURL =
       (try? c.decode(String.self, forKey: .vpnCanaryURL)) ?? "https://api.ipify.org"
+    self.strictKillSwitch = (try? c.decodeIfPresent(Bool.self, forKey: .strictKillSwitch)) ?? false
+    self.customProxyPort = try? c.decodeIfPresent(Int.self, forKey: .customProxyPort)
+    self.customDoHURL = try? c.decodeIfPresent(String.self, forKey: .customDoHURL)
+    self.customDoTHost = try? c.decodeIfPresent(String.self, forKey: .customDoTHost)
+    self.customDoHBootstrapIP = try? c.decodeIfPresent(String.self, forKey: .customDoHBootstrapIP)
+    self.keepDaemonOnQuit = (try? c.decodeIfPresent(Bool.self, forKey: .keepDaemonOnQuit)) ?? false
 
     if self.schemaVersion < 3 {
       migrateLegacyRulesToV3()
+    }
+    if self.schemaVersion < 4 {
+      migrateToV4()
     }
   }
 
   func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: CodingKeys.self)
-    try c.encode(3, forKey: .schemaVersion)
+    try c.encode(4, forKey: .schemaVersion)
     try c.encode(profiles, forKey: .profiles)
     try c.encode(selected, forKey: .selected)
     try c.encode(persian, forKey: .persian)
@@ -332,6 +373,33 @@ struct AppSettings: Codable, Equatable, Sendable {
     try c.encode(autoEnableOnLaunch, forKey: .autoEnableOnLaunch)
     try c.encode(directCanaryURL, forKey: .directCanaryURL)
     try c.encode(vpnCanaryURL, forKey: .vpnCanaryURL)
+    try c.encode(strictKillSwitch, forKey: .strictKillSwitch)
+    try c.encodeIfPresent(customProxyPort, forKey: .customProxyPort)
+    try c.encodeIfPresent(customDoHURL, forKey: .customDoHURL)
+    try c.encodeIfPresent(customDoTHost, forKey: .customDoTHost)
+    try c.encodeIfPresent(customDoHBootstrapIP, forKey: .customDoHBootstrapIP)
+    try c.encode(keepDaemonOnQuit, forKey: .keepDaemonOnQuit)
+  }
+
+  private mutating func migrateToV4() {
+    if let port = customProxyPort, !(1...65535).contains(port) {
+      customProxyPort = nil
+    }
+    if let url = customDoHURL?.trimmingCharacters(in: .whitespacesAndNewlines) {
+      customDoHURL = url.lowercased().hasPrefix("https://") ? url : nil
+    } else {
+      customDoHURL = nil
+    }
+    if let host = customDoTHost?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+      customDoTHost = host
+    } else {
+      customDoTHost = nil
+    }
+    if let ip = customDoHBootstrapIP?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty {
+      customDoHBootstrapIP = ip
+    } else {
+      customDoHBootstrapIP = nil
+    }
   }
 
   private mutating func migrateLegacyRulesToV3() {

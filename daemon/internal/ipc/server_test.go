@@ -333,3 +333,81 @@ func TestIPCSubscribeEventsPushDedupeAndCap(t *testing.T) {
 		t.Fatalf("expected 0 subscribers after client close, got %d", got)
 	}
 }
+
+type optionsMockHandler struct {
+	mockHandler
+	mu            sync.Mutex
+	lastOpts      RuntimeOptions
+	disableCtxErr error
+	disableHasDL  bool
+}
+
+func (m *optionsMockHandler) ApplyRuntimeOptions(_ context.Context, opts RuntimeOptions) error {
+	m.mu.Lock()
+	m.lastOpts = opts
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *optionsMockHandler) Disable(ctx context.Context) (DaemonStatus, error) {
+	_, hasDL := ctx.Deadline()
+	m.mu.Lock()
+	m.disableCtxErr = ctx.Err()
+	m.disableHasDL = hasDL
+	m.mu.Unlock()
+	return DaemonStatus{State: StateStandby, Enabled: false}, nil
+}
+
+func TestOptionalV120IPCFieldsValidationAndDetachedDisable(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "dr-ipc-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "c.sock")
+	h := &optionsMockHandler{}
+	srv := NewServer(sock, darwin.PeerAuthConfig{AllowDevUnpinnedInTest: true}, h, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	// Invalid customDoHURL (http:// instead of https://) must be rejected.
+	badURL := sendRPC(t, sock, []byte(`{"id":"1","method":"enable","params":{"rules":[],"blockDoH":true,"strictUnlisted":false,"customDoHURL":"http://1.1.1.1/dns-query"}}`+"\n"))
+	if badURL.OK || badURL.Error == nil || badURL.Error.Code != "invalid_params" {
+		t.Fatalf("expected invalid_params for http:// customDoHURL, got %+v", badURL)
+	}
+
+	// Invalid customProxyPort (0 / >65535) must be rejected.
+	badPort := sendRPC(t, sock, []byte(`{"id":"2","method":"apply_rules","params":{"rules":[],"blockDoH":true,"customProxyPort":70000}}`+"\n"))
+	if badPort.OK || badPort.Error == nil || badPort.Error.Code != "invalid_params" {
+		t.Fatalf("expected invalid_params for customProxyPort=70000, got %+v", badPort)
+	}
+
+	// Valid optional v1.2.0 fields accepted & forwarded.
+	okResp := sendRPC(t, sock, []byte(`{"id":"3","method":"enable","params":{"rules":[],"blockDoH":true,"strictUnlisted":false,"strictKillSwitch":true,"customProxyPort":10808,"customDoHURL":"https://1.1.1.1/dns-query","customDoTHost":"one.one.one.one","customDoHBootstrapIP":"1.1.1.1"}}`+"\n"))
+	if !okResp.OK {
+		t.Fatalf("expected valid v1.2.0 enable to succeed, got %+v", okResp)
+	}
+	h.mu.Lock()
+	if h.lastOpts.StrictKillSwitch == nil || !*h.lastOpts.StrictKillSwitch {
+		t.Fatalf("expected strictKillSwitch=true forwarded")
+	}
+	if h.lastOpts.CustomProxyPort == nil || *h.lastOpts.CustomProxyPort != 10808 {
+		t.Fatalf("expected customProxyPort=10808 forwarded")
+	}
+	h.mu.Unlock()
+
+	// Detached disable must still receive a live independent context with deadline even if server ctx is cancelled.
+	cancel()
+	resp := srv.dispatch(ctx, rawRequest{ID: "d", Method: "disable"})
+	if !resp.OK {
+		t.Fatalf("expected detached disable OK, got %+v", resp)
+	}
+	h.mu.Lock()
+	if h.disableCtxErr != nil || !h.disableHasDL {
+		t.Fatalf("expected detached disable ctx alive with deadline, got err=%v hasDL=%v", h.disableCtxErr, h.disableHasDL)
+	}
+	h.mu.Unlock()
+}

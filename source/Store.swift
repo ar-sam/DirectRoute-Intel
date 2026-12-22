@@ -38,6 +38,7 @@ final class Store: ObservableObject {
   @Published var quickAddError: String?
   @Published var busy = false
   @Published var hiddenDock = UserDefaults.standard.bool(forKey: "hideDock")
+  @Published var isUIVisible = false
 
   @Published var logs: [DaemonLogEntry] = []
   @Published var logsLoading = false
@@ -64,7 +65,9 @@ final class Store: ObservableObject {
   private var dismissedDNSWarningKeys: Set<String> = []
   private var lastMatchedDNSWarningKey: String?
   private var lastDNSWarningRawMessage: String?
-  private var didAttemptAutoEnable = false
+  private var userDisabledAutoEnable = false
+  private var lastVPNKindForAutoEnable: ActiveVPNKind = .none
+  private var lastThrottledRefreshDate: Date = .distantPast
 
   init() {
     let base = fm.homeDirectoryForCurrentUser.appendingPathComponent(
@@ -113,6 +116,17 @@ final class Store: ObservableObject {
 
   var isArmed: Bool {
     daemonReachable && (daemonStatus.enabled || daemonStatus.state == .armed)
+  }
+
+  var isStrictKillSwitchActive: Bool {
+    settings.strictKillSwitch || daemonStatus.strictKillSwitch
+  }
+
+  var isTransitioningOrRetrying: Bool {
+    daemonReachable
+      && (daemonStatus.transitionGraceActive
+        || daemonStatus.state == .reconciling
+        || daemonStatus.state == .retrying)
   }
 
   var effectiveVPN: ActiveVPNInfo {
@@ -166,12 +180,14 @@ final class Store: ObservableObject {
       let decoded = try JSONDecoder().decode(AppSettings.self, from: data)
       self.settings = decoded
 
-      if rawSchema == nil || rawSchema! < 3 {
-        // Persist cleaned v3 settings (domain+subdomains defaults & login preferences)
+      if rawSchema == nil || rawSchema! < 4 {
+        // Persist migrated v4 settings (v1/v2/v3 -> v4)
         saveSettings()
-        migrationNotice = t(
-          "تنظیمات و قوانین شما با موفقیت به نسخه جدید (تطبیق خودکار دامنه و زیردامنه‌ها) به‌روزرسانی شد.",
-          "Your rules were cleanly upgraded to support automatic Domain + Subdomain matching.")
+        if rawSchema == nil || rawSchema! < 3 {
+          migrationNotice = t(
+            "تنظیمات و قوانین شما با موفقیت به نسخه جدید (تطبیق خودکار دامنه و زیردامنه‌ها و تنظیمات DNS) به‌روزرسانی شد.",
+            "Your rules and settings were cleanly upgraded to v1.2.0 (Domain + Subdomain matching and DNS controls).")
+        }
       }
     } catch {
       statusBannerMessage = error.localizedDescription
@@ -257,22 +273,37 @@ final class Store: ObservableObject {
 
   private func syncUIActivityState() {
     let active = mainWindowOpen || popoverOpen
+    if isUIVisible != active {
+      isUIVisible = active
+    }
     guard active != lastReportedUIActive else { return }
     lastReportedUIActive = active
     if active {
+      // Decouple panel/window open from synchronous pfctl/Discover scans.
+      // UI renders immediately from the subscribe_events push stream; only a
+      // lightweight refresh runs when >= 5s has elapsed since the last one.
+      let now = Date()
+      let shouldRefresh = now.timeIntervalSince(lastThrottledRefreshDate) >= 5.0
+      if shouldRefresh {
+        lastThrottledRefreshDate = now
+      }
       Task {
-        await refreshLocalSnapshot()
         if self.eventStream == nil && !self.streamUnsupported {
           self.reconnectDelayNs = 500_000_000
           self.startEventStream()
         }
-        if let st = try? await daemonClient.setUIActive(true) {
+        if shouldRefresh && !self.daemonReachable {
+          await self.refreshLocalSnapshot()
+        }
+        if self.daemonReachable, let st = try? await daemonClient.setUIActive(true) {
           self.applyDaemonStatus(st)
         }
       }
     } else {
       Task {
-        _ = try? await daemonClient.setUIActive(false)
+        if self.daemonReachable {
+          _ = try? await daemonClient.setUIActive(false)
+        }
       }
     }
   }
@@ -337,19 +368,29 @@ final class Store: ObservableObject {
   }
 
   private func applyDaemonStatus(_ status: DaemonStatus) {
+    let wasOffline = !self.daemonReachable
+    let prevVPNKind = self.lastVPNKindForAutoEnable
     self.daemonStatus = status
     self.daemonReachable = true
     self.daemonErrorMessage = status.lastError
+    self.lastVPNKindForAutoEnable = status.activeVPN.kind
     if status.enabled || status.state == .armed {
       evaluateDNSPoisoningNotice(fromStatus: status)
     } else {
       evaluateDNSPoisoningNotice(fromStatus: nil)
     }
-    if settings.autoEnableOnLaunch && !didAttemptAutoEnable {
-      didAttemptAutoEnable = true
-      if !isArmed && !busy && !activeProfile.rules.filter(\.enabled).isEmpty {
-        Task { await self.enableSplitting() }
-      }
+
+    // State-driven auto-enable: retry when IPC connects or a VPN appears,
+    // stopping only after an explicit user toggle-off.
+    let vpnAppeared = prevVPNKind == .none && status.activeVPN.kind != .none
+    if settings.autoEnableOnLaunch
+      && !userDisabledAutoEnable
+      && (wasOffline || vpnAppeared)
+      && !isArmed
+      && !busy
+      && !activeProfile.rules.filter(\.enabled).isEmpty
+    {
+      Task { await self.enableSplitting() }
     }
     onMenuChange?()
   }
@@ -390,6 +431,7 @@ final class Store: ObservableObject {
   func enableSplitting() async {
     guard !busy else { return }
     busy = true
+    userDisabledAutoEnable = false
     statusBannerMessage = nil
     defer {
       busy = false
@@ -408,7 +450,12 @@ final class Store: ObservableObject {
       let status = try await daemonClient.enable(
         rules: activeProfile.rules,
         blockDoH: settings.blockDoH,
-        strictUnlisted: settings.strictUnlisted
+        strictUnlisted: settings.strictUnlisted,
+        strictKillSwitch: settings.strictKillSwitch,
+        customProxyPort: settings.customProxyPort,
+        customDoHURL: settings.customDoHURL,
+        customDoTHost: settings.customDoTHost,
+        customDoHBootstrapIP: settings.customDoHBootstrapIP
       )
       self.daemonStatus = status
       self.daemonReachable = true
@@ -432,6 +479,7 @@ final class Store: ObservableObject {
   func disableSplitting() async {
     guard !busy else { return }
     busy = true
+    userDisabledAutoEnable = true
     statusBannerMessage = nil
     browserRefreshNotice = nil
     if let key = lastMatchedDNSWarningKey {
@@ -458,9 +506,26 @@ final class Store: ObservableObject {
     }
   }
 
+  /// Immediate Emergency Disarm bypassing cached armed/busy checks (e.g. strictKillSwitch escape hatch).
+  func emergencyDisarm() async {
+    userDisabledAutoEnable = true
+    statusBannerMessage = nil
+    browserRefreshNotice = nil
+    dnsPoisoningNotice = nil
+    defer { onMenuChange?() }
+    do {
+      let status = try await daemonClient.disable()
+      self.daemonStatus = status
+      self.daemonReachable = true
+      self.daemonErrorMessage = status.lastError
+    } catch {
+      await daemonClient.disarmForQuit(timeoutSeconds: 1.5)
+      await refreshStatus()
+    }
+  }
+
   func disableSplittingForQuit() async {
-    guard isArmed else { return }
-    _ = try? await daemonClient.disable()
+    await daemonClient.disarmForQuit(timeoutSeconds: 1.5)
   }
 
   func applyRulesIfArmed() async {
@@ -471,7 +536,12 @@ final class Store: ObservableObject {
     do {
       let status = try await daemonClient.applyRules(
         rules: activeProfile.rules,
-        blockDoH: settings.blockDoH
+        blockDoH: settings.blockDoH,
+        strictKillSwitch: settings.strictKillSwitch,
+        customProxyPort: settings.customProxyPort,
+        customDoHURL: settings.customDoHURL,
+        customDoTHost: settings.customDoTHost,
+        customDoHBootstrapIP: settings.customDoHBootstrapIP
       )
       self.daemonStatus = status
       self.daemonReachable = true
@@ -496,7 +566,8 @@ final class Store: ObservableObject {
     rawInput: String? = nil,
     action: RuleAction = .direct,
     group: String = "General",
-    preserveExact: Bool = false
+    preserveExact: Bool = false,
+    dnsMode: DNSMode = .auto
   ) -> Bool {
     let source = rawInput ?? quickAddInput
     let lines = source
@@ -534,7 +605,8 @@ final class Store: ObservableObject {
           action: action,
           kind: item.kind,
           enabled: true,
-          group: group))
+          group: group,
+          dnsMode: dnsMode))
       addedCount += 1
     }
 
@@ -597,8 +669,60 @@ final class Store: ObservableObject {
   func setHideDock(_ hide: Bool) {
     hiddenDock = hide
     UserDefaults.standard.set(hide, forKey: "hideDock")
-    NSApp.setActivationPolicy(hide ? .accessory : .regular)
+    // Under hiddenDock, show the Dock icon only while the Main Window is open.
+    let targetPolicy: NSApplication.ActivationPolicy = (hide && !mainWindowOpen) ? .accessory : .regular
+    if NSApp.activationPolicy() != targetPolicy {
+      NSApp.setActivationPolicy(targetPolicy)
+    }
     onMenuChange?()
+  }
+
+  func setStrictKillSwitch(_ value: Bool) {
+    settings.strictKillSwitch = value
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+    onMenuChange?()
+  }
+
+  func setKeepDaemonOnQuit(_ value: Bool) {
+    settings.keepDaemonOnQuit = value
+    saveSettings()
+  }
+
+  func setCustomProxyPort(_ port: Int?) {
+    if let port, !(1...65535).contains(port) {
+      return
+    }
+    settings.customProxyPort = port
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  func setCustomDoHURL(_ url: String?) {
+    let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if trimmed.isEmpty {
+      settings.customDoHURL = nil
+    } else if trimmed.lowercased().hasPrefix("https://") {
+      settings.customDoHURL = trimmed
+    } else {
+      return
+    }
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  func setCustomDoTHost(_ host: String?) {
+    let trimmed = host?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    settings.customDoTHost = trimmed.isEmpty ? nil : trimmed
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  func setCustomDoHBootstrapIP(_ ip: String?) {
+    let trimmed = ip?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    settings.customDoHBootstrapIP = trimmed.isEmpty ? nil : trimmed
+    saveSettings()
+    Task { await applyRulesIfArmed() }
   }
 
   func setLaunchAtLogin(_ enabled: Bool) {
@@ -729,7 +853,8 @@ final class Store: ObservableObject {
             action: item.action,
             kind: item.kind == .exact ? .exact : parsed.kind,
             enabled: item.enabled,
-            group: item.group))
+            group: item.group,
+            dnsMode: item.dnsMode))
         existing.insert(parsed.target)
         added += 1
       }

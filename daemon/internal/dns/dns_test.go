@@ -174,7 +174,7 @@ func TestDNSHandlerPolicyFakeIPAndECHStrip(t *testing.T) {
 		t.Fatalf("expected NXDOMAIN for blocked domain, got %v", hdr.RCode)
 	}
 
-	// 2. VPN domain -> Fake-IP A with TTL=1, and NODATA for AAAA & HTTPS
+	// 2. VPN domain -> Fake-IP A with TTL=5, and NODATA for AAAA & HTTPS
 	rVPN, err := srv.HandleQuery(context.Background(), makeQuery(t, "google.com", dnsmessage.TypeA))
 	if err != nil {
 		t.Fatalf("HandleQuery vpn A: %v", err)
@@ -182,15 +182,15 @@ func TestDNSHandlerPolicyFakeIPAndECHStrip(t *testing.T) {
 	_, _ = p.Start(rVPN)
 	_, _ = p.AllQuestions()
 	ans, _ := p.AllAnswers()
-	if len(ans) != 1 || ans[0].Header.TTL != 1 {
-		t.Fatalf("expected 1 Fake-IP answer with TTL=1, got %+v", ans)
+	if len(ans) != 1 || ans[0].Header.TTL != 5 {
+		t.Fatalf("expected 1 Fake-IP answer with TTL=5, got %+v", ans)
 	}
 	aRes := ans[0].Body.(*dnsmessage.AResource)
 	if !pool.Contains(netip.AddrFrom4(aRes.A)) {
 		t.Fatalf("returned IP %v not in Fake-IP pool", aRes.A)
 	}
 
-	// 3. Direct domain A -> Fake-IP A with TTL=1 (unified Fake-IP pool)
+	// 3. Direct domain A -> Fake-IP A with TTL=5 (unified Fake-IP pool)
 	rDirA, err := srv.HandleQuery(context.Background(), makeQuery(t, "shaparak.ir", dnsmessage.TypeA))
 	if err != nil {
 		t.Fatalf("HandleQuery direct A: %v", err)
@@ -198,8 +198,8 @@ func TestDNSHandlerPolicyFakeIPAndECHStrip(t *testing.T) {
 	_, _ = p.Start(rDirA)
 	_, _ = p.AllQuestions()
 	ansDirA, _ := p.AllAnswers()
-	if len(ansDirA) != 1 || ansDirA[0].Header.TTL != 1 {
-		t.Fatalf("expected 1 Fake-IP answer with TTL=1 for direct domain, got %+v", ansDirA)
+	if len(ansDirA) != 1 || ansDirA[0].Header.TTL != 5 {
+		t.Fatalf("expected 1 Fake-IP answer with TTL=5 for direct domain, got %+v", ansDirA)
 	}
 	dirARes := ansDirA[0].Body.(*dnsmessage.AResource)
 	if !pool.Contains(netip.AddrFrom4(dirARes.A)) {
@@ -362,77 +362,115 @@ func TestPhysicalDoHResolverCircuitBreakerCacheAndSinkhole(t *testing.T) {
 	now := time.Unix(1000, 0)
 	res.nowFn = func() time.Time { return now }
 
-	// 1. Cold start: DoH/DoT fail -> falls back to UDP and trips breakers
+	// 1. Domestic domain (.ir) goes directly via physical en0 DHCP UDP/53 (0 TCP calls)
 	q1 := makeQuery(t, "shaparak.ir", dnsmessage.TypeA)
 	resp1, err := res.ResolveDirect(context.Background(), q1)
 	if err != nil {
-		t.Fatalf("ResolveDirect #1 failed: %v", err)
+		t.Fatalf("ResolveDirect domestic #1 failed: %v", err)
 	}
-	ips1, _, err := ExtractValidARecords(resp1, "shaparak.ir")
+	ips1, _, err := ExtractValidDomesticARecords(resp1, "shaparak.ir")
 	if err != nil || len(ips1) != 1 || ips1[0] != netip.MustParseAddr("93.184.216.34") {
 		t.Fatalf("unexpected ips1=%v err=%v", ips1, err)
 	}
-	if dialer.tcpCalls.Load() == 0 {
-		t.Fatal("expected DoH/DoT TCP attempts on cold start")
+	if dialer.tcpCalls.Load() != 0 {
+		t.Fatalf("expected 0 TCP DoH/DoT calls for domestic .ir domain, got %d", dialer.tcpCalls.Load())
 	}
 
 	// 2. Cache hit for shaparak.ir -> zero new TCP or UDP dials
-	tcpBefore := dialer.tcpCalls.Load()
 	udpBefore := dialer.udpCalls.Load()
 	respCached, err := res.ResolveDirect(context.Background(), q1)
 	if err != nil || len(respCached) == 0 {
 		t.Fatalf("ResolveDirect cached failed: %v", err)
 	}
-	if dialer.tcpCalls.Load() != tcpBefore || dialer.udpCalls.Load() != udpBefore {
+	if dialer.udpCalls.Load() != udpBefore {
 		t.Fatal("expected cached lookup to make zero network dials")
 	}
 
-	// 3. New domain within 120s cooldown -> DoH/DoT skipped completely (0 TCP calls), <50ms via UDP
-	t0 := time.Now()
+	// 3. Domestic .com service (digikala.com) resolves via en0 DHCP UDP/53
 	q2 := makeQuery(t, "digikala.com", dnsmessage.TypeA)
 	resp2, err := res.ResolveDirect(context.Background(), q2)
-	elapsed := time.Since(t0)
 	if err != nil || len(resp2) == 0 {
-		t.Fatalf("ResolveDirect #2 failed: %v", err)
+		t.Fatalf("ResolveDirect digikala.com failed: %v", err)
 	}
-	if dialer.tcpCalls.Load() != tcpBefore {
-		t.Fatalf("expected 0 TCP DoH/DoT attempts while circuit open, got +%d", dialer.tcpCalls.Load()-tcpBefore)
-	}
-	if elapsed > 50*time.Millisecond {
-		t.Fatalf("expected <50ms fast UDP path while circuit open, took %v", elapsed)
+	if dialer.tcpCalls.Load() != 0 {
+		t.Fatalf("expected 0 TCP calls for domestic digikala.com, got %d", dialer.tcpCalls.Load())
 	}
 
-	// 4. Sinkholed answer (10.10.34.35) is rejected with ErrDNSSinkholed and NOT cached
-	dialer.udpIP.Store(netip.MustParseAddr("10.10.34.35"))
-	qBad := makeQuery(t, "youtube.com", dnsmessage.TypeA)
+	// 4. Sinkholed domestic answer (10.10.34.34) is rejected with ErrDNSSinkholed and NOT cached
+	dialer.udpIP.Store(netip.MustParseAddr("10.10.34.34"))
+	qBad := makeQuery(t, "aparat.com", dnsmessage.TypeA)
 	_, err = res.ResolveDirect(context.Background(), qBad)
 	if !errors.Is(err, ErrDNSSinkholed) {
-		t.Fatalf("expected ErrDNSSinkholed for 10.10.34.35, got %v", err)
+		t.Fatalf("expected ErrDNSSinkholed for 10.10.34.34, got %v", err)
 	}
-	// Verify youtube.com was NOT cached by switching mock IP back to valid and querying again
-	dialer.udpIP.Store(netip.MustParseAddr("142.250.185.78"))
-	respValid, err := res.ResolveDirect(context.Background(), qBad)
+	// Legitimate RFC1918 LAN IP (192.168.1.1) IS allowed for domestic/localDHCP!
+	dialer.udpIP.Store(netip.MustParseAddr("192.168.1.1"))
+	respLAN, err := res.ResolveDirect(context.Background(), qBad)
 	if err != nil {
-		t.Fatalf("expected youtube.com not cached after sinkhole, got err=%v", err)
+		t.Fatalf("expected legitimate RFC1918 192.168.1.1 allowed for domestic query, got err=%v", err)
 	}
-	ipsValid, _, _ := ExtractValidARecords(respValid, "youtube.com")
-	if len(ipsValid) != 1 || ipsValid[0] != netip.MustParseAddr("142.250.185.78") {
-		t.Fatalf("expected fresh valid IP after sinkhole rejection, got %v", ipsValid)
+	ipsLAN, _, err := ExtractValidDomesticARecords(respLAN, "aparat.com")
+	if err != nil || len(ipsLAN) != 1 || ipsLAN[0] != netip.MustParseAddr("192.168.1.1") {
+		t.Fatalf("expected 192.168.1.1, got %v err=%v", ipsLAN, err)
 	}
 
-	// 5. Advancing past 120s (or ResetBreakers) re-opens half-open DoH/DoT probing
-	now = now.Add(121 * time.Second)
-	tcpBefore = dialer.tcpCalls.Load()
-	_, err = res.ResolveDirect(context.Background(), makeQuery(t, "bankmellat.ir", dnsmessage.TypeA))
-	if err != nil {
-		t.Fatalf("ResolveDirect after cooldown failed: %v", err)
+	// 5. Foreign domain MUST strictly use encrypted DoH/DoT ONLY (NO UDP/53 fallback!)
+	udpBefore = dialer.udpCalls.Load()
+	tcpBefore := dialer.tcpCalls.Load()
+	qForeign := makeQuery(t, "example.com", dnsmessage.TypeA)
+	if _, err := res.ResolveDirect(context.Background(), qForeign); err == nil {
+		t.Fatal("expected foreign domain to fail when DoH/DoT unreachable")
 	}
 	if dialer.tcpCalls.Load() <= tcpBefore {
-		t.Fatal("expected DoH/DoT to be probed again after 120s cooldown")
+		t.Fatal("expected foreign domain to attempt encrypted DoH/DoT")
+	}
+	if dialer.udpCalls.Load() != udpBefore {
+		t.Fatalf("expected ZERO plaintext UDP/53 fallback for foreign domain, got +%d", dialer.udpCalls.Load()-udpBefore)
+	}
+
+	// 6. Adaptive circuit breaker trips after 4 consecutive failures with escalating cooldown 10->20->45->60s
+	for i := 0; i < breakerFailThreshold-1; i++ {
+		_, _ = res.ResolveDirect(context.Background(), qForeign)
+	}
+	if !res.IsEncryptedDegraded() {
+		t.Fatal("expected IsEncryptedDegraded() == true after 4 consecutive failures")
+	}
+
+	// While open (within 10s), zero new TCP calls
+	tcpBefore = dialer.tcpCalls.Load()
+	if _, err := res.ResolveDirect(context.Background(), qForeign); !errors.Is(err, ErrEncryptedDNSUnavailable) {
+		t.Fatalf("expected ErrEncryptedDNSUnavailable while breaker open, got %v", err)
+	}
+	if dialer.tcpCalls.Load() != tcpBefore {
+		t.Fatalf("expected 0 TCP dials while breaker open, got +%d", dialer.tcpCalls.Load()-tcpBefore)
+	}
+
+	// Half-open probe after 10s -> fails -> escalates cooldown to 20s
+	now = now.Add(11 * time.Second)
+	tcpBefore = dialer.tcpCalls.Load()
+	_, _ = res.ResolveDirect(context.Background(), qForeign)
+	if dialer.tcpCalls.Load() <= tcpBefore {
+		t.Fatal("expected half-open probe after 10s cooldown")
+	}
+	if !res.IsEncryptedDegraded() {
+		t.Fatal("expected breaker to re-open on failed half-open probe")
+	}
+	// Still open at +15s (escalated 20s cooldown)
+	now = now.Add(15 * time.Second)
+	tcpBefore = dialer.tcpCalls.Load()
+	if _, err := res.ResolveDirect(context.Background(), qForeign); !errors.Is(err, ErrEncryptedDNSUnavailable) {
+		t.Fatalf("expected breaker still open at +15s of 20s escalated cooldown, got %v", err)
+	}
+	if dialer.tcpCalls.Load() != tcpBefore {
+		t.Fatal("expected 0 TCP dials during escalated 20s cooldown")
 	}
 
 	res.ResetBreakers()
 	res.ClearCache()
+	if res.IsEncryptedDegraded() {
+		t.Fatal("expected IsEncryptedDegraded() == false after ResetBreakers")
+	}
+	dialer.udpIP.Store(netip.MustParseAddr("93.184.216.34"))
 	udpBefore = dialer.udpCalls.Load()
 	_, err = res.ResolveDirect(context.Background(), q1)
 	if err != nil {
@@ -443,16 +481,231 @@ func TestPhysicalDoHResolverCircuitBreakerCacheAndSinkhole(t *testing.T) {
 	}
 }
 
+func TestSplitDirectDNSDNSModeAndDomesticSinkhole(t *testing.T) {
+	if !IsDomesticSinkholedIP(netip.MustParseAddr("10.10.34.34"), "digikala.com") {
+		t.Fatal("expected 10.10.34.34 to be sinkholed")
+	}
+	if !IsDomesticSinkholedIP(netip.MustParseAddr("0.0.0.0"), "digikala.com") {
+		t.Fatal("expected 0.0.0.0 to be sinkholed")
+	}
+	if !IsDomesticSinkholedIP(netip.MustParseAddr("::"), "digikala.com") {
+		t.Fatal("expected :: to be sinkholed")
+	}
+	if !IsDomesticSinkholedIP(netip.MustParseAddr("127.0.0.1"), "digikala.com") {
+		t.Fatal("expected 127.0.0.1 to be sinkholed for non-localhost")
+	}
+	if IsDomesticSinkholedIP(netip.MustParseAddr("127.0.0.1"), "localhost") {
+		t.Fatal("expected 127.0.0.1 allowed for localhost")
+	}
+	if IsDomesticSinkholedIP(netip.MustParseAddr("192.168.1.1"), "router.local") {
+		t.Fatal("expected 192.168.1.1 allowed")
+	}
+	if IsDomesticSinkholedIP(netip.MustParseAddr("192.168.1.1"), "varzesh3.com") {
+		t.Fatal("expected legitimate RFC1918 192.168.1.1 allowed in domestic filter")
+	}
+
+	eng, err := policy.NewEngine([]policy.Rule{
+		{ID: "1", Target: "custom-local.com", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeLocalDHCP},
+		{ID: "2", Target: "varzesh3.com", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeEncrypted},
+	}, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	dialer := &mockDialer{tcpErr: errors.New("tcp down")}
+	dialer.udpIP.Store(netip.MustParseAddr("192.168.1.50"))
+	res := NewPhysicalDoHResolver(dialer, []netip.Addr{netip.MustParseAddr("192.168.1.1")})
+	res.SetPolicy(eng)
+
+	// custom-local.com forced to localDHCP -> uses UDP, allows 192.168.1.50
+	if _, err := res.ResolveDirect(context.Background(), makeQuery(t, "custom-local.com", dnsmessage.TypeA)); err != nil {
+		t.Fatalf("expected DNSModeLocalDHCP domain to resolve via UDP, got %v", err)
+	}
+	if dialer.tcpCalls.Load() != 0 {
+		t.Fatal("expected 0 TCP calls for DNSModeLocalDHCP domain")
+	}
+
+	// varzesh3.com (normally domestic) forced to encrypted -> NO UDP fallback!
+	udpBefore := dialer.udpCalls.Load()
+	if _, err := res.ResolveDirect(context.Background(), makeQuery(t, "varzesh3.com", dnsmessage.TypeA)); err == nil {
+		t.Fatal("expected DNSModeEncrypted domain to fail when DoH/DoT down")
+	}
+	if dialer.udpCalls.Load() != udpBefore {
+		t.Fatal("expected 0 UDP calls when rule DNSMode==encrypted")
+	}
+}
+
+type slowDialer struct {
+	udpCalls atomic.Int32
+	udpIP    atomic.Value
+	fail     atomic.Bool
+	delay    time.Duration
+}
+
+func (s *slowDialer) DialTCPDirect(_ context.Context, _ netip.AddrPort, _ time.Duration) (net.Conn, error) {
+	return nil, errors.New("no tcp")
+}
+
+func (s *slowDialer) DialUDPDirect(_ context.Context, _ netip.AddrPort) (net.Conn, error) {
+	s.udpCalls.Add(1)
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
+	if s.fail.Load() {
+		return nil, errors.New("transient udp failure")
+	}
+	c1, c2 := net.Pipe()
+	ip, _ := s.udpIP.Load().(netip.Addr)
+	go func() {
+		defer c2.Close()
+		buf := make([]byte, 2048)
+		n, err := c2.Read(buf)
+		if err != nil {
+			return
+		}
+		var p dnsmessage.Parser
+		hdr, _ := p.Start(buf[:n])
+		qs, _ := p.AllQuestions()
+		resp, err := buildAResponse(hdr, qs[0], ip, 30)
+		if err == nil {
+			_, _ = c2.Write(resp)
+		}
+	}()
+	return c1, nil
+}
+
+func TestSingleflightAndStaleIfError(t *testing.T) {
+	d := &slowDialer{delay: 40 * time.Millisecond}
+	d.udpIP.Store(netip.MustParseAddr("5.202.100.100"))
+	res := NewPhysicalDoHResolver(d, []netip.Addr{netip.MustParseAddr("192.168.1.1")})
+	now := time.Unix(2000, 0)
+	res.nowFn = func() time.Time { return now }
+
+	q := makeQuery(t, "digikala.com", dnsmessage.TypeA)
+
+	// 1. Singleflight: 5 concurrent queries trigger only 1 upstream UDP dial
+	errCh := make(chan error, 5)
+	for i := 0; i < 5; i++ {
+		go func() {
+			_, err := res.ResolveDirect(context.Background(), q)
+			errCh <- err
+		}()
+	}
+	for i := 0; i < 5; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent ResolveDirect failed: %v", err)
+		}
+	}
+	if got := d.udpCalls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to coalesce 5 calls into 1, got %d", got)
+	}
+
+	// 2. Stale-if-error: expire cache (past 30s), stay within 15m stale window, fail upstream
+	d.delay = 0
+	d.fail.Store(true)
+	now = now.Add(60 * time.Second)
+	staleResp, err := res.ResolveDirect(context.Background(), q)
+	if err != nil {
+		t.Fatalf("expected RFC 8767 stale-if-error response, got err=%v", err)
+	}
+	ips, minTTL, err := ExtractValidDomesticARecords(staleResp, "digikala.com")
+	if err != nil || len(ips) != 1 || ips[0] != netip.MustParseAddr("5.202.100.100") || minTTL != 5 {
+		t.Fatalf("expected stale IP 5.202.100.100 with TTL=5, got ips=%v ttl=%d err=%v", ips, minTTL, err)
+	}
+
+	// 3. Past 15m stale window -> error returned
+	now = now.Add(16 * time.Minute)
+	if _, err := res.ResolveDirect(context.Background(), q); err == nil {
+		t.Fatal("expected error after 15m stale-if-error window expired")
+	}
+}
+
+func TestForwardNonARecordsAndCustomUpstreamsValidation(t *testing.T) {
+	eng, _ := policy.NewEngine([]policy.Rule{
+		{ID: "1", Target: "example.com", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true},
+	}, false)
+	pool, _ := NewFakeIPPool(netip.MustParsePrefix("100.126.0.0/16"), 100)
+	srv := NewServer(eng, pool, nil, nil)
+
+	var gotAction policy.Action
+	var gotName string
+	srv.SetForwardFunc(func(_ context.Context, act policy.Action, qname string, q []byte) ([]byte, error) {
+		gotAction = act
+		gotName = qname
+		var p dnsmessage.Parser
+		hdr, _ := p.Start(q)
+		qs, _ := p.AllQuestions()
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: hdr.ID, Response: true})
+		_ = b.StartQuestions()
+		_ = b.Question(qs[0])
+		_ = b.StartAnswers()
+		_ = b.TXTResource(dnsmessage.ResourceHeader{Name: qs[0].Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.TXTResource{TXT: []string{"v=spf1 -all"}})
+		return b.Finish()
+	})
+
+	resp, err := srv.HandleQuery(context.Background(), makeQuery(t, "example.com", dnsmessage.TypeTXT))
+	if err != nil {
+		t.Fatalf("HandleQuery TXT: %v", err)
+	}
+	if gotAction != policy.ActionDirect || gotName != "example.com" {
+		t.Fatalf("unexpected forward call: action=%s name=%s", gotAction, gotName)
+	}
+	var p dnsmessage.Parser
+	_, _ = p.Start(resp)
+	_, _ = p.AllQuestions()
+	ans, _ := p.AllAnswers()
+	if len(ans) != 1 {
+		t.Fatalf("expected 1 TXT answer forwarded, got %d", len(ans))
+	}
+
+	// Custom encrypted upstream validation
+	res := NewPhysicalDoHResolver(&mockDialer{}, nil)
+	if err := res.SetCustomEncryptedUpstreams("http://dns.example.com/dns-query", "", "1.1.1.1"); err == nil {
+		t.Fatal("expected http:// custom DoH URL to be rejected")
+	}
+	if err := res.SetCustomEncryptedUpstreams("https://dns.example.com/dns-query", "", ""); err == nil {
+		t.Fatal("expected hostname custom DoH URL without bootstrapIP to be rejected")
+	}
+	if err := res.SetCustomEncryptedUpstreams("https://dns.example.com/dns-query", "dot.example.com", "1.1.1.1"); err != nil {
+		t.Fatalf("expected valid custom encrypted upstreams with IP bootstrap, got %v", err)
+	}
+}
+
 func TestSelectNonCollidingSubnetAvoidsHapp19818(t *testing.T) {
 	cfg := SelectNonCollidingSubnet([]netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")})
 	if netip.MustParsePrefix("198.18.0.0/15").Overlaps(cfg.Prefix) {
 		t.Fatalf("chosen Fake-IP prefix %v overlaps Happ 198.18.0.0/15", cfg.Prefix)
+	}
+	if cfg.Prefix != netip.MustParsePrefix("100.126.0.0/16") {
+		t.Fatalf("expected default preference 100.126.0.0/16, got %v", cfg.Prefix)
+	}
+	// If 100.126.0.0/16 is busy, step down to 100.125.0.0/16
+	cfg2 := SelectNonCollidingSubnet([]netip.Prefix{netip.MustParsePrefix("100.126.0.0/16")})
+	if cfg2.Prefix != netip.MustParsePrefix("100.125.0.0/16") {
+		t.Fatalf("expected step-down to 100.125.0.0/16, got %v", cfg2.Prefix)
+	}
+	// If full Tailscale/CGNAT 100.64.0.0/10 is active, fall back outside 100.64.0.0/10 (198.19.0.0/16 or 198.18.0.0/16).
+	cfg3 := SelectNonCollidingSubnet([]netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")})
+	if netip.MustParsePrefix("100.64.0.0/10").Overlaps(cfg3.Prefix) {
+		t.Fatalf("expected fallback outside 100.64.0.0/10 when CGNAT busy, got %v", cfg3.Prefix)
+	}
+	if cfg3.Prefix != netip.MustParsePrefix("198.19.0.0/16") && cfg3.Prefix != netip.MustParsePrefix("198.18.0.0/16") {
+		t.Fatalf("expected fallback to 198.19.0.0/16 or 198.18.0.0/16 when 100.64.0.0/10 busy, got %v", cfg3.Prefix)
 	}
 	if !IsCandidateFakeIP(netip.MustParseAddr("198.19.0.17")) || !IsCandidateFakeIP(netip.MustParseAddr("100.65.0.17")) {
 		t.Fatal("expected IsCandidateFakeIP to match both 198.19.0.17 and 100.65.0.17")
 	}
 	if IsCandidateFakeIP(netip.MustParseAddr("8.8.8.8")) {
 		t.Fatal("expected IsCandidateFakeIP(8.8.8.8) == false")
+	}
+	if !IsLegacyOrCandidateFakePrefix(netip.MustParsePrefix("100.126.0.0/16")) ||
+		!IsLegacyOrCandidateFakePrefix(netip.MustParsePrefix("100.65.0.0/16")) ||
+		!IsLegacyOrCandidateFakePrefix(netip.MustParsePrefix("198.19.0.0/16")) ||
+		!IsLegacyOrCandidateFakePrefix(netip.MustParsePrefix("198.18.0.0/16")) {
+		t.Fatal("expected IsLegacyOrCandidateFakePrefix to match candidate/legacy /16 ranges")
+	}
+	if IsLegacyOrCandidateFakePrefix(netip.MustParsePrefix("10.0.0.0/16")) ||
+		IsLegacyOrCandidateFakePrefix(netip.MustParsePrefix("100.64.0.0/10")) {
+		t.Fatal("expected IsLegacyOrCandidateFakePrefix to reject non-candidate / broader prefixes")
 	}
 }
 

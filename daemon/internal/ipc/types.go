@@ -29,6 +29,7 @@ const (
 	StateStandby     DaemonState = "standby"
 	StateArmed       DaemonState = "armed"
 	StateReconciling DaemonState = "reconciling"
+	StateRetrying    DaemonState = "retrying"
 	StateQuiesced    DaemonState = "quiesced"
 	StateError       DaemonState = "error"
 )
@@ -59,8 +60,12 @@ type DaemonStatus struct {
 	LastError            *string       `json:"lastError,omitempty"`
 	DNSPoisonNotice      *string       `json:"dnsPoisonNotice,omitempty"`
 	PoisonedDomains      []string      `json:"poisonedDomains,omitempty"`
-	DaemonVersion        *string       `json:"daemonVersion,omitempty"`
-	UptimeSeconds        *int          `json:"uptimeSeconds,omitempty"`
+	DaemonVersion         *string  `json:"daemonVersion,omitempty"`
+	UptimeSeconds         *int     `json:"uptimeSeconds,omitempty"`
+	EncryptedDNSDegraded  bool     `json:"encryptedDNSDegraded,omitempty"`
+	StrictKillSwitch      bool     `json:"strictKillSwitch,omitempty"`
+	TransitionGraceActive bool     `json:"transitionGraceActive,omitempty"`
+	DNSWarning            *string  `json:"dnsWarning,omitempty"`
 }
 
 type DaemonLogsResult struct {
@@ -73,14 +78,24 @@ type DaemonUninstallResult struct {
 }
 
 type EnableParams struct {
-	Rules          []policy.Rule `json:"rules"`
-	BlockDoH       bool          `json:"blockDoH"`
-	StrictUnlisted bool          `json:"strictUnlisted"`
+	Rules                []policy.Rule `json:"rules"`
+	BlockDoH             bool          `json:"blockDoH"`
+	StrictUnlisted       bool          `json:"strictUnlisted"`
+	StrictKillSwitch     *bool         `json:"strictKillSwitch,omitempty"`
+	CustomProxyPort      *int          `json:"customProxyPort,omitempty"`
+	CustomDoHURL         *string       `json:"customDoHURL,omitempty"`
+	CustomDoTHost        *string       `json:"customDoTHost,omitempty"`
+	CustomDoHBootstrapIP *string       `json:"customDoHBootstrapIP,omitempty"`
 }
 
 type ApplyRulesParams struct {
-	Rules    []policy.Rule `json:"rules"`
-	BlockDoH bool          `json:"blockDoH"`
+	Rules                []policy.Rule `json:"rules"`
+	BlockDoH             bool          `json:"blockDoH"`
+	StrictKillSwitch     *bool         `json:"strictKillSwitch,omitempty"`
+	CustomProxyPort      *int          `json:"customProxyPort,omitempty"`
+	CustomDoHURL         *string       `json:"customDoHURL,omitempty"`
+	CustomDoTHost        *string       `json:"customDoTHost,omitempty"`
+	CustomDoHBootstrapIP *string       `json:"customDoHBootstrapIP,omitempty"`
 }
 
 type GetLogsParams struct {

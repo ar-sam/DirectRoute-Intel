@@ -31,6 +31,17 @@ enum L10n {
     }
   }
 
+  static func dnsModeLabel(_ mode: DNSMode, fa: Bool) -> String {
+    switch mode {
+    case .auto:
+      return t(fa, "خودکار", "Auto")
+    case .localDHCP:
+      return t(fa, "DNS محلی", "Local DHCP")
+    case .encrypted:
+      return t(fa, "رمزنگاری‌شده", "Encrypted")
+    }
+  }
+
   static func vpnKindLabel(_ kind: ActiveVPNKind, fa: Bool) -> String {
     switch kind {
     case .happTun:

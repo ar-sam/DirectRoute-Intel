@@ -51,7 +51,7 @@ private struct SidebarView: View {
         VStack(alignment: .leading, spacing: 2) {
           Text("DirectRoute")
             .font(.system(size: 16, weight: .semibold))
-          Text("v1.1.0")
+          Text("v1.2.0")
             .font(.system(size: 11))
             .foregroundColor(.secondary)
         }
@@ -234,7 +234,13 @@ private struct OverviewSectionView: View {
             HStack(spacing: 8) {
               StatusPill(
                 label: masterStatusTitle,
-                color: store.daemonReachable ? (store.isArmed ? .teal : .secondary) : .orange
+                color: !store.daemonReachable
+                  ? .orange
+                  : (store.isTransitioningOrRetrying
+                    ? .orange
+                    : (store.daemonStatus.state == .error
+                      ? .red
+                      : (store.isArmed ? .teal : .secondary)))
               )
               if store.isArmed && store.effectiveVPN.kind != .none {
                 StatusPill(
@@ -249,24 +255,41 @@ private struct OverviewSectionView: View {
               .fixedSize(horizontal: false, vertical: true)
           }
           Spacer()
-          Button {
-            store.toggleMaster()
-          } label: {
-            HStack(spacing: 6) {
-              Image(systemName: "power")
-              Text(
-                store.isArmed
-                  ? store.t("خاموش کردن", "Turn Off")
-                  : store.t("روشن کردن", "Turn On")
-              )
+          HStack(spacing: 8) {
+            if store.isStrictKillSwitchActive {
+              Button {
+                Task { await store.emergencyDisarm() }
+              } label: {
+                HStack(spacing: 5) {
+                  Image(systemName: "shield.slash.fill")
+                  Text(store.t("Disarm اضطراری", "Emergency Disarm"))
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+              }
+              .buttonStyle(.borderedProminent)
+              .tint(.red)
             }
-            .font(.system(size: 13, weight: .semibold))
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            Button {
+              store.toggleMaster()
+            } label: {
+              HStack(spacing: 6) {
+                Image(systemName: "power")
+                Text(
+                  store.isArmed
+                    ? store.t("خاموش کردن", "Turn Off")
+                    : store.t("روشن کردن", "Turn On")
+                )
+              }
+              .font(.system(size: 13, weight: .semibold))
+              .padding(.horizontal, 14)
+              .padding(.vertical, 8)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(store.isArmed ? .gray : .teal)
+            .disabled(store.busy || !store.daemonReachable)
           }
-          .buttonStyle(.borderedProminent)
-          .tint(store.isArmed ? .gray : .teal)
-          .disabled(store.busy || !store.daemonReachable)
         }
         .padding(16)
         .background(Color.secondary.opacity(0.08))
@@ -356,6 +379,15 @@ private struct OverviewSectionView: View {
   private var masterStatusTitle: String {
     if !store.daemonReachable {
       return store.t("سرویس پس‌زمینه نصب نیست", "Service Not Running")
+    }
+    if store.daemonStatus.transitionGraceActive {
+      return store.t("در حال انتقال VPN (Fail-Closed)", "Transitioning VPN (Fail-Closed)")
+    }
+    if store.daemonStatus.state == .retrying {
+      return store.t("در حال تلاش مجدد…", "Retrying…")
+    }
+    if store.daemonStatus.state == .error {
+      return store.t("نیازمند بررسی", "Attention Needed")
     }
     if store.daemonStatus.enabled && store.daemonStatus.state == .standby {
       return store.t("در انتظار اتصال VPN (آماده خودکار)", "Waiting for VPN (Auto-armed)")
@@ -652,6 +684,7 @@ private struct DestinationsSectionView: View {
   @State private var newRuleAction: RuleAction = .direct
   @State private var newRuleGroup = "General"
   @State private var newRuleExactOnly = false
+  @State private var newRuleDNSMode: DNSMode = .auto
   @State private var showImportExport = false
   @State private var showNewProfileAlert = false
   @State private var newProfileName = ""
@@ -751,6 +784,15 @@ private struct DestinationsSectionView: View {
           }
           .labelsHidden()
           .frame(width: 135)
+
+          Picker("", selection: $newRuleDNSMode) {
+            ForEach(DNSMode.allCases, id: \.self) { mode in
+              Text(L10n.dnsModeLabel(mode, fa: store.fa)).tag(mode)
+            }
+          }
+          .labelsHidden()
+          .frame(width: 118)
+          .help(store.t("حالت DNS برای این قانون", "DNS mode for this rule"))
 
           Button(store.t("افزودن", "Add")) {
             submitNewRule()
@@ -980,10 +1022,12 @@ private struct DestinationsSectionView: View {
       rawInput: newRuleTarget,
       action: newRuleAction,
       group: newRuleGroup,
-      preserveExact: newRuleExactOnly
+      preserveExact: newRuleExactOnly,
+      dnsMode: newRuleDNSMode
     ) {
       newRuleTarget = ""
       newRuleExactOnly = false
+      newRuleDNSMode = .auto
     }
   }
 }
@@ -997,6 +1041,7 @@ private struct RuleRowView: View {
   @State private var editExactOnly = false
   @State private var editAction: RuleAction = .direct
   @State private var editGroup = "General"
+  @State private var editDNSMode: DNSMode = .auto
   @State private var editError: String?
 
   var body: some View {
@@ -1054,6 +1099,16 @@ private struct RuleRowView: View {
       }
 
       // Shared-CDN Advisory Badge
+      if rule.dnsMode != .auto {
+        Text(L10n.dnsModeLabel(rule.dnsMode, fa: store.fa))
+          .font(.system(size: 10, weight: .medium))
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background((rule.dnsMode == .encrypted ? Color.purple : Color.green).opacity(0.13))
+          .foregroundColor(rule.dnsMode == .encrypted ? .purple : .green)
+          .cornerRadius(5)
+      }
+
       if SharedCDNAdvisor.isSharedCDNCandidate(rule) {
         Button {
           showCDNInfo.toggle()
@@ -1115,6 +1170,7 @@ private struct RuleRowView: View {
         editExactOnly = (rule.kind == .exact)
         editAction = rule.action
         editGroup = rule.group
+        editDNSMode = rule.dnsMode
         editError = nil
         showEditPopover = true
       } label: {
@@ -1160,6 +1216,19 @@ private struct RuleRowView: View {
             .frame(width: 130)
           }
 
+          HStack(spacing: 8) {
+            Text(store.t("حالت DNS:", "DNS Mode:"))
+              .font(.system(size: 12))
+              .foregroundColor(.secondary)
+            Picker("", selection: $editDNSMode) {
+              ForEach(DNSMode.allCases, id: \.self) { mode in
+                Text(L10n.dnsModeLabel(mode, fa: store.fa)).tag(mode)
+              }
+            }
+            .labelsHidden()
+            .frame(maxWidth: .infinity)
+          }
+
           if let editError {
             Text(editError)
               .font(.system(size: 11))
@@ -1184,6 +1253,7 @@ private struct RuleRowView: View {
               copy.kind = parsed.kind
               copy.action = editAction
               copy.group = editGroup
+              copy.dnsMode = editDNSMode
               store.updateRule(copy)
               showEditPopover = false
             }
@@ -1328,6 +1398,12 @@ private struct ImportExportSheet: View {
 private struct CompatibilitySectionView: View {
   @ObservedObject var store: Store
   @State private var copiedHint: String?
+  @State private var proxyPortInput = ""
+  @State private var customDoHURLInput = ""
+  @State private var customDoTHostInput = ""
+  @State private var customDoHBootstrapIPInput = ""
+  @State private var advancedValidationError: String?
+  @State private var advancedSavedHint: String?
 
   var body: some View {
     ScrollView {
@@ -1556,9 +1632,226 @@ private struct CompatibilitySectionView: View {
         .padding(16)
         .background(Color.secondary.opacity(0.08))
         .cornerRadius(12)
+
+        // 4. v1.2.0 Kill-Switch, Quit Behavior & Custom Endpoints Card
+        VStack(alignment: .leading, spacing: 12) {
+          HStack(spacing: 8) {
+            Image(systemName: "lock.app.dashed")
+              .font(.system(size: 18))
+              .foregroundColor(.purple)
+            Text(
+              store.t(
+                "گزینه‌های پیشرفته (Kill-Switch، خروج، Proxy و DoH/DoT)",
+                "Advanced (Kill-Switch, Quit Behavior, Proxy & DoH/DoT)"
+              )
+            )
+            .font(.system(size: 15, weight: .semibold))
+          }
+
+          HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+              Text(store.t("Kill-Switch سخت‌گیرانه (Strict Kill-Switch)", "Strict Kill-Switch"))
+                .font(.system(size: 13, weight: .medium))
+              Text(
+                store.t(
+                  "پس از پایان پنجره انتقال ۵ تا ۸ ثانیه‌ای VPN، در حالت Fail-Closed باقی می‌ماند تا هیچ نشتی رخ ندهد. پروسه‌های VPN برای اتصال مجدد همچنان معاف هستند.",
+                  "Stays fail-closed after the VPN transition grace window instead of falling back to Standby. VPN processes remain exempted so you can reconnect."
+                )
+              )
+              .font(.system(size: 11))
+              .foregroundColor(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Toggle(
+              "",
+              isOn: Binding(
+                get: { store.settings.strictKillSwitch },
+                set: { store.setStrictKillSwitch($0) }
+              )
+            )
+            .toggleStyle(.switch)
+            .labelsHidden()
+          }
+
+          if store.isStrictKillSwitchActive {
+            Button {
+              Task { await store.emergencyDisarm() }
+            } label: {
+              HStack(spacing: 6) {
+                Image(systemName: "shield.slash.fill")
+                Text(store.t("غیرفعال‌سازی اضطراری (Emergency Disarm)", "Emergency Disarm"))
+              }
+              .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+          }
+
+          Divider()
+
+          HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+              Text(
+                store.t(
+                  "نگه داشتن سرویس پس‌زمینه پس از بستن برنامه",
+                  "Keep Daemon Armed on Quit"
+                )
+              )
+              .font(.system(size: 13, weight: .medium))
+              Text(
+                store.t(
+                  "به‌صورت پیش‌فرض با خروج از DirectRoute تفکیک ترافیک بلافاصله غیرفعال (Disarm) می‌شود. با روشن کردن این گزینه، سرویس فعال باقی می‌ماند.",
+                  "By default, quitting DirectRoute immediately disarms splitting. Enable this to leave the daemon running after quit."
+                )
+              )
+              .font(.system(size: 11))
+              .foregroundColor(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Toggle(
+              "",
+              isOn: Binding(
+                get: { store.settings.keepDaemonOnQuit },
+                set: { store.setKeepDaemonOnQuit($0) }
+              )
+            )
+            .toggleStyle(.switch)
+            .labelsHidden()
+          }
+
+          Divider()
+
+          VStack(alignment: .leading, spacing: 8) {
+            Text(
+              store.t(
+                "پورت Proxy سفارشی و DNS رمزنگاری‌شدهٔ دلخواه (اختیاری)",
+                "Custom Proxy Port & Encrypted DNS Overrides (Optional)"
+              )
+            )
+            .font(.system(size: 13, weight: .medium))
+
+            HStack(spacing: 10) {
+              VStack(alignment: .leading, spacing: 3) {
+                Text(store.t("پورت Proxy محلی (1–65535)", "Custom Proxy Port (1–65535)"))
+                  .font(.system(size: 11))
+                  .foregroundColor(.secondary)
+                TextField("e.g. 10808", text: $proxyPortInput)
+                  .textFieldStyle(.roundedBorder)
+                  .font(.system(size: 12, design: .monospaced))
+              }
+              .frame(width: 180)
+
+              VStack(alignment: .leading, spacing: 3) {
+                Text(store.t("آدرس IP بوت‌استرپ DoH/DoT", "DoH/DoT Bootstrap IP"))
+                  .font(.system(size: 11))
+                  .foregroundColor(.secondary)
+                TextField("e.g. 1.1.1.1", text: $customDoHBootstrapIPInput)
+                  .textFieldStyle(.roundedBorder)
+                  .font(.system(size: 12, design: .monospaced))
+              }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+              Text(store.t("آدرس DoH سفارشی (فقط https://)", "Custom DoH URL (https:// only)"))
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+              TextField("https://dns.example.com/dns-query", text: $customDoHURLInput)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12, design: .monospaced))
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+              Text(store.t("میزبان DoT سفارشی", "Custom DoT Host"))
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+              TextField("dns.example.com", text: $customDoTHostInput)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12, design: .monospaced))
+            }
+
+            if let err = advancedValidationError {
+              Text(err)
+                .font(.system(size: 11))
+                .foregroundColor(.red)
+            } else if let saved = advancedSavedHint {
+              Text(saved)
+                .font(.system(size: 11))
+                .foregroundColor(.teal)
+            }
+
+            HStack {
+              Button(store.t("ذخیره و اعمال", "Save & Apply")) {
+                saveAdvancedSettings()
+              }
+              .buttonStyle(.borderedProminent)
+              .tint(.teal)
+
+              Button(store.t("پاک‌کردن مقادیر سفارشی", "Clear Overrides")) {
+                proxyPortInput = ""
+                customDoHURLInput = ""
+                customDoTHostInput = ""
+                customDoHBootstrapIPInput = ""
+                advancedValidationError = nil
+                store.setCustomProxyPort(nil)
+                store.setCustomDoHURL(nil)
+                store.setCustomDoTHost(nil)
+                store.setCustomDoHBootstrapIP(nil)
+                advancedSavedHint = store.t("مقادیر سفارشی پاک شدند.", "Custom overrides cleared.")
+              }
+              .buttonStyle(.bordered)
+            }
+          }
+        }
+        .padding(16)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(12)
       }
       .padding(22)
     }
+    .onAppear {
+      proxyPortInput = store.settings.customProxyPort.map(String.init) ?? ""
+      customDoHURLInput = store.settings.customDoHURL ?? ""
+      customDoTHostInput = store.settings.customDoTHost ?? ""
+      customDoHBootstrapIPInput = store.settings.customDoHBootstrapIP ?? ""
+    }
+  }
+
+  private func saveAdvancedSettings() {
+    advancedValidationError = nil
+    advancedSavedHint = nil
+
+    let portTrimmed = proxyPortInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    var parsedPort: Int? = nil
+    if !portTrimmed.isEmpty {
+      guard let p = Int(portTrimmed), (1...65535).contains(p) else {
+        advancedValidationError = store.t(
+          "پورت Proxy باید عددی بین ۱ تا ۶۵۵۳۵ باشد.",
+          "Custom Proxy Port must be a number between 1 and 65535."
+        )
+        return
+      }
+      parsedPort = p
+    }
+
+    let urlTrimmed = customDoHURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !urlTrimmed.isEmpty && !urlTrimmed.lowercased().hasPrefix("https://") {
+      advancedValidationError = store.t(
+        "آدرس DoH باید با https:// شروع شود.",
+        "Custom DoH URL must start with https://."
+      )
+      return
+    }
+
+    store.setCustomProxyPort(parsedPort)
+    store.setCustomDoHURL(urlTrimmed.isEmpty ? nil : urlTrimmed)
+    store.setCustomDoTHost(customDoTHostInput)
+    store.setCustomDoHBootstrapIP(customDoHBootstrapIPInput)
+    advancedSavedHint = store.t(
+      "تنظیمات پیشرفته ذخیره و به سرویس پس‌زمینه ارسال شد.",
+      "Advanced settings saved and synced to the background service."
+    )
   }
 
   private var pfBadgeTitle: String {
@@ -1937,6 +2230,35 @@ private struct AdvisoryBannersView: View {
 
   var body: some View {
     Group {
+      if store.daemonReachable && store.daemonStatus.transitionGraceActive {
+        InfoBanner(
+          color: .orange,
+          icon: "arrow.triangle.2.circlepath",
+          text: store.t(
+            "پنجرهٔ انتقال VPN فعال است (حالت Fail-Closed). جریان‌های مستقیم حفظ شده‌اند و اتصال مجدد VPN مجاز است.",
+            "VPN transition grace window active (fail-closed). Direct flows stay alive and VPN reconnect is exempted."
+          )
+        )
+      }
+
+      if store.daemonReachable && store.daemonStatus.encryptedDNSDegraded {
+        InfoBanner(
+          color: .red,
+          icon: "exclamationmark.shield.fill",
+          text: store.daemonStatus.dnsWarning
+            ?? store.t(
+              "هشدار: تمام سرویس‌های DNS رمزنگاری‌شده (DoH/DoT) موقتاً در دسترس نیستند.",
+              "Warning: All encrypted DNS resolvers (DoH/DoT) are currently degraded."
+            )
+        )
+      } else if store.daemonReachable, let warn = store.daemonStatus.dnsWarning, !warn.isEmpty {
+        InfoBanner(
+          color: .orange,
+          icon: "exclamationmark.triangle.fill",
+          text: warn
+        )
+      }
+
       if let dnsWarning = store.dnsPoisoningNotice {
         InfoBanner(
           color: .orange,
