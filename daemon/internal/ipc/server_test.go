@@ -8,7 +8,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"co.directroute/daemon/internal/darwin"
 	"co.directroute/daemon/internal/logbuf"
@@ -16,12 +19,20 @@ import (
 )
 
 type mockHandler struct {
-	status DaemonStatus
-	logs   *logbuf.Buffer
+	mu       sync.Mutex
+	status   DaemonStatus
+	logs     *logbuf.Buffer
+	uiActive atomic.Bool
 }
 
-func (m *mockHandler) GetStatus(context.Context) DaemonStatus { return m.status }
+func (m *mockHandler) GetStatus(context.Context) DaemonStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.status
+}
 func (m *mockHandler) Enable(_ context.Context, rules []policy.Rule, blockDoH, strict bool) (DaemonStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.status.Enabled = true
 	m.status.State = StateArmed
 	m.status.RuleCount = len(rules)
@@ -30,11 +41,15 @@ func (m *mockHandler) Enable(_ context.Context, rules []policy.Rule, blockDoH, s
 	return m.status, nil
 }
 func (m *mockHandler) Disable(context.Context) (DaemonStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.status.Enabled = false
 	m.status.State = StateStandby
 	return m.status, nil
 }
 func (m *mockHandler) ApplyRules(_ context.Context, rules []policy.Rule, blockDoH bool) (DaemonStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.status.RuleCount = len(rules)
 	m.status.BlockDoH = blockDoH
 	return m.status, nil
@@ -45,6 +60,9 @@ func (m *mockHandler) GetLogs(_ context.Context, limit int) DaemonLogsResult {
 func (m *mockHandler) SelfUninstall(_ context.Context, _ bool) (DaemonUninstallResult, error) {
 	msg := "ok"
 	return DaemonUninstallResult{Uninstalled: true, Message: &msg}, nil
+}
+func (m *mockHandler) SetUIActive(_ context.Context, active bool) {
+	m.uiActive.Store(active)
 }
 
 func sendRPC(t *testing.T, sock string, payload []byte) Response {
@@ -158,5 +176,160 @@ func TestIPCPeerAuthRejectsUnpinnedInProdMode(t *testing.T) {
 	n, err := conn.Read(buf)
 	if n > 0 || err == nil {
 		t.Fatalf("expected connection closed on auth failure, got n=%d err=%v", n, err)
+	}
+}
+
+func TestIPCSubscribeEventsPushDedupeAndCap(t *testing.T) {
+	logs := logbuf.New(20)
+	up1 := 10
+	h := &mockHandler{
+		status: DaemonStatus{
+			State:         StateStandby,
+			ActiveVPN:     ActiveVPNInfo{Kind: VPNKindNone},
+			UptimeSeconds: &up1,
+		},
+		logs: logs,
+	}
+	authCfg, err := darwin.ParsePinnedCDHash("DEV_UNPINNED", true)
+	if err != nil {
+		t.Fatalf("authCfg: %v", err)
+	}
+	dir, err := os.MkdirTemp("", "drev")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "ev.sock")
+	srv := NewServer(sock, authCfg, h, logs)
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	// Subscribe client 1
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("dial subscribe: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte(`{"id":"sub1","method":"subscribe_events","params":{}}` + "\n")); err != nil {
+		t.Fatalf("write subscribe: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	initLine, err := br.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read initial snapshot: %v", err)
+	}
+	var initResp struct {
+		ID     string       `json:"id"`
+		OK     bool         `json:"ok"`
+		Result DaemonStatus `json:"result"`
+	}
+	if err := json.Unmarshal(initLine, &initResp); err != nil || !initResp.OK || initResp.ID != "sub1" {
+		t.Fatalf("bad initial subscribe response: %q err=%v", initLine, err)
+	}
+	if initResp.Result.State != StateStandby {
+		t.Fatalf("expected initial standby, got %+v", initResp.Result)
+	}
+
+	// set_ui_active RPC toggles handler flag
+	rUI := sendRPC(t, sock, []byte(`{"id":"u1","method":"set_ui_active","params":{"active":true}}`+"\n"))
+	if !rUI.OK || !h.uiActive.Load() {
+		t.Fatalf("set_ui_active(true) failed: resp=%+v active=%v", rUI, h.uiActive.Load())
+	}
+
+	// Broadcast identical state with only UptimeSeconds changed -> MUST be deduplicated
+	up2 := 99
+	same := initResp.Result
+	same.UptimeSeconds = &up2
+	srv.BroadcastStatus(same)
+	_ = conn.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+	if line, err := br.ReadBytes('\n'); err == nil {
+		t.Fatalf("expected uptime-only change to be deduplicated, got %q", line)
+	}
+
+	// Broadcast DNS poison notice change -> delivered immediately
+	notice := "ISP DNS poisoning detected"
+	next := same
+	next.DNSPoisonNotice = &notice
+	next.PoisonedDomains = []string{"youtube.com"}
+	srv.BroadcastStatus(next)
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	evLine, err := br.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read event push: %v", err)
+	}
+	var ev Event
+	if err := json.Unmarshal(evLine, &ev); err != nil || ev.Event != "status" || ev.Status == nil {
+		t.Fatalf("bad event frame: %q err=%v", evLine, err)
+	}
+	if ev.Status.DNSPoisonNotice == nil || *ev.Status.DNSPoisonNotice != notice {
+		t.Fatalf("expected DNSPoisonNotice %q, got %+v", notice, ev.Status)
+	}
+	if len(ev.Status.PoisonedDomains) != 1 || ev.Status.PoisonedDomains[0] != "youtube.com" {
+		t.Fatalf("expected PoisonedDomains [youtube.com], got %+v", ev.Status.PoisonedDomains)
+	}
+
+	// Slow consumer coalescing: push multiple updates without reading -> must never block
+	for i := 0; i < 10; i++ {
+		s := next
+		s.RuleCount = i + 1
+		srv.BroadcastStatus(s)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	lastRuleCount := 0
+	for lastRuleCount < 10 {
+		coalescedLine, err := br.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read coalesced event (last=%d): %v", lastRuleCount, err)
+		}
+		var cev Event
+		if err := json.Unmarshal(coalescedLine, &cev); err != nil || cev.Status == nil {
+			t.Fatalf("bad coalesced event frame: %q err=%v", coalescedLine, err)
+		}
+		if cev.Status.RuleCount <= lastRuleCount {
+			t.Fatalf("expected monotonic RuleCount > %d, got %d", lastRuleCount, cev.Status.RuleCount)
+		}
+		lastRuleCount = cev.Status.RuleCount
+	}
+
+	// Concurrent subscriber cap (MaxEventSubscribers)
+	var extraConns []net.Conn
+	defer func() {
+		for _, c := range extraConns {
+			_ = c.Close()
+		}
+	}()
+	for i := 1; i < MaxEventSubscribers; i++ {
+		c, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatalf("dial extra %d: %v", i, err)
+		}
+		extraConns = append(extraConns, c)
+		_, _ = c.Write([]byte(`{"id":"ex","method":"subscribe_events","params":{}}` + "\n"))
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := bufio.NewReader(c).ReadBytes('\n'); err != nil {
+			t.Fatalf("extra %d initial read failed: %v", i, err)
+		}
+	}
+	rCap := sendRPC(t, sock, []byte(`{"id":"overflow","method":"subscribe_events","params":{}}`+"\n"))
+	if rCap.OK || rCap.Error == nil || rCap.Error.Code != "too_many_subscribers" {
+		t.Fatalf("expected too_many_subscribers, got %+v", rCap)
+	}
+
+	// Closing client removes subscriber cleanly
+	_ = conn.Close()
+	for _, c := range extraConns {
+		_ = c.Close()
+	}
+	extraConns = nil
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && srv.SubscriberCount() > 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := srv.SubscriberCount(); got != 0 {
+		t.Fatalf("expected 0 subscribers after client close, got %d", got)
 	}
 }

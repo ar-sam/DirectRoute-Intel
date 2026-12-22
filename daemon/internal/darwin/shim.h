@@ -16,6 +16,14 @@ typedef struct dr_proc_info {
   char proc_path[512];
 } dr_proc_info_t;
 
+typedef struct dr_proc_identity {
+  int32_t pid;
+  uint64_t start_tvsec;
+  uint64_t start_tvusec;
+  char proc_name[64];
+  char proc_path[512];
+} dr_proc_identity_t;
+
 typedef struct dr_peer_info {
   int32_t ok;
   int32_t err_no;
@@ -57,12 +65,18 @@ void dr_netwatch_stop(void);
 /* Process & socket inspection via proc_pidinfo */
 int32_t dr_scan_sockets(dr_sock_endpoint_t *out, int32_t max_out, int32_t *out_count);
 int32_t dr_list_processes(dr_proc_info_t *out, int32_t max_out, int32_t *out_count);
+int32_t dr_get_process_identity(int32_t pid, dr_proc_identity_t *out);
+int32_t dr_pid_owns_socket(int32_t pid, uint64_t start_tvsec,
+                           uint64_t start_tvusec, uint8_t proto,
+                           uint16_t lport, uint8_t raddr_family,
+                           const uint8_t *raddr, uint16_t rport);
 int32_t dr_find_process_by_name_substr(const char *substr);
 
 /* Ephemeral SCDynamicStore DNS management */
 int32_t dr_dns_set_ephemeral(const char *key, const char *dns_ip);
 int32_t dr_dns_clear_ephemeral(const char *key);
 int32_t dr_dns_get_interface_servers(const char *ifname, char *out_buf, size_t out_len);
+int32_t dr_dns_get_setup_servers(char *out_buf, size_t out_len);
 
 /* utun creation (returns fd >= 0, writes ifname e.g. utun7) */
 int32_t dr_open_utun(char *out_ifname, size_t out_len);

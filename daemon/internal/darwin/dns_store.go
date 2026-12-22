@@ -50,7 +50,21 @@ func GetInterfaceDNSServers(ifName string, excludeIPs ...netip.Addr) []netip.Add
 	if n <= 0 {
 		return nil
 	}
+	return parseDNSAddressList(C.GoString((*C.char)(unsafe.Pointer(&buf[0]))), excludeIPs...)
+}
 
+// GetSetupDNSServers reads configured IPv4 DNS servers from Setup:/Network/Service/*/DNS
+// (used as fallback when OpenVPN Connect's MacDNSAction writes DNS there instead of per-utun State keys).
+func GetSetupDNSServers(excludeIPs ...netip.Addr) []netip.Addr {
+	buf := make([]byte, 4096)
+	n := C.dr_dns_get_setup_servers((*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	if n <= 0 {
+		return nil
+	}
+	return parseDNSAddressList(C.GoString((*C.char)(unsafe.Pointer(&buf[0]))), excludeIPs...)
+}
+
+func parseDNSAddressList(raw string, excludeIPs ...netip.Addr) []netip.Addr {
 	excluded := make(map[netip.Addr]struct{}, len(excludeIPs)+1)
 	excluded[defaultExcludedDNSIP] = struct{}{}
 	for _, ex := range excludeIPs {
@@ -61,7 +75,6 @@ func GetInterfaceDNSServers(ifName string, excludeIPs ...netip.Addr) []netip.Add
 
 	seen := make(map[netip.Addr]struct{})
 	var out []netip.Addr
-	raw := C.GoString((*C.char)(unsafe.Pointer(&buf[0])))
 	for _, line := range strings.Split(raw, "\n") {
 		s := strings.TrimSpace(line)
 		if s == "" {

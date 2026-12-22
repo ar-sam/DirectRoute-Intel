@@ -30,6 +30,10 @@ final class Store: ObservableObject {
   @Published var migrationNotice: String?
 
   @Published var selectedSection: MainSection = .overview
+  @Published var ruleSearchText = ""
+  @Published var selectedRuleGroup = "ALL"
+  @Published var showPresets = true
+  @Published var logLevelFilter = "ALL"
   @Published var quickAddInput = ""
   @Published var quickAddError: String?
   @Published var busy = false
@@ -49,7 +53,13 @@ final class Store: ObservableObject {
   private let settingsURL: URL
   private var pathMonitor: NWPathMonitor?
   private var pathUpdateDebounceTask: Task<Void, Never>?
-  private var pollTimer: Timer?
+  private var eventStream: EventStreamHandle?
+  private var reconnectTask: Task<Void, Never>?
+  private var reconnectDelayNs: UInt64 = 500_000_000
+  private var streamUnsupported = false
+  private var mainWindowOpen = false
+  private var popoverOpen = false
+  private var lastReportedUIActive = false
   private var wakeObserver: NSObjectProtocol?
   private var dismissedDNSWarningKeys: Set<String> = []
   private var lastMatchedDNSWarningKey: String?
@@ -66,14 +76,15 @@ final class Store: ObservableObject {
     startMonitoring()
     Task {
       await LoginItemManager.syncIfNeeded(enabled: settings.launchAtLogin)
-      await refreshStatus()
+      await refreshLocalSnapshot()
     }
   }
 
   deinit {
     pathMonitor?.cancel()
     pathUpdateDebounceTask?.cancel()
-    pollTimer?.invalidate()
+    eventStream?.cancel()
+    reconnectTask?.cancel()
     if let wakeObserver {
       NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
     }
@@ -182,7 +193,7 @@ final class Store: ObservableObject {
     }
   }
 
-  // MARK: - Monitoring & Daemon Polling
+  // MARK: - Monitoring, Push IPC & UI Activity
 
   private func startMonitoring() {
     let monitor = NWPathMonitor()
@@ -194,63 +205,174 @@ final class Store: ObservableObject {
     monitor.start(queue: DispatchQueue(label: "co.directroute.networkMonitor"))
     self.pathMonitor = monitor
 
-    pollTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
-      Task { @MainActor [weak self] in
-        await self?.refreshStatus()
-      }
-    }
-
     wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.didWakeNotification,
       object: nil,
       queue: .main
     ) { [weak self] _ in
       Task { @MainActor [weak self] in
-        await self?.refreshStatus()
+        guard let self else { return }
+        await self.refreshLocalSnapshot()
+        if self.eventStream == nil {
+          self.reconnectDelayNs = 500_000_000
+          self.startEventStream()
+        }
       }
     }
+
+    startEventStream()
   }
 
   private func scheduleDebouncedPathRefresh() {
     pathUpdateDebounceTask?.cancel()
     pathUpdateDebounceTask = Task { @MainActor [weak self] in
-      try? await Task.sleep(nanoseconds: 400_000_000)
+      try? await Task.sleep(nanoseconds: 500_000_000)
       guard !Task.isCancelled, let self else { return }
-      await self.refreshStatus()
+      await self.refreshLocalSnapshot()
+      if !self.daemonReachable && self.eventStream == nil {
+        self.reconnectDelayNs = 500_000_000
+        self.startEventStream()
+      }
     }
   }
 
-  func refreshStatus() async {
+  func refreshLocalSnapshot() async {
     let snap = await Task.detached(priority: .utility) {
       NetworkDiscovery.captureSnapshot()
     }.value
     self.localSnapshot = snap
+  }
+
+  func setWindowOpen(_ open: Bool) {
+    guard mainWindowOpen != open else { return }
+    mainWindowOpen = open
+    syncUIActivityState()
+  }
+
+  func setPopoverOpen(_ open: Bool) {
+    guard popoverOpen != open else { return }
+    popoverOpen = open
+    syncUIActivityState()
+  }
+
+  private func syncUIActivityState() {
+    let active = mainWindowOpen || popoverOpen
+    guard active != lastReportedUIActive else { return }
+    lastReportedUIActive = active
+    if active {
+      Task {
+        await refreshLocalSnapshot()
+        if self.eventStream == nil && !self.streamUnsupported {
+          self.reconnectDelayNs = 500_000_000
+          self.startEventStream()
+        }
+        if let st = try? await daemonClient.setUIActive(true) {
+          self.applyDaemonStatus(st)
+        }
+      }
+    } else {
+      Task {
+        _ = try? await daemonClient.setUIActive(false)
+      }
+    }
+  }
+
+  private func startEventStream() {
+    reconnectTask?.cancel()
+    reconnectTask = nil
+    eventStream?.cancel()
+    streamUnsupported = false
+
+    let handle = daemonClient.subscribeEvents(
+      onStatus: { [weak self] status in
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          self.reconnectDelayNs = 500_000_000
+          self.applyDaemonStatus(status)
+          if self.lastReportedUIActive {
+            // Re-sync UI activity flag after reconnect so daemon uses UI-open cadence.
+            _ = try? await self.daemonClient.setUIActive(true)
+          }
+        }
+      },
+      onDisconnect: { [weak self] err in
+        Task { @MainActor [weak self] in
+          self?.handleEventDisconnect(err)
+        }
+      }
+    )
+    self.eventStream = handle
+  }
+
+  private func handleEventDisconnect(_ err: DaemonError?) {
+    eventStream = nil
+    daemonReachable = false
+    if let err {
+      daemonErrorMessage = err.localizedMessage(fa: fa)
+    }
+    onMenuChange?()
+
+    if case .remoteError(let code, _) = err, code == "unknown_method" {
+      // Fallback one-shot status read for older daemons without subscribe_events.
+      streamUnsupported = true
+      Task { await self.refreshStatus() }
+      return
+    }
+
+    scheduleReconnect()
+  }
+
+  private func scheduleReconnect() {
+    guard reconnectTask == nil else { return }
+    let delay = reconnectDelayNs
+    reconnectDelayNs = min(reconnectDelayNs * 2, 5_000_000_000)
+    reconnectTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: delay)
+      guard !Task.isCancelled, let self else { return }
+      self.reconnectTask = nil
+      if self.eventStream == nil {
+        self.startEventStream()
+      }
+    }
+  }
+
+  private func applyDaemonStatus(_ status: DaemonStatus) {
+    self.daemonStatus = status
+    self.daemonReachable = true
+    self.daemonErrorMessage = status.lastError
+    if status.enabled || status.state == .armed {
+      evaluateDNSPoisoningNotice(fromStatus: status)
+    } else {
+      evaluateDNSPoisoningNotice(fromStatus: nil)
+    }
+    if settings.autoEnableOnLaunch && !didAttemptAutoEnable {
+      didAttemptAutoEnable = true
+      if !isArmed && !busy && !activeProfile.rules.filter(\.enabled).isEmpty {
+        Task { await self.enableSplitting() }
+      }
+    }
+    onMenuChange?()
+  }
+
+  func refreshStatus() async {
+    await refreshLocalSnapshot()
 
     do {
       let status = try await daemonClient.getStatus()
-      self.daemonStatus = status
-      self.daemonReachable = true
-      self.daemonErrorMessage = status.lastError
-      if status.enabled || status.state == .armed {
-        let recent = try? await daemonClient.getLogs(limit: 40)
-        evaluateDNSPoisoningNotice(fromLogEntries: recent?.entries)
-      } else {
-        evaluateDNSPoisoningNotice(fromLogEntries: nil)
-      }
-      if settings.autoEnableOnLaunch && !didAttemptAutoEnable {
-        didAttemptAutoEnable = true
-        if !isArmed && !busy && !activeProfile.rules.filter(\.enabled).isEmpty {
-          await enableSplitting()
-        }
+      applyDaemonStatus(status)
+      if eventStream == nil && !streamUnsupported {
+        reconnectDelayNs = 500_000_000
+        startEventStream()
       }
     } catch let err as DaemonError {
       self.daemonReachable = false
       self.daemonErrorMessage = err.localizedMessage(fa: fa)
+      onMenuChange?()
     } catch {
       self.daemonReachable = false
       self.daemonErrorMessage = error.localizedDescription
+      onMenuChange?()
     }
-    onMenuChange?()
   }
 
   // MARK: - Master ON/OFF & Live Policy Sync
@@ -293,18 +415,17 @@ final class Store: ObservableObject {
       self.daemonErrorMessage = status.lastError
       if isArmed {
         updateBrowserRefreshNoticeIfNeeded()
-        let recent = try? await daemonClient.getLogs(limit: 40)
-        evaluateDNSPoisoningNotice(fromLogEntries: recent?.entries)
+        evaluateDNSPoisoningNotice(fromStatus: status)
       } else {
-        evaluateDNSPoisoningNotice(fromLogEntries: nil)
+        evaluateDNSPoisoningNotice(fromStatus: nil)
       }
     } catch let err as DaemonError {
       if err.isOffline { daemonReachable = false }
       statusBannerMessage = err.localizedMessage(fa: fa)
-      evaluateDNSPoisoningNotice(fromLogEntries: nil)
+      evaluateDNSPoisoningNotice(fromStatus: nil)
     } catch {
       statusBannerMessage = error.localizedDescription
-      evaluateDNSPoisoningNotice(fromLogEntries: nil)
+      evaluateDNSPoisoningNotice(fromStatus: nil)
     }
   }
 
@@ -356,16 +477,15 @@ final class Store: ObservableObject {
       self.daemonReachable = true
       self.daemonErrorMessage = status.lastError
       updateBrowserRefreshNoticeIfNeeded()
-      let recent = try? await daemonClient.getLogs(limit: 40)
-      evaluateDNSPoisoningNotice(fromLogEntries: recent?.entries)
+      evaluateDNSPoisoningNotice(fromStatus: status)
       onMenuChange?()
     } catch let err as DaemonError {
       if err.isOffline { daemonReachable = false }
       statusBannerMessage = err.localizedMessage(fa: fa)
-      evaluateDNSPoisoningNotice(fromLogEntries: nil)
+      evaluateDNSPoisoningNotice(fromStatus: nil)
     } catch {
       statusBannerMessage = error.localizedDescription
-      evaluateDNSPoisoningNotice(fromLogEntries: nil)
+      evaluateDNSPoisoningNotice(fromStatus: nil)
     }
   }
 
@@ -689,7 +809,7 @@ final class Store: ObservableObject {
     do {
       let res = try await daemonClient.getLogs(limit: limit)
       self.logs = res.entries
-      evaluateDNSPoisoningNotice(fromLogEntries: res.entries)
+      evaluateDNSPoisoningNotice(fromStatus: daemonStatus, fromLogEntries: res.entries)
     } catch let err as DaemonError {
       self.logsError = err.localizedMessage(fa: fa)
     } catch {
@@ -741,7 +861,10 @@ final class Store: ObservableObject {
     )
   }
 
-  private func evaluateDNSPoisoningNotice(fromLogEntries entries: [DaemonLogEntry]?) {
+  private func evaluateDNSPoisoningNotice(
+    fromStatus status: DaemonStatus?,
+    fromLogEntries entries: [DaemonLogEntry]? = nil
+  ) {
     if let banner = statusBannerMessage, Self.isDNSPoisoningMessage(banner) {
       let key = "banner|\(banner)"
       if !dismissedDNSWarningKeys.contains(key) {
@@ -760,6 +883,18 @@ final class Store: ObservableObject {
         dnsPoisoningNotice = localizedDNSPoisoningMessage(from: err)
         return
       }
+    }
+
+    if let notice = status?.dnsPoisonNotice, !notice.isEmpty {
+      let domain = status?.poisonedDomains?.last
+      let raw = domain.map { "domain \($0) \(notice)" } ?? notice
+      let key = "status|\(domain ?? "")|\(notice)"
+      if !dismissedDNSWarningKeys.contains(key) {
+        lastMatchedDNSWarningKey = key
+        lastDNSWarningRawMessage = raw
+        dnsPoisoningNotice = localizedDNSPoisoningMessage(from: raw)
+      }
+      return
     }
 
     if let entries {

@@ -102,6 +102,8 @@ struct DaemonStatus: Codable, Equatable, Sendable {
   var pfAnchorInstalled: Bool = false
   var littleSnitchDetected: Bool = false
   var lastError: String?
+  var dnsPoisonNotice: String?
+  var poisonedDomains: [String]?
   var daemonVersion: String?
   var uptimeSeconds: Int?
 
@@ -109,6 +111,7 @@ struct DaemonStatus: Codable, Equatable, Sendable {
     case state, enabled, activeVPN, physicalInterface, physicalGateway
     case utunName, fakeIPRange, ruleCount, blockDoH, strictUnlisted
     case pfActive, pfAnchorInstalled, littleSnitchDetected, lastError
+    case dnsPoisonNotice, poisonedDomains
     case daemonVersion, uptimeSeconds
   }
 
@@ -130,6 +133,8 @@ struct DaemonStatus: Codable, Equatable, Sendable {
     self.pfAnchorInstalled = (try? c.decode(Bool.self, forKey: .pfAnchorInstalled)) ?? false
     self.littleSnitchDetected = (try? c.decode(Bool.self, forKey: .littleSnitchDetected)) ?? false
     self.lastError = try? c.decodeIfPresent(String.self, forKey: .lastError)
+    self.dnsPoisonNotice = try? c.decodeIfPresent(String.self, forKey: .dnsPoisonNotice)
+    self.poisonedDomains = try? c.decodeIfPresent([String].self, forKey: .poisonedDomains)
     self.daemonVersion = try? c.decodeIfPresent(String.self, forKey: .daemonVersion)
     self.uptimeSeconds = try? c.decodeIfPresent(Int.self, forKey: .uptimeSeconds)
   }
@@ -228,6 +233,15 @@ private struct SelfUninstallParams: Encodable, Sendable {
   let removeUserData: Bool
 }
 
+private struct SetUIActiveParams: Encodable, Sendable {
+  let active: Bool
+}
+
+private struct RPCEvent: Decodable {
+  let event: String
+  let status: DaemonStatus?
+}
+
 private struct RPCRequest<P: Encodable>: Encodable {
   let id: String
   let method: String
@@ -296,6 +310,46 @@ enum DaemonError: Error, Equatable, Sendable {
   }
 }
 
+// MARK: - Persistent Push Event Stream Handle
+
+final class EventStreamHandle: @unchecked Sendable {
+  private let lock = NSLock()
+  private var cancelled = false
+  private var fd: Int32 = -1
+
+  func setFD(_ newFD: Int32) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if cancelled {
+      return false
+    }
+    self.fd = newFD
+    return true
+  }
+
+  func clearFD() {
+    lock.lock()
+    self.fd = -1
+    lock.unlock()
+  }
+
+  var isCancelled: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return cancelled
+  }
+
+  func cancel() {
+    lock.lock()
+    cancelled = true
+    let activeFD = fd
+    lock.unlock()
+    if activeFD >= 0 {
+      _ = Darwin.shutdown(activeFD, SHUT_RDWR)
+    }
+  }
+}
+
 // MARK: - Unix Socket IPC Client
 
 final class DaemonClient: Sendable {
@@ -304,6 +358,7 @@ final class DaemonClient: Sendable {
 
   let socketPath: String
   private let ioQueue = DispatchQueue(label: "co.directroute.ipc", qos: .userInitiated)
+  private let eventQueue = DispatchQueue(label: "co.directroute.ipc.events", qos: .utility)
 
   init(socketPath: String = DaemonClient.defaultSocketPath) {
     self.socketPath = socketPath
@@ -311,6 +366,119 @@ final class DaemonClient: Sendable {
 
   func getStatus() async throws -> DaemonStatus {
     try await call(method: "get_status", params: EmptyParams(), timeoutSeconds: 4)
+  }
+
+  func setUIActive(_ active: Bool) async throws -> DaemonStatus {
+    try await call(method: "set_ui_active", params: SetUIActiveParams(active: active), timeoutSeconds: 4)
+  }
+
+  /// Opens a persistent AF_UNIX push stream via `subscribe_events`.
+  /// Calls `onStatus` with the initial snapshot and every subsequent pushed delta.
+  /// Detects daemon crashes/EOF immediately (<10ms) and invokes `onDisconnect`.
+  func subscribeEvents(
+    onStatus: @escaping @Sendable (DaemonStatus) -> Void,
+    onDisconnect: @escaping @Sendable (DaemonError?) -> Void
+  ) -> EventStreamHandle {
+    let handle = EventStreamHandle()
+    let path = self.socketPath
+
+    eventQueue.async {
+      guard !handle.isCancelled else { return }
+
+      let payload: Data
+      do {
+        let req = RPCRequest(id: UUID().uuidString, method: "subscribe_events", params: EmptyParams())
+        var encoded = try JSONEncoder().encode(req)
+        encoded.append(0x0A)
+        payload = encoded
+      } catch {
+        if !handle.isCancelled {
+          onDisconnect(.invalidResponse(error.localizedDescription))
+        }
+        return
+      }
+
+      var disconnectErr: DaemonError?
+      do {
+        let fd = try Self.openConnectedSocket(socketPath: path, timeoutSeconds: 0)
+        guard handle.setFD(fd) else {
+          Darwin.close(fd)
+          return
+        }
+        defer {
+          handle.clearFD()
+          Darwin.close(fd)
+        }
+
+        try Self.writeAll(fd: fd, payload: payload)
+
+        let decoder = JSONDecoder()
+        var pending = Data()
+        pending.reserveCapacity(4096)
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        var gotInitial = false
+
+        outer: while !handle.isCancelled {
+          let n = Darwin.read(fd, &chunk, chunk.count)
+          if n > 0 {
+            if pending.count + n > Self.maxFrameBytes * 2 {
+              disconnectErr = .frameTooLarge
+              break outer
+            }
+            pending.append(contentsOf: chunk[0..<n])
+
+            while let nl = pending.firstIndex(of: 0x0A) {
+              let line = Data(pending[pending.startIndex..<nl])
+              pending.removeSubrange(pending.startIndex...nl)
+              guard !line.isEmpty else { continue }
+              if line.count > Self.maxFrameBytes {
+                disconnectErr = .frameTooLarge
+                break outer
+              }
+
+              if !gotInitial {
+                let initResp = try decoder.decode(RPCResponse<DaemonStatus>.self, from: line)
+                if initResp.ok, let st = initResp.result {
+                  gotInitial = true
+                  onStatus(st)
+                } else {
+                  let code = initResp.error?.code ?? "unknown"
+                  let msg = initResp.error?.message ?? "Subscription rejected"
+                  disconnectErr = .remoteError(code: code, message: msg)
+                  break outer
+                }
+              } else {
+                if let ev = try? decoder.decode(RPCEvent.self, from: line),
+                  ev.event == "status",
+                  let st = ev.status
+                {
+                  onStatus(st)
+                }
+              }
+            }
+          } else if n == 0 {
+            // Immediate EOF (daemon exited/crashed/restarted)
+            disconnectErr = .connectionRefused(ECONNRESET)
+            break outer
+          } else if errno == EINTR {
+            continue
+          } else {
+            disconnectErr = .connectionRefused(errno)
+            break outer
+          }
+        }
+      } catch let err as DaemonError {
+        disconnectErr = err
+      } catch {
+        disconnectErr = .invalidResponse(error.localizedDescription)
+      }
+
+      if !handle.isCancelled {
+        onDisconnect(disconnectErr)
+      }
+    }
+
+    return handle
   }
 
   func enable(rules: [RuleDTO], blockDoH: Bool, strictUnlisted: Bool) async throws -> DaemonStatus {
@@ -389,11 +557,7 @@ final class DaemonClient: Sendable {
     }
   }
 
-  private static func sendAndReceive(
-    socketPath: String,
-    payload: Data,
-    timeoutSeconds: Int
-  ) throws -> Data {
+  private static func openConnectedSocket(socketPath: String, timeoutSeconds: Int) throws -> Int32 {
     var st = stat()
     guard lstat(socketPath, &st) == 0 else {
       throw DaemonError.socketMissing
@@ -406,21 +570,23 @@ final class DaemonClient: Sendable {
     guard fd >= 0 else {
       throw DaemonError.connectionRefused(errno)
     }
-    defer { close(fd) }
 
     var noSigPipe: Int32 = 1
     _ = setsockopt(
       fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
-    var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
-    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    if timeoutSeconds > 0 {
+      var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
+      _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+      _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
 
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
     let pathBytes = Array(socketPath.utf8)
     let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
     guard pathBytes.count < maxLen else {
+      Darwin.close(fd)
       throw DaemonError.invalidResponse("Socket path too long")
     }
     withUnsafeMutableBytes(of: &addr.sun_path) { rawPtr in
@@ -439,6 +605,7 @@ final class DaemonClient: Sendable {
     }
     if connRes != 0 {
       let err = errno
+      Darwin.close(fd)
       if err == ENOENT {
         throw DaemonError.socketMissing
       } else if err == ETIMEDOUT {
@@ -446,8 +613,10 @@ final class DaemonClient: Sendable {
       }
       throw DaemonError.connectionRefused(err)
     }
+    return fd
+  }
 
-    // Write full frame
+  private static func writeAll(fd: Int32, payload: Data) throws {
     try payload.withUnsafeBytes { rawBuffer in
       guard let base = rawBuffer.baseAddress else { return }
       var sent = 0
@@ -464,6 +633,17 @@ final class DaemonClient: Sendable {
         }
       }
     }
+  }
+
+  private static func sendAndReceive(
+    socketPath: String,
+    payload: Data,
+    timeoutSeconds: Int
+  ) throws -> Data {
+    let fd = try openConnectedSocket(socketPath: socketPath, timeoutSeconds: timeoutSeconds)
+    defer { Darwin.close(fd) }
+
+    try writeAll(fd: fd, payload: payload)
 
     // Read newline-delimited response (up to 1 MiB)
     var buffer = Data()

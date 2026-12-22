@@ -40,7 +40,7 @@ xcrun --sdk macosx swiftc \
     -o "$TMP_SWIFT_BIN"
 "$TMP_SWIFT_BIN"
 
-echo "==> [4/4] Verifying DirectRoute-1.0.1.pkg (CDHash, codesign, otool -L, plutil)"
+echo "==> [4/4] Verifying DirectRoute-1.1.0.pkg (CDHash, codesign, otool -L, plutil)"
 PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/tests/test_pkg_verify.py"
 
 echo "ALL_AUTOMATED_CHECKS_PASS"

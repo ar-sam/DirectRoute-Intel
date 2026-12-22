@@ -28,6 +28,22 @@ type Handler interface {
 	SelfUninstall(ctx context.Context, removeUserData bool) (DaemonUninstallResult, error)
 }
 
+const (
+	MaxEventSubscribers = 8
+	eventWriteTimeout   = 2 * time.Second
+)
+
+// UIActivityHandler is optionally implemented by Handler implementations that
+// adjust background polling cadence based on whether a UI window/popover is open.
+type UIActivityHandler interface {
+	SetUIActive(ctx context.Context, active bool)
+}
+
+type subscriber struct {
+	ch     chan DaemonStatus
+	lastFP string
+}
+
 type rawRequest struct {
 	ID     string          `json:"id"`
 	Method string          `json:"method"`
@@ -42,7 +58,12 @@ type Server struct {
 
 	mu       sync.Mutex
 	listener net.Listener
+	closeCh  chan struct{}
+	closed   bool
 	wg       sync.WaitGroup
+
+	subMu sync.Mutex
+	subs  map[*subscriber]struct{}
 }
 
 func NewServer(socketPath string, authCfg darwin.PeerAuthConfig, handler Handler, logs *logbuf.Buffer) *Server {
@@ -54,6 +75,8 @@ func NewServer(socketPath string, authCfg darwin.PeerAuthConfig, handler Handler
 		authCfg:    authCfg,
 		handler:    handler,
 		logs:       logs,
+		closeCh:    make(chan struct{}),
+		subs:       make(map[*subscriber]struct{}),
 	}
 }
 
@@ -92,12 +115,65 @@ func (s *Server) Stop() {
 	s.mu.Lock()
 	ln := s.listener
 	s.listener = nil
+	if !s.closed {
+		s.closed = true
+		close(s.closeCh)
+	}
 	s.mu.Unlock()
 	if ln != nil {
 		_ = ln.Close()
 	}
 	s.wg.Wait()
 	_ = os.Remove(s.socketPath)
+}
+
+func (s *Server) SubscriberCount() int {
+	s.subMu.Lock()
+	n := len(s.subs)
+	s.subMu.Unlock()
+	return n
+}
+
+func statusFingerprint(st DaemonStatus) string {
+	st.UptimeSeconds = nil
+	b, err := json.Marshal(st)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// BroadcastStatus pushes a status update to all connected event subscribers
+// whose last sent snapshot differs (ignoring UptimeSeconds). Delivery is
+// strictly non-blocking and coalesces slow consumers to the latest snapshot so
+// packet routing and reconciliation can never stall.
+func (s *Server) BroadcastStatus(st DaemonStatus) {
+	s.subMu.Lock()
+	if len(s.subs) == 0 {
+		s.subMu.Unlock()
+		return
+	}
+	fp := statusFingerprint(st)
+	for sub := range s.subs {
+		if fp != "" && fp == sub.lastFP {
+			continue
+		}
+		sub.lastFP = fp
+		select {
+		case sub.ch <- st:
+		default:
+			// Slow consumer: drop stale buffered state and enqueue latest.
+			select {
+			case <-sub.ch:
+			default:
+			}
+			select {
+			case sub.ch <- st:
+			default:
+			}
+		}
+	}
+	s.subMu.Unlock()
 }
 
 func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) {
@@ -148,8 +224,87 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
+	if req.Method == "subscribe_events" {
+		s.handleSubscribe(ctx, conn, req.ID)
+		return
+	}
+
 	resp := s.dispatch(ctx, req)
 	writeResponse(conn, resp)
+}
+
+func (s *Server) handleSubscribe(ctx context.Context, conn net.Conn, reqID string) {
+	sub := &subscriber{
+		ch: make(chan DaemonStatus, 1),
+	}
+
+	s.subMu.Lock()
+	if len(s.subs) >= MaxEventSubscribers {
+		s.subMu.Unlock()
+		writeResponse(conn, errResp(reqID, "too_many_subscribers", "Maximum concurrent event subscribers reached"))
+		return
+	}
+	s.subs[sub] = struct{}{}
+	s.subMu.Unlock()
+
+	defer func() {
+		s.subMu.Lock()
+		delete(s.subs, sub)
+		s.subMu.Unlock()
+	}()
+
+	// Clear connect/auth deadline; per-write deadlines guard against stalled readers.
+	_ = conn.SetDeadline(time.Time{})
+
+	initial := s.handler.GetStatus(ctx)
+	fp := statusFingerprint(initial)
+	s.subMu.Lock()
+	sub.lastFP = fp
+	// Drain any stale pre-snapshot update that matches initial.
+	select {
+	case pending := <-sub.ch:
+		if statusFingerprint(pending) != fp {
+			sub.ch <- pending
+		}
+	default:
+	}
+	s.subMu.Unlock()
+
+	if err := writeJSONLine(conn, Response{ID: reqID, OK: true, Result: initial}, eventWriteTimeout); err != nil {
+		return
+	}
+
+	// Detect client close / EOF immediately without polling.
+	peerClosed := make(chan struct{})
+	go func() {
+		defer close(peerClosed)
+		var b [1]byte
+		for {
+			if _, err := conn.Read(b[:]); err != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		_ = conn.Close()
+		<-peerClosed
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.closeCh:
+			return
+		case <-peerClosed:
+			return
+		case st := <-sub.ch:
+			ev := Event{Event: "status", Status: &st}
+			if err := writeJSONLine(conn, ev, eventWriteTimeout); err != nil {
+				return
+			}
+		}
+	}
 }
 
 var errFrameTooLarge = errors.New("frame exceeds max size")
@@ -177,6 +332,19 @@ func writeResponse(w io.Writer, resp Response) {
 	}
 	b = append(b, '\n')
 	_, _ = w.Write(b)
+}
+
+func writeJSONLine(conn net.Conn, v any, timeout time.Duration) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	if timeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+	}
+	_, err = conn.Write(b)
+	return err
 }
 
 func normalizeRules(in []policy.Rule) ([]policy.Rule, error) {
@@ -212,6 +380,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 		if err != nil {
 			return errResp(req.ID, "enable_failed", err.Error())
 		}
+		s.BroadcastStatus(st)
 		return Response{ID: req.ID, OK: true, Result: st}
 
 	case "disable":
@@ -219,6 +388,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 		if err != nil {
 			return errResp(req.ID, "disable_failed", err.Error())
 		}
+		s.BroadcastStatus(st)
 		return Response{ID: req.ID, OK: true, Result: st}
 
 	case "apply_rules":
@@ -236,6 +406,20 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 		if err != nil {
 			return errResp(req.ID, "apply_rules_failed", err.Error())
 		}
+		s.BroadcastStatus(st)
+		return Response{ID: req.ID, OK: true, Result: st}
+
+	case "set_ui_active":
+		var p SetUIActiveParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return errResp(req.ID, "invalid_params", err.Error())
+			}
+		}
+		if uh, ok := s.handler.(UIActivityHandler); ok {
+			uh.SetUIActive(ctx, p.Active)
+		}
+		st := s.handler.GetStatus(ctx)
 		return Response{ID: req.ID, OK: true, Result: st}
 
 	case "get_logs":

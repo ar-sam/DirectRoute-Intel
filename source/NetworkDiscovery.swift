@@ -14,6 +14,16 @@ struct LocalNetworkSnapshot: Equatable, Sendable {
 }
 
 enum NetworkDiscovery {
+  private static let physicalIFRegex = try! NSRegularExpression(pattern: "^(en|bridge)[0-9]+$")
+  private static let vpnAnyIFRegex = try! NSRegularExpression(pattern: "^(utun|ipsec|ppp)[0-9]+$")
+  private static let vpnIPSecPPPRegex = try! NSRegularExpression(pattern: "^(ipsec|ppp)[0-9]+$")
+  private static let utunIFRegex = try! NSRegularExpression(pattern: "^utun[0-9]+$")
+
+  private static func matches(_ regex: NSRegularExpression, _ value: String) -> Bool {
+    let range = NSRange(value.startIndex..<value.endIndex, in: value)
+    return regex.firstMatch(in: value, range: range) != nil
+  }
+
   static func captureSnapshot() -> LocalNetworkSnapshot {
     let store = SCDynamicStoreCreate(nil, "DirectRoute.Discovery" as CFString, nil, nil)
     func readState(_ key: String) -> [String: Any] {
@@ -49,7 +59,7 @@ enum NetworkDiscovery {
       for svc in services where SCNetworkServiceGetEnabled(svc) {
         guard let intf = SCNetworkServiceGetInterface(svc),
           let bsd = SCNetworkInterfaceGetBSDName(intf) as String?,
-          bsd.range(of: "^(en|bridge)[0-9]+$", options: .regularExpression) != nil,
+          matches(physicalIFRegex, bsd),
           let sid = SCNetworkServiceGetServiceID(svc) as String?
         else { continue }
         let v4 = readState("State:/Network/Service/\(sid)/IPv4")
@@ -182,14 +192,14 @@ enum NetworkDiscovery {
       || runningBundles.contains(where: { $0.contains("wireguard") })
 
     let vpnIface =
-      (primaryIface?.range(of: "^(utun|ipsec|ppp)[0-9]+$", options: .regularExpression) != nil)
+      (primaryIface.map { matches(vpnAnyIFRegex, $0) } == true)
       ? primaryIface
       : activeIfaces.keys.sorted().first(where: {
-        $0.range(of: "^(ipsec|ppp)[0-9]+$", options: .regularExpression) != nil
+        matches(vpnIPSecPPPRegex, $0)
           && (activeIfaces[$0]?.hasIPv4 ?? false)
       })
       ?? activeIfaces.keys.sorted().first(where: {
-        $0.range(of: "^utun[0-9]+$", options: .regularExpression) != nil
+        matches(utunIFRegex, $0)
           && (activeIfaces[$0]?.ipv4Addresses.contains(where: { !$0.hasPrefix("169.254.") })
             ?? false)
       })

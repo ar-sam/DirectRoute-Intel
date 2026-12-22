@@ -953,3 +953,541 @@ func TestDoHHostnameBlockingAndVPNPIDExemption(t *testing.T) {
 		t.Fatalf("expected VPNOwned ActionDirect NAT entry for VPNPID UDP/53, got ok=%v ent=%+v", ok, ent)
 	}
 }
+
+func TestBuildVPNResolverCandidatesAndCacheInvalidation(t *testing.T) {
+	c1 := buildVPNResolverCandidates([]netip.Addr{netip.MustParseAddr("10.8.0.1")})
+	if len(c1) != 3 || c1[0] != netip.MustParseAddr("10.8.0.1") || c1[1] != netip.MustParseAddr("1.1.1.1") || c1[2] != netip.MustParseAddr("8.8.8.8") {
+		t.Fatalf("expected single VPN DNS complemented with 1.1.1.1 and 8.8.8.8, got %v", c1)
+	}
+
+	r, err := NewRouter(nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	key := vpnDNSCacheKey{ifIdx: 18, host: "oauth2.googleapis.com"}
+	fp := dnsListKey(buildVPNResolverCandidates([]netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("1.1.1.1")}))
+	cachedIPs := []netip.Addr{netip.MustParseAddr("172.253.63.95"), netip.MustParseAddr("192.179.24.95")}
+	r.vpnDNSMu.Lock()
+	r.vpnDNSCache[key] = vpnDNSCacheEntry{
+		ips:            cachedIPs,
+		expiresAt:      time.Now().Add(30 * time.Second),
+		staleUntil:     time.Now().Add(10 * time.Minute),
+		dnsFingerprint: fp,
+	}
+	r.vpnDNSMu.Unlock()
+
+	got, err := r.resolveVPNAs(context.Background(), "oauth2.googleapis.com", 18, []netip.Addr{
+		netip.MustParseAddr("8.8.8.8"),
+		netip.MustParseAddr("1.1.1.1"),
+	})
+	if err != nil || len(got) != 2 || got[0] != cachedIPs[0] || got[1] != cachedIPs[1] {
+		t.Fatalf("expected VPN DNS cache hit %v, got %v err=%v", cachedIPs, got, err)
+	}
+
+	// Updating VPN interface must clear the VPN DNS cache
+	r.UpdateTarget(RouteTarget{VPNIfIndex: 19})
+	r.vpnDNSMu.Lock()
+	cacheLen := len(r.vpnDNSCache)
+	r.vpnDNSMu.Unlock()
+	if cacheLen != 0 {
+		t.Fatalf("expected UpdateTarget VPN change to clear vpnDNSCache, got len=%d", cacheLen)
+	}
+}
+
+func TestDialTCPVPNCandidatesHappyEyeballsFastFailover(t *testing.T) {
+	loIf, err := net.InterfaceByName("lo0")
+	if err != nil {
+		t.Skip("lo0 unavailable")
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	r, err := NewRouter(nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	// Candidate #1 is TEST-NET-1 (silent SYN drop/blackhole); Happy Eyeballs must stagger to 127.0.0.1 in ~250ms,
+	// well under the old sequential 2500ms per-IP wait.
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := r.dialTCPVPNCandidates(ctx, uint32(loIf.Index), []netip.Addr{
+		netip.MustParseAddr("192.0.2.1"),
+		netip.MustParseAddr("127.0.0.1"),
+	}, port)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected parallel Happy Eyeballs failover to 127.0.0.1, got err=%v", err)
+	}
+	_ = conn.Close()
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("expected Happy Eyeballs stagger <1200ms, took %v", elapsed)
+	}
+}
+
+func TestDeferredFakeIPTCPHandshakeResetOnUpstreamFail(t *testing.T) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer pr.Close()
+
+	eng, _ := policy.NewEngine(nil, false)
+	pool, _ := dns.NewFakeIPPool(netip.MustParsePrefix("198.19.0.0/16"), 100)
+	fip, err := pool.Allocate("oauth2.googleapis.com")
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+
+	// Closed local port acts as immediate failing proxy upstream
+	closedLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	closedPort := closedLn.Addr().(*net.TCPAddr).Port
+	_ = closedLn.Close()
+
+	r, err := NewRouter(pw, eng, pool, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+	r.wg.Add(1)
+	go r.gvisorWriteLoop()
+	r.UpdateTarget(RouteTarget{ProxyPort: closedPort})
+
+	f4 := fip.As4()
+	syn := makeRawIPv4TCP([4]byte{198, 19, 0, 1}, f4, 49974, 443, 1000, 0, 0x02, nil)
+	r.ingestUTUNPacket(syscall.AF_INET, syn)
+
+	_ = pr.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	n, rerr := pr.Read(buf)
+	if rerr != nil || n < 4+20+20 {
+		t.Fatalf("expected gVisor TCP RST response on utun, got n=%d err=%v", n, rerr)
+	}
+	ipHdr := buf[4:]
+	ihl := int(ipHdr[0]&0x0f) * 4
+	flags := ipHdr[ihl+13]
+	if (flags & 0x04) == 0 {
+		t.Fatalf("expected TCP RST (0x04) when upstream dial fails BEFORE handshake, got flags=0x%02x", flags)
+	}
+	if (flags & 0x02) != 0 {
+		t.Fatalf("must NOT send SYN-ACK (0x02) when upstream dial fails, got flags=0x%02x", flags)
+	}
+}
+
+func TestDeferredFakeIPTCPHandshakeSuccessOnUpstreamAccept(t *testing.T) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer pr.Close()
+
+	// Local SOCKS5 mock listener accepting oauth2.googleapis.com:443
+	lnS5, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer lnS5.Close()
+	s5Port := lnS5.Addr().(*net.TCPAddr).Port
+	accepted := make(chan struct{})
+	go func() {
+		c, err := lnS5.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var greet [3]byte
+		_, _ = io.ReadFull(c, greet[:])
+		_, _ = c.Write([]byte{0x05, 0x00})
+		var hdr [5]byte
+		_, _ = io.ReadFull(c, hdr[:])
+		dom := make([]byte, hdr[4])
+		_, _ = io.ReadFull(c, dom)
+		var pb [2]byte
+		_, _ = io.ReadFull(c, pb[:])
+		_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		close(accepted)
+		_, _ = io.Copy(io.Discard, c)
+	}()
+
+	eng, _ := policy.NewEngine(nil, false)
+	pool, _ := dns.NewFakeIPPool(netip.MustParsePrefix("198.19.0.0/16"), 100)
+	fip, err := pool.Allocate("oauth2.googleapis.com")
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+
+	r, err := NewRouter(pw, eng, pool, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+	r.wg.Add(1)
+	go r.gvisorWriteLoop()
+	r.UpdateTarget(RouteTarget{ProxyPort: s5Port})
+
+	f4 := fip.As4()
+	syn := makeRawIPv4TCP([4]byte{198, 19, 0, 1}, f4, 49975, 443, 2000, 0, 0x02, nil)
+	r.ingestUTUNPacket(syscall.AF_INET, syn)
+
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream SOCKS5 was not dialed before SYN-ACK")
+	}
+
+	_ = pr.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	n, rerr := pr.Read(buf)
+	if rerr != nil || n < 4+20+20 {
+		t.Fatalf("expected gVisor SYN-ACK after upstream connect, got n=%d err=%v", n, rerr)
+	}
+	ipHdr := buf[4:]
+	ihl := int(ipHdr[0]&0x0f) * 4
+	flags := ipHdr[ihl+13]
+	if (flags & 0x12) != 0x12 {
+		t.Fatalf("expected SYN-ACK (0x12) after upstream connect, got flags=0x%02x", flags)
+	}
+}
+
+func TestNATGetBeforeOwnershipCheckAndEpochInvalidation(t *testing.T) {
+	// Verify UDP/53 short TTL <= 10s
+	dnsEnt := &NATEntry{
+		Key: NATKey{
+			Src:     netip.MustParseAddrPort("198.19.0.1:54000"),
+			Initial: netip.MustParseAddrPort("8.8.8.8:53"),
+		},
+	}
+	if dnsEnt.IdleTTL() > 10*time.Second {
+		t.Fatalf("expected UDP/53 IdleTTL <= 10s, got %v", dnsEnt.IdleTTL())
+	}
+
+	eng, _ := policy.NewEngine(nil, false)
+	pool, _ := dns.NewFakeIPPool(netip.MustParsePrefix("198.19.0.0/16"), 100)
+	r, err := NewRouter(nil, eng, pool, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	var scanCalls atomic.Int32
+	r.scanSocketsFn = func() ([]darwin.SocketEndpoint, error) {
+		scanCalls.Add(1)
+		return []darwin.SocketEndpoint{
+			{PID: 777, Proto: syscall.IPPROTO_UDP, LocalPort: 54000, RemotePort: 53, RemoteAddr: netip.MustParseAddr("8.8.8.8"), ProcName: "Tunnel"},
+		}, nil
+	}
+	r.bindDirectUDP = func(_ context.Context, _ uint32) (net.PacketConn, error) {
+		return net.ListenPacket("udp4", "127.0.0.1:0")
+	}
+	r.UpdateTarget(RouteTarget{
+		PhyIfIndex: 5,
+		VPNIfIndex: 12,
+		VPNPIDs:    []int{777},
+	})
+
+	pkt := makeRawIPv4UDP([4]byte{198, 19, 0, 1}, [4]byte{8, 8, 8, 8}, 54000, 53, []byte{1, 2, 3, 4})
+	// Packet #1: NAT miss -> scans once, stores OwnerClass/OwnerPID/PolicyEpoch
+	r.ingestUTUNPacket(syscall.AF_INET, pkt)
+	if scanCalls.Load() != 1 {
+		t.Fatalf("expected 1 ownership scan on first UDP packet, got %d", scanCalls.Load())
+	}
+	key := NATKey{
+		Src:     netip.MustParseAddrPort("198.19.0.1:54000"),
+		Initial: netip.MustParseAddrPort("8.8.8.8:53"),
+	}
+	ent, ok := r.nat.Get(key)
+	if !ok || ent.OwnerClass != OwnerVPN || ent.OwnerPID != 777 || ent.PolicyEpoch != r.currentPolicyEpoch() {
+		t.Fatalf("unexpected NAT ownership metadata: ok=%v ent=%+v epoch=%d", ok, ent, r.currentPolicyEpoch())
+	}
+
+	// Packet #2: NAT hit -> MUST NOT call scanSocketsFn again
+	r.ingestUTUNPacket(syscall.AF_INET, pkt)
+	if scanCalls.Load() != 1 {
+		t.Fatalf("expected NAT hit BEFORE ownership check (still 1 scan), got %d", scanCalls.Load())
+	}
+
+	// BumpPolicyEpoch invalidates stale NAT entry immediately
+	newEpoch := r.BumpPolicyEpoch()
+	if _, ok := r.nat.GetForEpoch(key, newEpoch); ok {
+		t.Fatal("expected stale NAT entry evicted on BumpPolicyEpoch")
+	}
+	r.ingestUTUNPacket(syscall.AF_INET, pkt)
+	if scanCalls.Load() != 2 {
+		t.Fatalf("expected re-scan after epoch invalidation (2 scans), got %d", scanCalls.Load())
+	}
+	ent2, ok := r.nat.GetForEpoch(key, newEpoch)
+	if !ok || ent2.PolicyEpoch != newEpoch {
+		t.Fatalf("expected new NAT entry at epoch=%d, got ok=%v ent=%+v", newEpoch, ok, ent2)
+	}
+
+	// Ambiguous UDP during VPNTransitioning fails closed (dropped, no NAT entry)
+	r.UpdateTarget(RouteTarget{
+		PhyIfIndex:       5,
+		VPNTransitioning: true,
+	})
+	ambPkt := makeRawIPv4UDP([4]byte{198, 19, 0, 1}, [4]byte{9, 9, 9, 9}, 54999, 443, []byte{0xc0, 1, 2, 3})
+	r.ingestUTUNPacket(syscall.AF_INET, ambPkt)
+	ambKey := NATKey{
+		Src:     netip.MustParseAddrPort("198.19.0.1:54999"),
+		Initial: netip.MustParseAddrPort("9.9.9.9:443"),
+	}
+	if _, ok := r.nat.Get(ambKey); ok {
+		t.Fatal("expected ambiguous UDP dropped fail-closed during VPNTransitioning")
+	}
+}
+
+func TestBrowserResetNegativeLRUAndSYNRSTEviction(t *testing.T) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer pr.Close()
+
+	eng, _ := policy.NewEngine(nil, false)
+	r, err := NewRouter(pw, eng, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+	r.rawSendFn = func(uint32, []byte) error { return nil }
+	r.addResetTargetIP(netip.MustParseAddr("142.250.185.78"), 15*time.Second)
+	r.UpdateTarget(RouteTarget{
+		PhyIfIndex: 5,
+		PhyIP:      netip.MustParseAddr("192.168.1.5"),
+		VPNIfIndex: 12,
+		VPNIP:      netip.MustParseAddr("198.18.0.1"),
+	})
+
+	var scanCalls atomic.Int32
+	isChrome := atomic.Bool{}
+	r.scanSocketsFn = func() ([]darwin.SocketEndpoint, error) {
+		scanCalls.Add(1)
+		name := "language_server"
+		if isChrome.Load() {
+			name = "Google Chrome Helper"
+		}
+		return []darwin.SocketEndpoint{
+			{PID: 501, Proto: syscall.IPPROTO_TCP, LocalPort: 42001, RemotePort: 443, RemoteAddr: netip.MustParseAddr("142.250.185.78"), ProcName: name},
+		}, nil
+	}
+
+	vpnIP := [4]byte{198, 18, 0, 1}
+	dstIP := [4]byte{142, 250, 185, 78}
+
+	// Mid-stream packet with ACK clear (0x00) must NOT trigger browser-reset scan
+	noAck := makeRawIPv4TCP(vpnIP, dstIP, 42001, 443, 1, 0, 0x00, []byte("x"))
+	r.ingestUTUNPacket(syscall.AF_INET, noAck)
+	if scanCalls.Load() != 0 {
+		t.Fatalf("expected 0 scans when ACK flag clear, got %d", scanCalls.Load())
+	}
+
+	// Mid-stream ACK packet #1 -> scans once, caches negative result
+	ackPkt := makeRawIPv4TCP(vpnIP, dstIP, 42001, 443, 1, 2, 0x18, []byte("hi"))
+	r.ingestUTUNPacket(syscall.AF_INET, ackPkt)
+	if scanCalls.Load() != 1 {
+		t.Fatalf("expected 1 scan on first mid-stream ACK, got %d", scanCalls.Load())
+	}
+
+	// Mid-stream ACK packet #2 -> negative LRU hit, ZERO extra scans
+	r.ingestUTUNPacket(syscall.AF_INET, ackPkt)
+	if scanCalls.Load() != 1 {
+		t.Fatalf("expected negative LRU hit (still 1 scan), got %d", scanCalls.Load())
+	}
+
+	// Mandatory eviction on SYN -> subsequent ACK re-scans and resets Chrome!
+	isChrome.Store(true)
+	synPkt := makeRawIPv4TCP(vpnIP, dstIP, 42001, 443, 10, 0, 0x02, nil)
+	r.ingestUTUNPacket(syscall.AF_INET, synPkt)
+	r.removePendingTCPFlow(tcpFlowKey{
+		SrcIP: netip.AddrFrom4(vpnIP), SrcPort: 42001,
+		DstIP: netip.AddrFrom4(dstIP), DstPort: 443,
+	})
+	r.ingestUTUNPacket(syscall.AF_INET, ackPkt)
+	if scanCalls.Load() != 2 {
+		t.Fatalf("expected SYN to evict negative cache and re-scan (2 scans), got %d", scanCalls.Load())
+	}
+	_ = pr.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 128)
+	n, err := pr.Read(buf)
+	if err != nil || n != 44 || buf[4+33] != 0x04 {
+		t.Fatalf("expected surgical TCP RST after SYN eviction, got n=%d err=%v", n, err)
+	}
+
+	// Mandatory eviction on RST
+	isChrome.Store(false)
+	r.ingestUTUNPacket(syscall.AF_INET, ackPkt) // now cached negative again (scan #3)
+	if scanCalls.Load() != 3 {
+		t.Fatalf("expected scan #3, got %d", scanCalls.Load())
+	}
+	rstPkt := makeRawIPv4TCP(vpnIP, dstIP, 42001, 443, 10, 2, 0x04, nil)
+	r.ingestUTUNPacket(syscall.AF_INET, rstPkt)
+	r.ingestUTUNPacket(syscall.AF_INET, ackPkt)
+	if scanCalls.Load() != 4 {
+		t.Fatalf("expected RST to evict negative cache (scan #4), got %d", scanCalls.Load())
+	}
+
+	// BumpPolicyEpoch flushes negative cache
+	r.BumpPolicyEpoch()
+	r.ingestUTUNPacket(syscall.AF_INET, ackPkt)
+	if scanCalls.Load() != 5 {
+		t.Fatalf("expected BumpPolicyEpoch to flush negative cache (scan #5), got %d", scanCalls.Load())
+	}
+
+	// Verify LRU capacity bound
+	lru := newNegResetLRU(2)
+	k1 := flowEpochKey{proto: 6, srcPort: 1, epoch: 1}
+	k2 := flowEpochKey{proto: 6, srcPort: 2, epoch: 1}
+	k3 := flowEpochKey{proto: 6, srcPort: 3, epoch: 1}
+	lru.Add(k1)
+	lru.Add(k2)
+	_ = lru.Contains(k1) // promote k1
+	lru.Add(k3)          // must evict k2
+	if lru.Contains(k2) || !lru.Contains(k1) || !lru.Contains(k3) {
+		t.Fatalf("unexpected LRU eviction state: k1=%v k2=%v k3=%v", lru.Contains(k1), lru.Contains(k2), lru.Contains(k3))
+	}
+}
+
+func TestBufferPoisonFillNoAliasing(t *testing.T) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer pr.Close()
+
+	eng, _ := policy.NewEngine(nil, false)
+	pool, _ := dns.NewFakeIPPool(netip.MustParsePrefix("198.19.0.0/16"), 100)
+	fip, _ := pool.Allocate("poison.example")
+	r, err := NewRouter(pw, eng, pool, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	// 1. TCP packet into gVisor: poison caller buffer with 0xAA right after ingestUTUNPacket returns
+	f4 := fip.As4()
+	syn := makeRawIPv4TCP([4]byte{198, 19, 0, 1}, f4, 51234, 443, 1000, 0, 0x02, nil)
+	scratch := append([]byte(nil), syn...)
+	r.ingestUTUNPacket(syscall.AF_INET, scratch)
+	for i := range scratch {
+		scratch[i] = 0xAA
+	}
+	// Verify gVisor received an owned copy (not 0xAA) and replies with RST cleanly
+	_ = pr.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	r.wg.Add(1)
+	go r.gvisorWriteLoop()
+	out := make([]byte, 256)
+	n, rerr := pr.Read(out)
+	if rerr != nil || n < 4+20+20 {
+		t.Fatalf("expected valid gVisor reply despite 0xAA poison fill, got n=%d err=%v", n, rerr)
+	}
+	if out[4] == 0xAA {
+		t.Fatal("buffer aliasing detected: gVisor packet contained 0xAA poison byte")
+	}
+
+	// 2. UDP packet NATEntry LastOrigIP + PendingPkts must remain intact after 0xAA poison
+	udpPkt := makeRawIPv4UDP([4]byte{198, 19, 0, 1}, [4]byte{1, 2, 3, 4}, 51235, 443, []byte{0xc0, 0x00, 0x00, 0x01, 0x02, 0x03})
+	udpScratch := append([]byte(nil), udpPkt...)
+	r.ingestUTUNPacket(syscall.AF_INET, udpScratch)
+	origPrefix := append([]byte(nil), udpScratch[:28]...)
+	for i := range udpScratch {
+		udpScratch[i] = 0xAA
+	}
+	ent, ok := r.nat.Get(NATKey{
+		Src:     netip.MustParseAddrPort("198.19.0.1:51235"),
+		Initial: netip.MustParseAddrPort("1.2.3.4:443"),
+	})
+	if !ok {
+		t.Fatal("expected NATEntry for UDP QUIC packet")
+	}
+	ent.mu.Lock()
+	lastOrig := append([]byte(nil), ent.LastOrigIP...)
+	var pending0 []byte
+	if len(ent.PendingPkts) > 0 {
+		pending0 = append([]byte(nil), ent.PendingPkts[0]...)
+	}
+	ent.mu.Unlock()
+	if string(lastOrig) != string(origPrefix) {
+		t.Fatalf("NATEntry.LastOrigIP corrupted by 0xAA poison fill: %x", lastOrig)
+	}
+	if len(pending0) != 6 || pending0[0] != 0xc0 || pending0[5] != 0x03 {
+		t.Fatalf("NATEntry.PendingPkts corrupted by 0xAA poison fill: %x", pending0)
+	}
+}
+
+func TestPrepareDarwinRawIPv4PacketIntoAndImmutability(t *testing.T) {
+	orig := makeRawIPv4TCP([4]byte{192, 168, 1, 5}, [4]byte{188, 136, 159, 10}, 55000, 8880, 10, 20, 0x18, []byte("hello"))
+	binary.BigEndian.PutUint16(orig[6:8], 0x4000)
+	snap := append([]byte(nil), orig...)
+
+	scratch := make([]byte, 0, 128)
+	raw, dst4, err := PrepareDarwinRawIPv4PacketInto(scratch, orig)
+	if err != nil {
+		t.Fatalf("PrepareDarwinRawIPv4PacketInto: %v", err)
+	}
+	if string(orig) != string(snap) {
+		t.Fatal("PrepareDarwinRawIPv4PacketInto mutated caller pkt")
+	}
+	if dst4 != [4]byte{188, 136, 159, 10} {
+		t.Fatalf("unexpected dst4: %v", dst4)
+	}
+	if binary.NativeEndian.Uint16(raw[2:4]) != uint16(len(orig)) || binary.NativeEndian.Uint16(raw[6:8]) != 0x4000 {
+		t.Fatalf("unexpected native-endian ip_len/ip_off: len=%d off=0x%x", binary.NativeEndian.Uint16(raw[2:4]), binary.NativeEndian.Uint16(raw[6:8]))
+	}
+	if &raw[0] != &scratch[:1][0] {
+		t.Fatal("expected PrepareDarwinRawIPv4PacketInto to reuse caller scratch buffer")
+	}
+}
+
+func TestNoARecordLogDedupe(t *testing.T) {
+	logs := logbuf.New(50)
+	r, err := NewRouter(nil, nil, nil, nil, nil, nil, logs)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	now := time.Unix(1000, 0)
+	r.noALogLimiter.nowFn = func() time.Time { return now }
+
+	// Same host (case + trailing dot variants) should log only ONCE within 30m
+	r.logVPNDNSResolveError("vpn dns resolve failed", "Example.COM.", errVPNNoARecord)
+	r.logVPNDNSResolveError("vpn dns resolve failed", "example.com", errVPNNoARecord)
+	r.logVPNDNSResolveError("vpn udp dns resolve failed", "example.com.", errVPNNoARecord)
+	if n := len(logs.Tail(50)); n != 1 {
+		t.Fatalf("expected 1 deduped no-A-record warning, got %d", n)
+	}
+
+	// Real DNS errors must NOT be suppressed
+	r.logVPNDNSResolveError("vpn dns resolve failed", "example.com", context.DeadlineExceeded)
+	r.logVPNDNSResolveError("vpn dns resolve failed", "example.com", context.DeadlineExceeded)
+	if n := len(logs.Tail(50)); n != 3 {
+		t.Fatalf("expected real errors to stay visible (total 3), got %d", n)
+	}
+
+	// After 30m, host may log once again
+	now = now.Add(31 * time.Minute)
+	r.logVPNDNSResolveError("vpn dns resolve failed", "example.com", errVPNNoARecord)
+	if n := len(logs.Tail(50)); n != 4 {
+		t.Fatalf("expected no-A-record warning allowed after 30m (total 4), got %d", n)
+	}
+}

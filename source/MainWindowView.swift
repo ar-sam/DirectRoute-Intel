@@ -51,7 +51,7 @@ private struct SidebarView: View {
         VStack(alignment: .leading, spacing: 2) {
           Text("DirectRoute")
             .font(.system(size: 16, weight: .semibold))
-          Text("v1.0.1")
+          Text("v1.1.0")
             .font(.system(size: 11))
             .foregroundColor(.secondary)
         }
@@ -648,13 +648,10 @@ private struct VerdictRow: View {
 private struct DestinationsSectionView: View {
   @ObservedObject var store: Store
 
-  @State private var searchText = ""
-  @State private var selectedGroup = "ALL"
   @State private var newRuleTarget = ""
   @State private var newRuleAction: RuleAction = .direct
   @State private var newRuleGroup = "General"
   @State private var newRuleExactOnly = false
-  @State private var showPresets = true
   @State private var showImportExport = false
   @State private var showNewProfileAlert = false
   @State private var newProfileName = ""
@@ -666,8 +663,8 @@ private struct DestinationsSectionView: View {
 
   private var filteredRules: [RuleDTO] {
     store.activeProfile.rules.filter { rule in
-      let matchesGroup = selectedGroup == "ALL" || rule.group == selectedGroup
-      let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let matchesGroup = store.selectedRuleGroup == "ALL" || rule.group == store.selectedRuleGroup
+      let q = store.ruleSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       let matchesQuery = q.isEmpty || rule.target.lowercased().contains(q)
         || rule.group.lowercased().contains(q)
       return matchesGroup && matchesQuery
@@ -802,12 +799,12 @@ private struct DestinationsSectionView: View {
           Image(systemName: "magnifyingglass")
             .foregroundColor(.secondary)
             .font(.system(size: 12))
-          TextField(store.t("جست‌وجو در قوانین…", "Search rules…"), text: $searchText)
+          TextField(store.t("جست‌وجو در قوانین…", "Search rules…"), text: $store.ruleSearchText)
             .textFieldStyle(.plain)
             .font(.system(size: 12))
-          if !searchText.isEmpty {
+          if !store.ruleSearchText.isEmpty {
             Button {
-              searchText = ""
+              store.ruleSearchText = ""
             } label: {
               Image(systemName: "xmark.circle.fill")
                 .foregroundColor(.secondary)
@@ -824,9 +821,9 @@ private struct DestinationsSectionView: View {
         ScrollView(.horizontal, showsIndicators: false) {
           HStack(spacing: 6) {
             ForEach(availableGroups, id: \.self) { grp in
-              let active = selectedGroup == grp
+              let active = store.selectedRuleGroup == grp
               Button {
-                selectedGroup = grp
+                store.selectedRuleGroup = grp
               } label: {
                 Text(grp == "ALL" ? store.t("همه", "All") : L10n.groupLabel(grp, fa: store.fa))
                   .font(.system(size: 11, weight: active ? .semibold : .regular))
@@ -844,10 +841,10 @@ private struct DestinationsSectionView: View {
         Spacer()
 
         Button {
-          withAnimation(.easeInOut(duration: 0.15)) { showPresets.toggle() }
+          withAnimation(.easeInOut(duration: 0.15)) { store.showPresets.toggle() }
         } label: {
           HStack(spacing: 4) {
-            Image(systemName: showPresets ? "chevron.down" : (store.fa ? "chevron.left" : "chevron.right"))
+            Image(systemName: store.showPresets ? "chevron.down" : (store.fa ? "chevron.left" : "chevron.right"))
               .font(.system(size: 10))
             Text(store.t("بسته‌های آماده", "Preset Packs"))
               .font(.system(size: 12, weight: .medium))
@@ -857,7 +854,7 @@ private struct DestinationsSectionView: View {
       }
 
       // Preset Packs Strip
-      if showPresets {
+      if store.showPresets {
         ScrollView(.horizontal, showsIndicators: false) {
           HStack(spacing: 10) {
             ForEach(BuiltInPresets.packs) { pack in
@@ -1624,14 +1621,13 @@ private struct HelperPathCard: View {
 private struct DiagnosticsSectionView: View {
   @ObservedObject var store: Store
 
-  @State private var levelFilter = "ALL"
   @State private var showUninstallConfirm = false
   @State private var removeUserData = false
   @State private var copiedLogsNotice = false
 
   private var filteredLogs: [DaemonLogEntry] {
-    guard levelFilter != "ALL" else { return store.logs }
-    return store.logs.filter { $0.level.uppercased() == levelFilter }
+    guard store.logLevelFilter != "ALL" else { return store.logs }
+    return store.logs.filter { $0.level.uppercased() == store.logLevelFilter }
   }
 
   var body: some View {
@@ -1689,7 +1685,7 @@ private struct DiagnosticsSectionView: View {
         Text(store.t("گزارش‌های زنده", "Live Logs"))
           .font(.system(size: 14, weight: .semibold))
 
-        Picker("", selection: $levelFilter) {
+        Picker("", selection: $store.logLevelFilter) {
           Text(store.t("همه", "All")).tag("ALL")
           Text("INFO").tag("INFO")
           Text("WARN").tag("WARN")

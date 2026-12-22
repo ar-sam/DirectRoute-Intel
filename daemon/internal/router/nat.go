@@ -11,9 +11,21 @@ import (
 )
 
 const (
-	MaxUDPNATFlows   = 2048
-	UDPIdleTimeout   = 30 * time.Second
-	QUICIdleTimeout  = 120 * time.Second
+	MaxUDPNATFlows    = 2048
+	DNSUDPIdleTimeout = 10 * time.Second
+	UDPIdleTimeout    = 30 * time.Second
+	QUICIdleTimeout   = 120 * time.Second
+)
+
+// OwnerClass records the classified owner of a NAT flow so established packets
+// do not re-query proc_pidfdinfo.
+type OwnerClass uint8
+
+const (
+	OwnerUnknown OwnerClass = iota
+	OwnerVPN
+	OwnerNonVPN
+	OwnerBrowser
 )
 
 type NATKey struct {
@@ -22,25 +34,34 @@ type NATKey struct {
 }
 
 type NATEntry struct {
-	Key         NATKey
-	Action      policy.Action
-	TargetHost  string
-	TargetIP    netip.AddrPort
-	FakeIP      netip.Addr
-	IsQUIC      bool
-	VPNOwned    bool
-	LastOrigIP  []byte
-	CreatedAt   time.Time
-	LastActive  time.Time
-	Conn        net.PacketConn
-	SOCKS5UDP   *SOCKS5UDPConn
-	QUICAcc     *sni.QUICInitialAccumulator
-	PendingPkts [][]byte
-	Decided     bool
-	mu          sync.Mutex
+	Key            NATKey
+	Action         policy.Action
+	TargetHost     string
+	TargetIP       netip.AddrPort
+	FakeIP         netip.Addr
+	IsQUIC         bool
+	VPNOwned       bool
+	OwnerClass     OwnerClass
+	OwnerPID       int
+	OwnerStartSec  uint64
+	OwnerStartUsec uint64
+	PolicyEpoch    uint64
+	LastOrigIP     []byte
+	CreatedAt      time.Time
+	LastActive     time.Time
+	Conn           net.PacketConn
+	SOCKS5UDP      *SOCKS5UDPConn
+	QUICAcc        *sni.QUICInitialAccumulator
+	PendingPkts    [][]byte
+	Decided        bool
+	Dialing        bool
+	mu             sync.Mutex
 }
 
 func (e *NATEntry) IdleTTL() time.Duration {
+	if e.Key.Initial.Port() == 53 {
+		return DNSUDPIdleTimeout
+	}
 	if e.IsQUIC {
 		return QUICIdleTimeout
 	}
@@ -73,6 +94,8 @@ type NATTable struct {
 	maxSlots  int
 	entries   map[NATKey]*NATEntry
 	onRelease func(netip.Addr)
+	onEvict   func(*NATEntry)
+	wakeC     chan struct{}
 	nowFn     func() time.Time
 }
 
@@ -84,7 +107,23 @@ func NewNATTable(maxSlots int, onRelease func(netip.Addr)) *NATTable {
 		maxSlots:  maxSlots,
 		entries:   make(map[NATKey]*NATEntry),
 		onRelease: onRelease,
+		wakeC:     make(chan struct{}, 1),
 		nowFn:     time.Now,
+	}
+}
+
+// WakeC signals when an entry is inserted so the janitor ticker can sleep while empty.
+func (t *NATTable) WakeC() <-chan struct{} {
+	return t.wakeC
+}
+
+func (t *NATTable) notifyWake() {
+	if t.wakeC == nil {
+		return
+	}
+	select {
+	case t.wakeC <- struct{}{}:
+	default:
 	}
 }
 
@@ -99,6 +138,59 @@ func (t *NATTable) Get(key NATKey) (*NATEntry, bool) {
 	}
 	t.mu.Unlock()
 	return ent, ok
+}
+
+// GetForEpoch returns an entry only if its PolicyEpoch matches epoch; mismatched
+// entries are evicted immediately so stale policy decisions are never reused.
+func (t *NATTable) GetForEpoch(key NATKey, epoch uint64) (*NATEntry, bool) {
+	now := t.nowFn()
+	var stale *NATEntry
+	t.mu.Lock()
+	ent, ok := t.entries[key]
+	if ok {
+		ent.mu.Lock()
+		if ent.PolicyEpoch != epoch {
+			ent.mu.Unlock()
+			delete(t.entries, key)
+			stale = ent
+			ent = nil
+			ok = false
+		} else {
+			ent.LastActive = now
+			ent.mu.Unlock()
+		}
+	}
+	t.mu.Unlock()
+	if stale != nil {
+		stale.Close(t.onRelease)
+		if t.onEvict != nil {
+			t.onEvict(stale)
+		}
+	}
+	return ent, ok
+}
+
+// EvictOtherEpoch removes and closes all NAT entries whose PolicyEpoch != epoch.
+func (t *NATTable) EvictOtherEpoch(epoch uint64) int {
+	var stale []*NATEntry
+	t.mu.Lock()
+	for k, cand := range t.entries {
+		cand.mu.Lock()
+		mismatch := cand.PolicyEpoch != epoch
+		cand.mu.Unlock()
+		if mismatch {
+			delete(t.entries, k)
+			stale = append(stale, cand)
+		}
+	}
+	t.mu.Unlock()
+	for _, e := range stale {
+		e.Close(t.onRelease)
+		if t.onEvict != nil {
+			t.onEvict(e)
+		}
+	}
+	return len(stale)
 }
 
 func (t *NATTable) Insert(ent *NATEntry) bool {
@@ -149,11 +241,18 @@ func (t *NATTable) Insert(ent *NATEntry) bool {
 	ent.CreatedAt = now
 	ent.LastActive = now
 	ent.mu.Unlock()
+	wasEmpty := len(t.entries) == 0
 	t.entries[ent.Key] = ent
 	t.mu.Unlock()
 
+	if wasEmpty {
+		t.notifyWake()
+	}
 	for _, e := range evicted {
 		e.Close(t.onRelease)
+		if t.onEvict != nil {
+			t.onEvict(e)
+		}
 	}
 	return true
 }
@@ -174,6 +273,9 @@ func (t *NATTable) EvictExpired() int {
 	t.mu.Unlock()
 	for _, e := range expired {
 		e.Close(t.onRelease)
+		if t.onEvict != nil {
+			t.onEvict(e)
+		}
 	}
 	return len(expired)
 }
@@ -187,6 +289,9 @@ func (t *NATTable) Delete(key NATKey) {
 	t.mu.Unlock()
 	if ok {
 		ent.Close(t.onRelease)
+		if t.onEvict != nil {
+			t.onEvict(ent)
+		}
 	}
 }
 

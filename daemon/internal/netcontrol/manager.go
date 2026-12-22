@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -14,36 +15,77 @@ import (
 )
 
 const (
-	defaultSettleQuietWindow = 500 * time.Millisecond
-	defaultSettleMaxWait     = 3 * time.Second
+	defaultSettleQuietWindow    = 500 * time.Millisecond
+	defaultSettleMaxWait        = 3 * time.Second
+	defaultEventDebounce        = 150 * time.Millisecond
+	defaultTUNRecheckDelay      = 2 * time.Second
+	defaultPFSweepActiveInterval = 60 * time.Second
+	defaultPFSweepUIInterval    = 30 * time.Second
+	defaultProxyWaitingFast     = 2 * time.Second
+	defaultProxyWaitingSlow     = 5 * time.Second
+	defaultProxyWaitingFastDur  = 60 * time.Second
+	defaultProxyActiveInterval  = 4 * time.Second
+	defaultPIDSweepInterval     = 60 * time.Second
+)
+
+type pollMode uint8
+
+const (
+	modeStandby pollMode = iota
+	modeWaitingForVPN
+	modeActiveTUN
+	modeActiveProxy
 )
 
 type StateMachine struct {
-	reconcileMu   sync.Mutex // serializes all state transitions (Enable/Disable/Power/Reconcile)
-	mu            sync.RWMutex
-	state         ipc.DaemonState
-	enabled       bool
-	quiesced      bool
-	lastError     string
-	snap          Snapshot
-	routes        *RouteManager
-	pf            *PFCoordinator
-	logs          *logbuf.Buffer
-	utunName      string
-	fakeIPRange   string
-	pfActive      bool
-	amnAnchor     bool
-	pfInstalled   bool
-	onArm         func(Snapshot) error
-	onDisarm      func()
+	reconcileMu       sync.Mutex // serializes all state transitions (Enable/Disable/Power/Reconcile)
+	mu                sync.RWMutex
+	state             ipc.DaemonState
+	enabled           bool
+	quiesced          bool
+	uiActive          bool
+	waitingSince      time.Time
+	lastError         string
+	snap              Snapshot
+	routes            *RouteManager
+	pf                *PFCoordinator
+	logs              *logbuf.Buffer
+	utunName          string
+	fakeIPRange       string
+	pfActive          bool
+	amnAnchor         bool
+	pfInstalled       bool
+	onArm             func(Snapshot) error
+	onDisarm          func()
+	onStatusChange    func()
+	onPolicyEpochBump func(reason string)
+	policyEpoch       atomic.Uint64
+
 	discoverFn    func(ownUTUN string, pfActive bool, amnAnchor bool) Snapshot
-	routeSockFD   int
-	stopWatch     chan struct{}
-	watchStopped  chan struct{}
-	injectEventCh chan watchSignal
-	settleQuiet   time.Duration
-	settleMax     time.Duration
-	lastSelfDNSAt time.Time
+	discoverOptFn func(ownUTUN string, pfActive bool, amnAnchor bool, opts DiscoverOptions) Snapshot
+	proxyScanFn   func([]uint16) (uint16, int, string, []netip.Addr, error)
+	listProcsFn   func() ([]darwin.ProcessInfo, error)
+	nowFn         func() time.Time
+
+	routeSockFD      int
+	stopWatch        chan struct{}
+	watchStopped     chan struct{}
+	injectEventCh    chan watchSignal
+	modeChangeCh     chan struct{}
+	pidExitCh        chan int
+	procWatcher      *darwin.ProcWatcher
+	settleQuiet      time.Duration
+	settleMax        time.Duration
+	eventDebounce    time.Duration
+	tunRecheckDelay  time.Duration
+	pfSweepActive    time.Duration
+	pfSweepUI        time.Duration
+	proxyWaitFast    time.Duration
+	proxyWaitSlow    time.Duration
+	proxyWaitFastDur time.Duration
+	proxyActiveInt   time.Duration
+	pidSweepInt      time.Duration
+	lastSelfDNSAt    time.Time
 }
 
 type watchSignal struct {
@@ -51,24 +93,188 @@ type watchSignal struct {
 }
 
 func NewStateMachine(routes *RouteManager, pf *PFCoordinator, logs *logbuf.Buffer, onArm func(Snapshot) error, onDisarm func()) *StateMachine {
-	return &StateMachine{
-		state:         ipc.StateStandby,
-		routes:        routes,
-		pf:            pf,
-		logs:          logs,
-		onArm:         onArm,
-		onDisarm:      onDisarm,
-		discoverFn:    Discover,
-		routeSockFD:   -1,
-		injectEventCh: make(chan watchSignal, 32),
-		settleQuiet:   defaultSettleQuietWindow,
-		settleMax:     defaultSettleMaxWait,
+	sm := &StateMachine{
+		state:            ipc.StateStandby,
+		routes:           routes,
+		pf:               pf,
+		logs:             logs,
+		onArm:            onArm,
+		onDisarm:         onDisarm,
+		proxyScanFn:      darwin.DiscoverProxyListenersAndPeers,
+		listProcsFn:      darwin.ListProcesses,
+		nowFn:            time.Now,
+		routeSockFD:      -1,
+		injectEventCh:    make(chan watchSignal, 32),
+		modeChangeCh:     make(chan struct{}, 8),
+		pidExitCh:        make(chan int, 32),
+		settleQuiet:      defaultSettleQuietWindow,
+		settleMax:        defaultSettleMaxWait,
+		eventDebounce:    defaultEventDebounce,
+		tunRecheckDelay:  defaultTUNRecheckDelay,
+		pfSweepActive:    defaultPFSweepActiveInterval,
+		pfSweepUI:        defaultPFSweepUIInterval,
+		proxyWaitFast:    defaultProxyWaitingFast,
+		proxyWaitSlow:    defaultProxyWaitingSlow,
+		proxyWaitFastDur: defaultProxyWaitingFastDur,
+		proxyActiveInt:   defaultProxyActiveInterval,
+		pidSweepInt:      defaultPIDSweepInterval,
 	}
+	if pf != nil {
+		pf.SetOnStatusChange(sm.handlePFStatusChange)
+	}
+	return sm
+}
+
+func (sm *StateMachine) now() time.Time {
+	if sm.nowFn != nil {
+		return sm.nowFn()
+	}
+	return time.Now()
+}
+
+// SetOnStatusChange registers a callback invoked outside locks whenever daemon
+// state, VPN info, PF state, or lastError changes (used by IPC push streams).
+func (sm *StateMachine) SetOnStatusChange(fn func()) {
+	sm.mu.Lock()
+	sm.onStatusChange = fn
+	sm.mu.Unlock()
+}
+
+// SetOnPolicyEpochBump registers a callback invoked outside locks whenever policyEpoch
+// advances (VPN change, arm, disarm, PID exit, Enable, Disable).
+func (sm *StateMachine) SetOnPolicyEpochBump(fn func(reason string)) {
+	sm.mu.Lock()
+	sm.onPolicyEpochBump = fn
+	sm.mu.Unlock()
+}
+
+// PolicyEpoch returns the monotonic epoch counter incremented on every policy/VPN/PID transition.
+func (sm *StateMachine) PolicyEpoch() uint64 {
+	return sm.policyEpoch.Load()
+}
+
+func (sm *StateMachine) bumpPolicyEpoch(reason string) {
+	sm.policyEpoch.Add(1)
+	sm.mu.RLock()
+	cb := sm.onPolicyEpochBump
+	sm.mu.RUnlock()
+	if cb != nil {
+		cb(reason)
+	}
+}
+
+func (sm *StateMachine) notifyStatusChange() {
+	sm.mu.RLock()
+	cb := sm.onStatusChange
+	sm.mu.RUnlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+func (sm *StateMachine) signalModeChange() {
+	select {
+	case sm.modeChangeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (sm *StateMachine) handlePFStatusChange(pfActive bool, amnPresent bool, anchorInstalled bool) {
+	sm.mu.Lock()
+	changed := sm.pfActive != pfActive || sm.amnAnchor != amnPresent || sm.pfInstalled != anchorInstalled
+	sm.pfActive = pfActive
+	sm.amnAnchor = amnPresent
+	sm.pfInstalled = anchorInstalled
+	if sm.snap.ActiveVPN.Kind != ipc.VPNKindNone {
+		sm.snap.ActiveVPN.KillSwitchActive = pfActive && amnPresent
+	}
+	sm.mu.Unlock()
+	if changed {
+		sm.signalModeChange()
+		sm.notifyStatusChange()
+	}
+}
+
+// SetUIActive updates whether a UI client window/popover is actively open.
+// In Active TUN mode this adjusts the PF sweep interval (30s open vs 60s hidden when PF is on).
+func (sm *StateMachine) SetUIActive(active bool) {
+	sm.mu.Lock()
+	changed := sm.uiActive != active
+	sm.uiActive = active
+	sm.mu.Unlock()
+	if changed {
+		sm.signalModeChange()
+	}
+}
+
+// ResetEPERMBackoff clears PFCoordinator's HandleDirectEPERM backoff.
+func (sm *StateMachine) ResetEPERMBackoff() {
+	if sm.pf != nil {
+		sm.pf.ResetEPERMBackoff()
+	}
+}
+
+// PFSnapshot returns cached PF state without executing pfctl.
+func (sm *StateMachine) PFSnapshot() (pfActive bool, amnAnchor bool, pfInstalled bool) {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.pfActive, sm.amnAnchor, sm.pfInstalled
+}
+
+// AmnAnchorActive returns the cached AmneziaVPN anchor presence bit.
+func (sm *StateMachine) AmnAnchorActive() bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.amnAnchor
+}
+
+// NotifyPIDExit notifies the state machine that a tracked VPN PID exited/exec'd/forked
+// (fed by darwin.ProcWatcher EVFILT_PROC). It bumps policyEpoch immediately and schedules
+// a debounced reconciliation.
+func (sm *StateMachine) NotifyPIDExit(pid int) {
+	sm.ResetEPERMBackoff()
+	sm.bumpPolicyEpoch("pid_exit")
+	select {
+	case sm.pidExitCh <- pid:
+	default:
+	}
+}
+
+// RefreshOnDemand performs a single explicit pf.Refresh + Discover update without
+// installing capture routes when disabled (safe for Standby UI open / manual refresh).
+func (sm *StateMachine) RefreshOnDemand(ctx context.Context) {
+	sm.reconcileMu.Lock()
+	defer sm.reconcileMu.Unlock()
+
+	sm.mu.RLock()
+	enabled := sm.enabled
+	quiesced := sm.quiesced
+	utun := sm.utunName
+	prevState := sm.state
+	prevSnap := sm.snap
+	sm.mu.RUnlock()
+
+	pfActive, amnAnchor, pfInstalled := sm.pf.Refresh(ctx)
+	snap := sm.discoverOpts(utun, pfActive, amnAnchor, DiscoverOptions{SkipProxyScan: !enabled})
+	if !enabled || quiesced {
+		sm.mu.Lock()
+		changed := sm.pfActive != pfActive || sm.amnAnchor != amnAnchor || sm.pfInstalled != pfInstalled || snapshotStatusChanged(sm.snap, snap)
+		sm.snap = snap
+		sm.pfActive = pfActive
+		sm.amnAnchor = amnAnchor
+		sm.pfInstalled = pfInstalled
+		sm.mu.Unlock()
+		if changed {
+			sm.notifyStatusChange()
+		}
+		return
+	}
+	sm.applyReconcileLocked(ctx, pfActive, amnAnchor, pfInstalled, snap, prevState, prevSnap)
 }
 
 func (sm *StateMachine) MarkSelfDNSMutation() {
 	sm.mu.Lock()
-	sm.lastSelfDNSAt = time.Now()
+	sm.lastSelfDNSAt = sm.now()
 	sm.mu.Unlock()
 }
 
@@ -76,14 +282,21 @@ func (sm *StateMachine) recentlySelfDNS(within time.Duration) bool {
 	sm.mu.RLock()
 	t := sm.lastSelfDNSAt
 	sm.mu.RUnlock()
-	return !t.IsZero() && time.Since(t) < within
+	return !t.IsZero() && sm.now().Sub(t) < within
 }
 
 func (sm *StateMachine) discover(ownUTUN string, pfActive bool, amnAnchor bool) Snapshot {
+	return sm.discoverOpts(ownUTUN, pfActive, amnAnchor, DiscoverOptions{})
+}
+
+func (sm *StateMachine) discoverOpts(ownUTUN string, pfActive bool, amnAnchor bool, opts DiscoverOptions) Snapshot {
 	if sm.discoverFn != nil {
 		return sm.discoverFn(ownUTUN, pfActive, amnAnchor)
 	}
-	return Discover(ownUTUN, pfActive, amnAnchor)
+	if sm.discoverOptFn != nil {
+		return sm.discoverOptFn(ownUTUN, pfActive, amnAnchor, opts)
+	}
+	return DiscoverWithOptions(ownUTUN, pfActive, amnAnchor, opts)
 }
 
 func (sm *StateMachine) SetUTUNInfo(utunName, fakeIPRange string) {
@@ -91,6 +304,15 @@ func (sm *StateMachine) SetUTUNInfo(utunName, fakeIPRange string) {
 	sm.utunName = utunName
 	sm.fakeIPRange = fakeIPRange
 	sm.mu.Unlock()
+}
+
+func (sm *StateMachine) updateWatchedPIDs(pids []int) {
+	sm.mu.RLock()
+	pw := sm.procWatcher
+	sm.mu.RUnlock()
+	if pw != nil {
+		pw.WatchPIDs(pids)
+	}
 }
 
 func (sm *StateMachine) StartWatcher(ctx context.Context) {
@@ -113,11 +335,16 @@ func (sm *StateMachine) StopWatcher() {
 	ch := sm.stopWatch
 	done := sm.watchStopped
 	fd := sm.routeSockFD
+	pw := sm.procWatcher
 	sm.stopWatch = nil
 	sm.watchStopped = nil
 	sm.routeSockFD = -1
+	sm.procWatcher = nil
 	sm.mu.Unlock()
 
+	if pw != nil {
+		pw.Stop()
+	}
 	if ch != nil {
 		close(ch)
 	}
@@ -127,6 +354,51 @@ func (sm *StateMachine) StopWatcher() {
 	if done != nil {
 		<-done
 	}
+}
+
+func (sm *StateMachine) pollState() (mode pollMode, pfActive bool, uiActive bool, waitingSince time.Time) {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	if !sm.enabled || sm.quiesced {
+		return modeStandby, sm.pfActive, sm.uiActive, sm.waitingSince
+	}
+	if sm.snap.ActiveVPN.Kind == ipc.VPNKindNone {
+		return modeWaitingForVPN, sm.pfActive, sm.uiActive, sm.waitingSince
+	}
+	if sm.snap.ActiveVPN.Interface != nil && *sm.snap.ActiveVPN.Interface != "" {
+		return modeActiveTUN, sm.pfActive, sm.uiActive, sm.waitingSince
+	}
+	return modeActiveProxy, sm.pfActive, sm.uiActive, sm.waitingSince
+}
+
+func stopTimer(t **time.Timer) {
+	if *t != nil {
+		if !(*t).Stop() {
+			select {
+			case <-(*t).C:
+			default:
+			}
+		}
+		*t = nil
+	}
+}
+
+func resetTimer(t **time.Timer, d time.Duration) <-chan time.Time {
+	if d <= 0 {
+		d = time.Millisecond
+	}
+	if *t != nil {
+		if !(*t).Stop() {
+			select {
+			case <-(*t).C:
+			default:
+			}
+		}
+		(*t).Reset(d)
+	} else {
+		*t = time.NewTimer(d)
+	}
+	return (*t).C
 }
 
 func (sm *StateMachine) watchLoop(ctx context.Context, stopCh chan struct{}, doneCh chan struct{}) {
@@ -169,74 +441,233 @@ func (sm *StateMachine) watchLoop(ctx context.Context, stopCh chan struct{}, don
 		defer netMon.Stop()
 	}
 
-	ticker := time.NewTicker(4 * time.Second)
-	defer ticker.Stop()
+	if pw, perr := darwin.NewProcWatcher(func(pid int, _ uint32) {
+		sm.NotifyPIDExit(pid)
+	}); perr == nil {
+		sm.mu.Lock()
+		sm.procWatcher = pw
+		curPIDs := append([]int(nil), sm.snap.VPNPIDs...)
+		sm.mu.Unlock()
+		if len(curPIDs) > 0 {
+			pw.WatchPIDs(curPIDs)
+		}
+		pw.Start()
+		defer func() {
+			sm.mu.Lock()
+			if sm.procWatcher == pw {
+				sm.procWatcher = nil
+			}
+			sm.mu.Unlock()
+			pw.Stop()
+		}()
+	}
 
 	sm.mu.RLock()
 	quietDur := sm.settleQuiet
 	maxDur := sm.settleMax
+	debounceDur := sm.eventDebounce
+	tunRecheckDur := sm.tunRecheckDelay
+	pfSweepActiveDur := sm.pfSweepActive
+	pfSweepUIDur := sm.pfSweepUI
+	proxyWaitFastDur := sm.proxyWaitFast
+	proxyWaitSlowDur := sm.proxyWaitSlow
+	proxyWaitCutoff := sm.proxyWaitFastDur
+	proxyActiveDur := sm.proxyActiveInt
+	pidSweepDur := sm.pidSweepInt
 	sm.mu.RUnlock()
+
 	if quietDur <= 0 {
 		quietDur = defaultSettleQuietWindow
 	}
 	if maxDur <= 0 {
 		maxDur = defaultSettleMaxWait
 	}
+	if debounceDur <= 0 {
+		debounceDur = defaultEventDebounce
+	}
+	if tunRecheckDur <= 0 {
+		tunRecheckDur = defaultTUNRecheckDelay
+	}
+	if pfSweepActiveDur <= 0 {
+		pfSweepActiveDur = defaultPFSweepActiveInterval
+	}
+	if pfSweepUIDur <= 0 {
+		pfSweepUIDur = defaultPFSweepUIInterval
+	}
+	if proxyWaitFastDur <= 0 {
+		proxyWaitFastDur = defaultProxyWaitingFast
+	}
+	if proxyWaitSlowDur <= 0 {
+		proxyWaitSlowDur = defaultProxyWaitingSlow
+	}
+	if proxyWaitCutoff <= 0 {
+		proxyWaitCutoff = defaultProxyWaitingFastDur
+	}
+	if proxyActiveDur <= 0 {
+		proxyActiveDur = defaultProxyActiveInterval
+	}
+	if pidSweepDur <= 0 {
+		pidSweepDur = defaultPIDSweepInterval
+	}
 
-	var settleTimer *time.Timer
-	var settleC <-chan time.Time
-	var maxTimer *time.Timer
-	var maxC <-chan time.Time
+	var (
+		debounceTimer  *time.Timer
+		debounceC      <-chan time.Time
+		pendingEvent   bool
+		pendingAllSC   = true
+		pendingSC      bool
+		pendingRoute   bool
+		pendingPIDExit bool
+
+		settleTimer *time.Timer
+		settleC     <-chan time.Time
+		maxTimer    *time.Timer
+		maxC        <-chan time.Time
+
+		tunRecheckTimer *time.Timer
+		tunRecheckC     <-chan time.Time
+		pfSweepTimer    *time.Timer
+		pfSweepC        <-chan time.Time
+		proxyScanTimer  *time.Timer
+		proxyScanC      <-chan time.Time
+		pidSweepTimer   *time.Timer
+		pidSweepC       <-chan time.Time
+
+		lastMode     = modeStandby
+		lastPFSweep  time.Duration
+		lastProxyInt time.Duration
+	)
 
 	clearSettle := func() {
-		if settleTimer != nil {
-			settleTimer.Stop()
-			settleTimer = nil
-			settleC = nil
-		}
-		if maxTimer != nil {
-			maxTimer.Stop()
-			maxTimer = nil
-			maxC = nil
-		}
+		stopTimer(&settleTimer)
+		settleC = nil
+		stopTimer(&maxTimer)
+		maxC = nil
 	}
-	defer clearSettle()
+	defer func() {
+		stopTimer(&debounceTimer)
+		clearSettle()
+		stopTimer(&tunRecheckTimer)
+		stopTimer(&pfSweepTimer)
+		stopTimer(&proxyScanTimer)
+		stopTimer(&pidSweepTimer)
+	}()
 
 	scheduleSettle := func() {
-		if settleTimer != nil {
-			if !settleTimer.Stop() {
-				select {
-				case <-settleTimer.C:
-				default:
-				}
-			}
-			settleTimer.Reset(quietDur)
-		} else {
-			settleTimer = time.NewTimer(quietDur)
-		}
-		settleC = settleTimer.C
+		settleC = resetTimer(&settleTimer, quietDur)
 		if maxTimer == nil {
-			maxTimer = time.NewTimer(maxDur)
-			maxC = maxTimer.C
+			maxC = resetTimer(&maxTimer, maxDur)
 		}
 	}
 
-	processSignal := func(fromSC bool) {
-		recentlySelf := false
-		if fromSC {
-			recentlySelf = sm.recentlySelfDNS(1500 * time.Millisecond)
+	syncModeTimers := func() {
+		mode, pfOn, uiOn, waitSince := sm.pollState()
+
+		if mode != lastMode {
+			// Entering Active TUN schedules one-shot +2s PF anchor re-check (AmneziaVPN load race).
+			if mode == modeActiveTUN {
+				tunRecheckC = resetTimer(&tunRecheckTimer, tunRecheckDur)
+			} else {
+				stopTimer(&tunRecheckTimer)
+				tunRecheckC = nil
+			}
+			// Reset mode-specific periodic timers so they re-arm immediately with new intervals.
+			stopTimer(&pfSweepTimer)
+			pfSweepC = nil
+			lastPFSweep = 0
+			stopTimer(&proxyScanTimer)
+			proxyScanC = nil
+			lastProxyInt = 0
+			stopTimer(&pidSweepTimer)
+			pidSweepC = nil
+			if mode == modeStandby {
+				stopTimer(&debounceTimer)
+				debounceC = nil
+				pendingEvent = false
+				clearSettle()
+			}
+			lastMode = mode
+		}
+
+		// PF periodic sweep policy: ONLY in Active TUN when pfActive (60s) or uiActive (30s).
+		var wantPFSweep time.Duration
+		if mode == modeActiveTUN {
+			if uiOn {
+				wantPFSweep = pfSweepUIDur
+			} else if pfOn {
+				wantPFSweep = pfSweepActiveDur
+			}
+		}
+		if wantPFSweep != lastPFSweep {
+			if wantPFSweep > 0 {
+				pfSweepC = resetTimer(&pfSweepTimer, wantPFSweep)
+			} else {
+				stopTimer(&pfSweepTimer)
+				pfSweepC = nil
+			}
+			lastPFSweep = wantPFSweep
+		}
+
+		// Proxy scan policy: 0 Hz in Standby and Active TUN; 2s->5s in WaitingForVPN; 4s in Active Proxy.
+		var wantProxy time.Duration
+		switch mode {
+		case modeWaitingForVPN:
+			if !waitSince.IsZero() && sm.now().Sub(waitSince) >= proxyWaitCutoff {
+				wantProxy = proxyWaitSlowDur
+			} else {
+				wantProxy = proxyWaitFastDur
+			}
+		case modeActiveProxy:
+			wantProxy = proxyActiveDur
+		}
+		if wantProxy != lastProxyInt {
+			if wantProxy > 0 {
+				proxyScanC = resetTimer(&proxyScanTimer, wantProxy)
+			} else {
+				stopTimer(&proxyScanTimer)
+				proxyScanC = nil
+			}
+			lastProxyInt = wantProxy
+		}
+
+		// Safety PID reconciliation sweep: 60s in Active TUN (single-pass listProcs, zero pfctl).
+		if mode == modeActiveTUN {
+			if pidSweepTimer == nil {
+				pidSweepC = resetTimer(&pidSweepTimer, pidSweepDur)
+			}
 		} else {
-			recentlySelf = sm.routes.RecentlyMutated(500 * time.Millisecond)
-		}
-
-		needSettle, refreshNow := sm.handleTransitionEvent(ctx, fromSC, recentlySelf)
-		if refreshNow {
-			sm.Reconcile(ctx)
-		}
-		if needSettle {
-			scheduleSettle()
+			stopTimer(&pidSweepTimer)
+			pidSweepC = nil
 		}
 	}
+
+	queueEvent := func(fromSC bool, isRoute bool, isPIDExit bool) {
+		mode, _, _, _ := sm.pollState()
+		if mode == modeStandby {
+			return
+		}
+		if isRoute {
+			sm.ResetEPERMBackoff()
+			pendingRoute = true
+		}
+		if fromSC {
+			pendingSC = true
+		}
+		if isPIDExit {
+			pendingPIDExit = true
+		}
+		if !pendingEvent {
+			pendingEvent = true
+			pendingAllSC = fromSC
+		} else if !fromSC {
+			pendingAllSC = false
+		}
+		if debounceTimer == nil {
+			debounceC = resetTimer(&debounceTimer, debounceDur)
+		}
+	}
+
+	syncModeTimers()
 
 	for {
 		select {
@@ -244,24 +675,102 @@ func (sm *StateMachine) watchLoop(ctx context.Context, stopCh chan struct{}, don
 			return
 		case <-ctx.Done():
 			return
+		case <-sm.modeChangeCh:
+			drainChan(sm.modeChangeCh)
+			syncModeTimers()
 		case <-routeEvCh:
 			drainChan(routeEvCh)
-			processSignal(false)
+			queueEvent(false, true, false)
 		case <-netEvCh:
 			drainChan(netEvCh)
-			processSignal(true)
+			queueEvent(true, false, false)
+		case <-sm.pidExitCh:
+			drainIntChan(sm.pidExitCh)
+			queueEvent(false, false, true)
 		case sig := <-sm.injectEventCh:
-			processSignal(sig.fromSCDynamicStore)
+			queueEvent(sig.fromSCDynamicStore, !sig.fromSCDynamicStore, false)
+		case <-debounceC:
+			stopTimer(&debounceTimer)
+			debounceC = nil
+			if !pendingEvent {
+				continue
+			}
+			isRoute := pendingRoute
+			hasSC := pendingSC
+			isPIDExit := pendingPIDExit
+			fromSC := pendingAllSC && !isRoute && !isPIDExit
+			pendingEvent = false
+			pendingAllSC = true
+			pendingSC = false
+			pendingRoute = false
+			pendingPIDExit = false
+
+			recentlySelf := false
+			if isPIDExit {
+				recentlySelf = false
+			} else if hasSC && !sm.recentlySelfDNS(1500*time.Millisecond) {
+				// Genuine non-self SCDynamicStore event (e.g. VPN node switch) must not be
+				// masked by a concurrent AF_ROUTE self-mutation echo in the same debounce window.
+				recentlySelf = false
+			} else if isRoute {
+				recentlySelf = sm.routes.RecentlyMutated(500 * time.Millisecond)
+			} else if fromSC {
+				recentlySelf = sm.recentlySelfDNS(1500 * time.Millisecond)
+			}
+
+			needSettle, _ := sm.handleTransitionEvent(ctx, fromSC, recentlySelf)
+			if needSettle {
+				scheduleSettle()
+			}
+			syncModeTimers()
 		case <-settleC:
 			clearSettle()
 			sm.Reconcile(ctx)
+			syncModeTimers()
 		case <-maxC:
 			clearSettle()
 			sm.Reconcile(ctx)
-		case <-ticker.C:
-			if settleTimer == nil {
-				sm.Reconcile(ctx)
+			syncModeTimers()
+		case <-tunRecheckC:
+			stopTimer(&tunRecheckTimer)
+			tunRecheckC = nil
+			if mode, _, _, _ := sm.pollState(); mode == modeActiveTUN {
+				sm.refreshPFAndAnchor(ctx)
 			}
+			syncModeTimers()
+		case <-pfSweepC:
+			stopTimer(&pfSweepTimer)
+			pfSweepC = nil
+			lastPFSweep = 0
+			if mode, _, _, _ := sm.pollState(); mode == modeActiveTUN {
+				sm.refreshPFAndAnchor(ctx)
+			}
+			syncModeTimers()
+		case <-proxyScanC:
+			stopTimer(&proxyScanTimer)
+			proxyScanC = nil
+			lastProxyInt = 0
+			if settleTimer == nil {
+				mode, _, _, _ := sm.pollState()
+				switch mode {
+				case modeWaitingForVPN:
+					if sm.proxyTickWaiting(ctx) {
+						sm.Reconcile(ctx)
+					}
+				case modeActiveProxy:
+					sm.proxyTickActive(ctx)
+				}
+			}
+			syncModeTimers()
+		case <-pidSweepC:
+			stopTimer(&pidSweepTimer)
+			pidSweepC = nil
+			if settleTimer == nil {
+				if mode, _, _, _ := sm.pollState(); mode == modeActiveTUN {
+					sm.pidSafetySweep(ctx)
+				}
+			}
+			syncModeTimers()
 		}
 	}
 }
@@ -276,9 +785,189 @@ func drainChan(ch chan struct{}) {
 	}
 }
 
-// handleTransitionEvent runs immediately upon AF_ROUTE or SCDynamicStore events.
-// If the VPN dropped or switched interfaces/kinds, it flushes capture routes immediately (<200ms).
-// Returns (needSettle, refreshNow).
+func drainIntChan(ch chan int) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+func (sm *StateMachine) refreshPFAndAnchor(ctx context.Context) {
+	sm.reconcileMu.Lock()
+	defer sm.reconcileMu.Unlock()
+
+	sm.mu.RLock()
+	enabled := sm.enabled
+	quiesced := sm.quiesced
+	sm.mu.RUnlock()
+	if !enabled || quiesced {
+		return
+	}
+
+	pfActive, amnAnchor, pfInstalled := sm.pf.Refresh(ctx)
+	sm.mu.Lock()
+	changed := sm.pfActive != pfActive || sm.amnAnchor != amnAnchor || sm.pfInstalled != pfInstalled
+	sm.pfActive = pfActive
+	sm.amnAnchor = amnAnchor
+	sm.pfInstalled = pfInstalled
+	if sm.snap.ActiveVPN.Kind != ipc.VPNKindNone {
+		wantKS := pfActive && amnAnchor
+		if sm.snap.ActiveVPN.KillSwitchActive != wantKS {
+			sm.snap.ActiveVPN.KillSwitchActive = wantKS
+			changed = true
+		}
+	}
+	sm.mu.Unlock()
+	if changed {
+		sm.notifyStatusChange()
+	}
+}
+
+func (sm *StateMachine) proxyTickWaiting(ctx context.Context) bool {
+	if sm.proxyScanFn == nil {
+		return false
+	}
+	port, _, _, _, err := sm.proxyScanFn(DefaultProxyPorts)
+	return err == nil && port > 0
+}
+
+func (sm *StateMachine) proxyTickActive(ctx context.Context) {
+	if sm.proxyScanFn == nil {
+		return
+	}
+	port, pid, procName, peers, err := sm.proxyScanFn(DefaultProxyPorts)
+	if err != nil {
+		return
+	}
+	sortAddrs(peers)
+
+	sm.reconcileMu.Lock()
+	defer sm.reconcileMu.Unlock()
+
+	sm.mu.RLock()
+	enabled := sm.enabled
+	quiesced := sm.quiesced
+	prevSnap := sm.snap
+	curState := sm.state
+	sm.mu.RUnlock()
+	if !enabled || quiesced || prevSnap.ActiveVPN.Kind == ipc.VPNKindNone || prevSnap.ActiveVPN.Interface != nil {
+		return
+	}
+
+	if port == 0 {
+		// In-process proxy disconnect -> flush immediately & return to WaitingForVPN.
+		sm.routes.FlushCaptureRoutes(ctx)
+		_ = darwin.ClearEphemeralDNS()
+		sm.ResetEPERMBackoff()
+		if sm.onDisarm != nil {
+			sm.onDisarm()
+		}
+		sm.mu.Lock()
+		sm.state = ipc.StateStandby
+		sm.waitingSince = sm.now()
+		sm.snap.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}
+		sm.snap.ProxyPID = 0
+		sm.snap.ProxyRemoteIPs = nil
+		sm.mu.Unlock()
+		sm.updateWatchedPIDs(nil)
+		sm.bumpPolicyEpoch("proxy_drop")
+		sm.notifyStatusChange()
+		if sm.logs != nil {
+			sm.logs.Info("netcontrol", "Proxy VPN disconnected, flushed capture routes")
+		}
+		return
+	}
+
+	p := int(port)
+	if prevSnap.ProxyPID == pid && equalIntPtr(prevSnap.ActiveVPN.ProxyPort, &p) && equalAddrSlices(prevSnap.ProxyRemoteIPs, peers) {
+		return
+	}
+
+	newSnap := prevSnap
+	newSnap.ProxyPID = pid
+	newSnap.ProxyRemoteIPs = peers
+	newSnap.ActiveVPN.ProxyPort = &p
+	if procName != "" {
+		// Preserve kind classification if process matches Happ/Tunnel vs other.
+		if !stringsContainsFold(procName, "tunnel") && !stringsContainsFold(procName, "happ") {
+			newSnap.ActiveVPN.Kind = ipc.VPNKindOther
+			newSnap.ActiveVPN.Name = procName + " (Proxy)"
+		}
+	}
+	if pid > 0 {
+		newSnap.VPNPIDs = mergeUniquePIDs(prevSnap.VPNPIDs, []int{pid})
+	}
+
+	if curState == ipc.StateArmed && newSnap.PhysicalIF != "" && newSnap.PhysicalGateway.IsValid() {
+		sm.routes.ReconcileProxyPeerExemptions(ctx, newSnap.ProxyRemoteIPs, newSnap.PhysicalIF, newSnap.PhysicalGateway)
+		if sm.onArm != nil {
+			if err := sm.onArm(newSnap); err != nil && sm.logs != nil {
+				sm.logs.Warn("netcontrol", "proxy peer refresh onArm failed: %v", err)
+			}
+		}
+	}
+
+	sm.mu.Lock()
+	sm.snap = newSnap
+	sm.mu.Unlock()
+	sm.updateWatchedPIDs(newSnap.VPNPIDs)
+	sm.bumpPolicyEpoch("proxy_peer_update")
+	sm.notifyStatusChange()
+}
+
+func (sm *StateMachine) pidSafetySweep(ctx context.Context) {
+	if sm.listProcsFn == nil {
+		return
+	}
+	procs, err := sm.listProcsFn()
+	if err != nil {
+		return
+	}
+	_, _, littleSnitch, vpnPIDs := scanProcsForDiscovery(procs)
+
+	sm.reconcileMu.Lock()
+	defer sm.reconcileMu.Unlock()
+
+	sm.mu.RLock()
+	enabled := sm.enabled
+	quiesced := sm.quiesced
+	curState := sm.state
+	prevSnap := sm.snap
+	sm.mu.RUnlock()
+	if !enabled || quiesced || prevSnap.ActiveVPN.Kind == ipc.VPNKindNone {
+		return
+	}
+
+	if prevSnap.ProxyPID > 0 {
+		vpnPIDs = mergeUniquePIDs(vpnPIDs, []int{prevSnap.ProxyPID})
+	}
+	if slices.Equal(prevSnap.VPNPIDs, vpnPIDs) && prevSnap.LittleSnitch == littleSnitch {
+		return
+	}
+
+	newSnap := prevSnap
+	newSnap.VPNPIDs = vpnPIDs
+	newSnap.LittleSnitch = littleSnitch
+	if curState == ipc.StateArmed && sm.onArm != nil {
+		if err := sm.onArm(newSnap); err != nil && sm.logs != nil {
+			sm.logs.Warn("netcontrol", "pid safety sweep onArm failed: %v", err)
+		}
+	}
+
+	sm.mu.Lock()
+	sm.snap = newSnap
+	sm.mu.Unlock()
+	sm.updateWatchedPIDs(vpnPIDs)
+	sm.bumpPolicyEpoch("pid_sweep")
+	sm.notifyStatusChange()
+}
+
+// handleTransitionEvent runs once per debounced AF_ROUTE, SCDynamicStore, or EVFILT_PROC event.
+// It performs a single pf.Refresh + single Discover (zero double work) and applies target updates
+// directly when already Armed. Returns (needSettle, refreshNow).
 func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, recentlySelf bool) (bool, bool) {
 	sm.reconcileMu.Lock()
 	defer sm.reconcileMu.Unlock()
@@ -291,32 +980,48 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 	prevKind := sm.snap.ActiveVPN.Kind
 	prevSnap := sm.snap
 	utun := sm.utunName
+	pfActive, amnAnchor, pfInstalled := sm.pfActive, sm.amnAnchor, sm.pfInstalled
 	sm.mu.RUnlock()
 
 	if !enabled || quiesced {
 		return false, false
 	}
 
-	pfActive, amnAnchor, pfInstalled := sm.pf.Refresh(ctx)
-	snap := sm.discover(utun, pfActive, amnAnchor)
+	// Skip pfctl in WaitingForVPN (prevKind == VPNKindNone) and on self-triggered mutations.
+	// If a VPN emerges, the quiet-window settle calls reconcileLocked, which refreshes PF on entry.
+	if !recentlySelf && prevKind != ipc.VPNKindNone {
+		pfActive, amnAnchor, pfInstalled = sm.pf.Refresh(ctx)
+	}
+	// SkipProxyScan is false so that upon TUN teardown, Discover immediately scans proxy ports.
+	// When TUN is still active, strict TUN > Proxy precedence inside Discover skips proxyScan.
+	snap := sm.discoverOpts(utun, pfActive, amnAnchor, DiscoverOptions{SkipProxyScan: false})
 
 	vpnDropped := snap.ActiveVPN.Kind == ipc.VPNKindNone
 	vpnSwitched := prevKind != ipc.VPNKindNone && (snap.ActiveVPN.Kind != prevKind || !equalStrPtr(prevVPN, snap.ActiveVPN.Interface))
 
 	if vpnDropped || vpnSwitched {
-		// Immediate flush (<200ms requirement) before 500ms quiet-window settle
+		// Immediate flush (<200ms requirement) before quiet-window settle.
 		sm.routes.FlushCaptureRoutes(ctx)
 		_ = darwin.ClearEphemeralDNS()
+		sm.ResetEPERMBackoff()
 		if sm.onDisarm != nil {
 			sm.onDisarm()
 		}
 		sm.mu.Lock()
-		sm.state = ipc.StateReconciling
+		if vpnDropped {
+			sm.state = ipc.StateStandby
+			sm.waitingSince = sm.now()
+		} else {
+			sm.state = ipc.StateReconciling
+		}
 		sm.snap = snap
 		sm.pfActive = pfActive
 		sm.amnAnchor = amnAnchor
 		sm.pfInstalled = pfInstalled
 		sm.mu.Unlock()
+		sm.updateWatchedPIDs(snap.VPNPIDs)
+		sm.bumpPolicyEpoch("vpn_transition")
+		sm.notifyStatusChange()
 		if sm.logs != nil {
 			sm.logs.Info("netcontrol", "VPN transition detected (dropped=%v switched=%v), flushed capture routes", vpnDropped, vpnSwitched)
 		}
@@ -327,22 +1032,39 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 		return false, false
 	}
 
-	// Already armed with same VPN interface/kind: refresh ONLY when discovered targets changed
-	// (avoids self-triggered SCDynamicStore DNS / route reconcile storms).
+	// Already armed with same VPN interface/kind: apply update inline when targets changed
+	// (single pf.Refresh + single Discover; avoids double work and self-triggered storms).
 	if curState == ipc.StateArmed {
 		if snapshotTargetsChanged(prevSnap, snap) {
-			return false, true
+			sm.applyReconcileLocked(ctx, pfActive, amnAnchor, pfInstalled, snap, curState, prevSnap)
+			return false, false
+		}
+		// Still keep cached PF / KillSwitchActive fresh.
+		sm.mu.Lock()
+		statusChanged := sm.pfActive != pfActive || sm.amnAnchor != amnAnchor || sm.pfInstalled != pfInstalled || snapshotStatusChanged(sm.snap, snap)
+		sm.pfActive = pfActive
+		sm.amnAnchor = amnAnchor
+		sm.pfInstalled = pfInstalled
+		sm.snap.ActiveVPN.KillSwitchActive = snap.ActiveVPN.KillSwitchActive
+		sm.mu.Unlock()
+		if statusChanged {
+			sm.notifyStatusChange()
 		}
 		return false, false
 	}
 
-	// In standby/reconciling with an emerging VPN (or physical link change): wait for quiet window before arming
+	// In standby/reconciling with an emerging VPN: wait for quiet window before arming.
 	if snap.ActiveVPN.Kind != ipc.VPNKindNone {
 		sm.mu.Lock()
+		changed := false
 		if sm.state == ipc.StateStandby {
 			sm.state = ipc.StateReconciling
+			changed = true
 		}
 		sm.mu.Unlock()
+		if changed {
+			sm.notifyStatusChange()
+		}
 		return true, false
 	}
 	return false, false
@@ -350,23 +1072,26 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 
 func (sm *StateMachine) Enable(ctx context.Context) {
 	sm.reconcileMu.Lock()
-	defer sm.reconcileMu.Unlock()
-
 	sm.mu.Lock()
 	sm.enabled = true
+	sm.waitingSince = sm.now()
 	sm.lastError = ""
 	sm.mu.Unlock()
-
+	sm.ResetEPERMBackoff()
 	sm.reconcileLocked(ctx)
+	sm.reconcileMu.Unlock()
+
+	sm.bumpPolicyEpoch("enable")
+	sm.signalModeChange()
+	sm.notifyStatusChange()
 }
 
 func (sm *StateMachine) Disable(ctx context.Context) {
 	sm.reconcileMu.Lock()
-	defer sm.reconcileMu.Unlock()
-
 	sm.mu.Lock()
 	sm.enabled = false
 	sm.state = ipc.StateStandby
+	sm.waitingSince = time.Time{}
 	sm.lastError = ""
 	sm.mu.Unlock()
 
@@ -376,12 +1101,16 @@ func (sm *StateMachine) Disable(ctx context.Context) {
 	if sm.onDisarm != nil {
 		sm.onDisarm()
 	}
+	sm.updateWatchedPIDs(nil)
+	sm.reconcileMu.Unlock()
+
+	sm.bumpPolicyEpoch("disable")
+	sm.signalModeChange()
+	sm.notifyStatusChange()
 }
 
 func (sm *StateMachine) OnPowerEvent(ctx context.Context, ev darwin.PowerEvent) {
 	sm.reconcileMu.Lock()
-	defer sm.reconcileMu.Unlock()
-
 	switch ev {
 	case darwin.PowerWillSleep:
 		sm.mu.Lock()
@@ -395,17 +1124,29 @@ func (sm *StateMachine) OnPowerEvent(ctx context.Context, ev darwin.PowerEvent) 
 		if sm.onDisarm != nil {
 			sm.onDisarm()
 		}
+		sm.reconcileMu.Unlock()
+		sm.bumpPolicyEpoch("sleep")
+		sm.signalModeChange()
+		sm.notifyStatusChange()
 		if sm.logs != nil {
 			sm.logs.Info("power", "system sleeping -> quiesced")
 		}
 	case darwin.PowerDidWake:
 		sm.mu.Lock()
 		sm.quiesced = false
+		sm.waitingSince = sm.now()
 		sm.mu.Unlock()
+		sm.ResetEPERMBackoff()
 		if sm.logs != nil {
 			sm.logs.Info("power", "system woke -> reconciling")
 		}
 		sm.reconcileLocked(ctx)
+		sm.reconcileMu.Unlock()
+		sm.bumpPolicyEpoch("wake")
+		sm.signalModeChange()
+		sm.notifyStatusChange()
+	default:
+		sm.reconcileMu.Unlock()
 	}
 }
 
@@ -424,8 +1165,31 @@ func (sm *StateMachine) reconcileLocked(ctx context.Context) {
 	prevSnap := sm.snap
 	sm.mu.RUnlock()
 
+	if !enabled && !quiesced {
+		// In Standby, never fork pfctl or scan proxies during background reconcile calls.
+		sm.routes.FlushCaptureRoutes(ctx)
+		sm.mu.Lock()
+		changed := sm.state != ipc.StateStandby
+		sm.state = ipc.StateStandby
+		sm.mu.Unlock()
+		if changed {
+			sm.signalModeChange()
+			sm.notifyStatusChange()
+		}
+		return
+	}
+
 	pfActive, amnAnchor, pfInstalled := sm.pf.Refresh(ctx)
-	snap := sm.discover(utun, pfActive, amnAnchor)
+	snap := sm.discoverOpts(utun, pfActive, amnAnchor, DiscoverOptions{SkipProxyScan: false})
+	sm.applyReconcileLocked(ctx, pfActive, amnAnchor, pfInstalled, snap, prevState, prevSnap)
+}
+
+func (sm *StateMachine) applyReconcileLocked(ctx context.Context, pfActive, amnAnchor, pfInstalled bool, snap Snapshot, prevState ipc.DaemonState, prevSnap Snapshot) {
+	sm.mu.RLock()
+	enabled := sm.enabled
+	quiesced := sm.quiesced
+	utun := sm.utunName
+	sm.mu.RUnlock()
 
 	if quiesced {
 		sm.mu.Lock()
@@ -437,6 +1201,7 @@ func (sm *StateMachine) reconcileLocked(ctx context.Context) {
 			sm.state = ipc.StateQuiesced
 		}
 		sm.mu.Unlock()
+		sm.notifyStatusChange()
 		return
 	}
 
@@ -449,7 +1214,22 @@ func (sm *StateMachine) reconcileLocked(ctx context.Context) {
 		sm.pfInstalled = pfInstalled
 		sm.state = ipc.StateStandby
 		sm.mu.Unlock()
+		sm.signalModeChange()
+		sm.notifyStatusChange()
 		return
+	}
+
+	// Proactively re-sync dr_bypass when PhyIFName changes while installed.
+	if prevSnap.PhysicalIF != "" && snap.PhysicalIF != "" && prevSnap.PhysicalIF != snap.PhysicalIF {
+		sm.ResetEPERMBackoff()
+		if synced, serr := sm.pf.SyncBypassAnchorIfInstalled(ctx, snap.PhysicalIF); serr != nil {
+			if sm.logs != nil {
+				sm.logs.Warn("pf", "failed to re-sync dr_bypass for %s: %v", snap.PhysicalIF, serr)
+			}
+		} else if synced {
+			pfActive, amnAnchor, pfInstalled = sm.pf.Snapshot()
+			snap.ActiveVPN.KillSwitchActive = pfActive && amnAnchor
+		}
 	}
 
 	if snap.ActiveVPN.Kind == ipc.VPNKindNone || snap.PhysicalIF == "" || !snap.PhysicalGateway.IsValid() {
@@ -459,12 +1239,22 @@ func (sm *StateMachine) reconcileLocked(ctx context.Context) {
 			sm.onDisarm()
 		}
 		sm.mu.Lock()
+		wasArmed := sm.state == ipc.StateArmed
 		sm.snap = snap
 		sm.pfActive = pfActive
 		sm.amnAnchor = amnAnchor
 		sm.pfInstalled = pfInstalled
 		sm.state = ipc.StateStandby
+		if snap.ActiveVPN.Kind == ipc.VPNKindNone && sm.waitingSince.IsZero() {
+			sm.waitingSince = sm.now()
+		}
 		sm.mu.Unlock()
+		sm.updateWatchedPIDs(snap.VPNPIDs)
+		if wasArmed {
+			sm.bumpPolicyEpoch("disarm")
+		}
+		sm.signalModeChange()
+		sm.notifyStatusChange()
 		return
 	}
 
@@ -477,6 +1267,7 @@ func (sm *StateMachine) reconcileLocked(ctx context.Context) {
 		sm.state = ipc.StateError
 		sm.lastError = err.Error()
 		sm.mu.Unlock()
+		sm.notifyStatusChange()
 		return
 	}
 
@@ -495,6 +1286,7 @@ func (sm *StateMachine) reconcileLocked(ctx context.Context) {
 			sm.state = ipc.StateError
 			sm.lastError = err.Error()
 			sm.mu.Unlock()
+			sm.notifyStatusChange()
 			return
 		}
 	}
@@ -514,19 +1306,35 @@ func (sm *StateMachine) reconcileLocked(ctx context.Context) {
 		sm.state = ipc.StateError
 		sm.lastError = err.Error()
 		sm.mu.Unlock()
+		sm.notifyStatusChange()
 		return
 	}
 
+	targetsChanged := snapshotTargetsChanged(prevSnap, snap)
+
 	sm.mu.Lock()
+	statusChanged := prevState != ipc.StateArmed || snapshotStatusChanged(prevSnap, snap) ||
+		sm.pfActive != pfActive || sm.amnAnchor != amnAnchor || sm.pfInstalled != pfInstalled
 	sm.snap = snap
 	sm.pfActive = pfActive
 	sm.amnAnchor = amnAnchor
 	sm.pfInstalled = pfInstalled
 	sm.state = ipc.StateArmed
+	sm.waitingSince = time.Time{}
 	sm.lastError = ""
 	sm.mu.Unlock()
 
-	if prevState == ipc.StateArmed && snapshotTargetsChanged(prevSnap, snap) && sm.logs != nil {
+	sm.updateWatchedPIDs(snap.VPNPIDs)
+
+	if prevState != ipc.StateArmed || targetsChanged {
+		sm.bumpPolicyEpoch("arm_or_target_change")
+	}
+	sm.signalModeChange()
+	if statusChanged || targetsChanged {
+		sm.notifyStatusChange()
+	}
+
+	if prevState == ipc.StateArmed && targetsChanged && sm.logs != nil {
 		sm.logs.Info("netcontrol", "refreshed VPN targets (vpnpids=%v vpndns=%v phydns=%v)", snap.VPNPIDs, snap.VPNDNS, snap.PhysicalDNS)
 	}
 }
@@ -535,6 +1343,36 @@ func (sm *StateMachine) Snapshot() (ipc.DaemonState, bool, Snapshot, string, str
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	return sm.state, sm.enabled, sm.snap, sm.utunName, sm.fakeIPRange, sm.lastError, sm.pfActive, sm.pfInstalled
+}
+
+func stringsContainsFold(s, substr string) bool {
+	if len(substr) == 0 {
+		return true
+	}
+	if len(s) < len(substr) {
+		return false
+	}
+	// ASCII case-insensitive substring check without allocating.
+	for i := 0; i <= len(s)-len(substr); i++ {
+		match := true
+		for j := 0; j < len(substr); j++ {
+			a, b := s[i+j], substr[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func equalStrPtr(a, b *string) bool {
@@ -574,4 +1412,16 @@ func snapshotTargetsChanged(a, b Snapshot) bool {
 		!equalAddrSlices(a.PhysicalDNS, b.PhysicalDNS) ||
 		!equalAddrSlices(a.VPNDNS, b.VPNDNS) ||
 		!equalAddrSlices(a.ProxyRemoteIPs, b.ProxyRemoteIPs)
+}
+
+func snapshotStatusChanged(a, b Snapshot) bool {
+	return a.ActiveVPN.Kind != b.ActiveVPN.Kind ||
+		a.ActiveVPN.Name != b.ActiveVPN.Name ||
+		!equalStrPtr(a.ActiveVPN.Interface, b.ActiveVPN.Interface) ||
+		!equalIntPtr(a.ActiveVPN.ProxyPort, b.ActiveVPN.ProxyPort) ||
+		a.ActiveVPN.KillSwitchActive != b.ActiveVPN.KillSwitchActive ||
+		a.ActiveVPN.HasIPv6 != b.ActiveVPN.HasIPv6 ||
+		a.PhysicalIF != b.PhysicalIF ||
+		a.PhysicalGateway != b.PhysicalGateway ||
+		a.LittleSnitch != b.LittleSnitch
 }

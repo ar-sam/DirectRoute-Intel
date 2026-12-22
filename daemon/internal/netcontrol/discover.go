@@ -3,6 +3,8 @@ package netcontrol
 import (
 	"net"
 	"net/netip"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,14 +49,25 @@ type ifaceSnapshot struct {
 	Addrs []netip.Prefix
 }
 
+// DiscoverOptions controls optional expensive scans during discovery.
+type DiscoverOptions struct {
+	// SkipProxyScan skips DiscoverProxyListenersAndPeers (even when false,
+	// strict TUN > Proxy precedence ensures proxyScan never runs in TUN mode).
+	SkipProxyScan bool
+	// SkipPIDScan skips process-table scanning (reusing caller's cached PIDs/LittleSnitch).
+	SkipPIDScan bool
+}
+
 type discoverDeps struct {
 	ifaces       func() []ifaceSnapshot
 	v4Routes     func() []routeEntry
 	v6Routes     func() []routeEntry
 	proxyScan    func([]uint16) (uint16, int, string, []netip.Addr, error)
+	listProcs    func() ([]darwin.ProcessInfo, error)
 	vpnPIDs      func([]uint16) []int
 	hasOpenVPN   func() bool
 	getDNS       func(string, ...netip.Addr) []netip.Addr
+	getSetupDNS  func(...netip.Addr) []netip.Addr
 	littleSnitch func() bool
 }
 
@@ -80,26 +93,80 @@ func defaultDiscoverDeps() discoverDeps {
 			}
 			return out
 		},
-		v4Routes:     fetchIPv4Routes,
-		v6Routes:     fetchIPv6Routes,
-		proxyScan:    darwin.DiscoverProxyListenersAndPeers,
-		vpnPIDs:      darwin.DiscoverVPNPIDs,
-		hasOpenVPN:   darwin.HasOpenVPNProcess,
-		getDNS:       darwin.GetInterfaceDNSServers,
-		littleSnitch: darwin.IsLittleSnitchRunning,
+		v4Routes:    fetchIPv4Routes,
+		v6Routes:    fetchIPv6Routes,
+		proxyScan:   darwin.DiscoverProxyListenersAndPeers,
+		listProcs:   darwin.ListProcesses,
+		getDNS:      darwin.GetInterfaceDNSServers,
+		getSetupDNS: darwin.GetSetupDNSServers,
 	}
 }
 
 func Discover(ownUTUN string, pfActive bool, amnAnchorPresent bool) Snapshot {
-	return discoverWithDeps(ownUTUN, pfActive, amnAnchorPresent, defaultDiscoverDeps())
+	return discoverWithDeps(ownUTUN, pfActive, amnAnchorPresent, defaultDiscoverDeps(), DiscoverOptions{})
 }
 
-func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps discoverDeps) Snapshot {
+func DiscoverWithOptions(ownUTUN string, pfActive bool, amnAnchorPresent bool, opts DiscoverOptions) Snapshot {
+	return discoverWithDeps(ownUTUN, pfActive, amnAnchorPresent, defaultDiscoverDeps(), opts)
+}
+
+func scanProcsForDiscovery(procs []darwin.ProcessInfo) (hasOpenVPN bool, hasAmnezia bool, littleSnitch bool, vpnPIDs []int) {
+	hasOpenVPN, vpnPIDs = darwin.FilterOpenVPNAndVPNPIDs(procs, DefaultProxyPorts)
+	for _, p := range procs {
+		if p.PID <= 0 {
+			continue
+		}
+		lname := strings.ToLower(strings.TrimSpace(p.Name))
+		lpath := strings.ToLower(strings.TrimSpace(p.Path))
+		if !littleSnitch && (strings.Contains(lname, "little snitch") ||
+			strings.Contains(lname, "at.obdev.littlesnitch") ||
+			strings.Contains(lpath, "little snitch") ||
+			strings.Contains(lpath, "at.obdev.littlesnitch")) {
+			littleSnitch = true
+		}
+		if !hasAmnezia {
+			lbase := strings.ToLower(filepath.Base(lpath))
+			if strings.Contains(lname, "amnezia") || strings.Contains(lbase, "amnezia") {
+				hasAmnezia = true
+			}
+		}
+		if littleSnitch && hasAmnezia {
+			break
+		}
+	}
+	return hasOpenVPN, hasAmnezia, littleSnitch, vpnPIDs
+}
+
+func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps discoverDeps, opts ...DiscoverOptions) Snapshot {
+	var opt DiscoverOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+
+	var (
+		hasOpenVPN   bool
+		hasAmnezia   bool
+		littleSnitch bool
+		procVPNPIDs  []int
+		procsLoaded  bool
+	)
+	if !opt.SkipPIDScan && deps.listProcs != nil {
+		if procs, err := deps.listProcs(); err == nil {
+			hasOpenVPN, hasAmnezia, littleSnitch, procVPNPIDs = scanProcsForDiscovery(procs)
+			procsLoaded = true
+		}
+	}
+	if !procsLoaded && !opt.SkipPIDScan {
+		if deps.littleSnitch != nil {
+			littleSnitch = deps.littleSnitch()
+		}
+	}
+
 	snap := Snapshot{
 		ActiveVPN: ipc.ActiveVPNInfo{
 			Kind: ipc.VPNKindNone,
 		},
-		LittleSnitch: deps.littleSnitch(),
+		LittleSnitch: littleSnitch,
 	}
 
 	ifaces := deps.ifaces()
@@ -192,9 +259,11 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 	}
 
 	if vpnIF != "" {
-		// TUN-Mode VPN: never scrape /32 routes or scan proxy sockets
-		hasOpenVPN := deps.hasOpenVPN != nil && deps.hasOpenVPN()
-		kind, name := classifyVPNInterface(vpnIF, ifByIndex[vpnIdx].Addrs, amnAnchorPresent, hasOpenVPN)
+		// TUN-Mode VPN: strict TUN > Proxy precedence — never scan proxy sockets or scrape /32 routes.
+		if !procsLoaded && !opt.SkipPIDScan && deps.hasOpenVPN != nil {
+			hasOpenVPN = deps.hasOpenVPN()
+		}
+		kind, name := classifyVPNInterfaceWithSignals(vpnIF, ifByIndex[vpnIdx].Addrs, pfActive, amnAnchorPresent, hasOpenVPN, hasAmnezia)
 		ifName := vpnIF
 		snap.ActiveVPN = ipc.ActiveVPNInfo{
 			Kind:             kind,
@@ -208,9 +277,22 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 		if deps.getDNS != nil {
 			snap.VPNDNS = deps.getDNS(vpnIF)
 		}
-	} else if deps.proxyScan != nil {
+		if len(snap.VPNDNS) == 0 && deps.getSetupDNS != nil {
+			var exclude []netip.Addr
+			if snap.PhysicalGateway.IsValid() {
+				exclude = append(exclude, snap.PhysicalGateway)
+			}
+			for _, pd := range snap.PhysicalDNS {
+				if pd.IsPrivate() || pd.IsLinkLocalUnicast() {
+					exclude = append(exclude, pd)
+				}
+			}
+			snap.VPNDNS = deps.getSetupDNS(exclude...)
+		}
+	} else if !opt.SkipProxyScan && deps.proxyScan != nil {
 		// Pure Proxy-Mode only: scan socket endpoints via proc_pidinfo
 		proxyPort, proxyPID, proxyProc, proxyPeers, _ := deps.proxyScan(DefaultProxyPorts)
+		sortAddrs(proxyPeers)
 		snap.ProxyPID = proxyPID
 		snap.ProxyRemoteIPs = proxyPeers
 		if proxyPort > 0 {
@@ -232,14 +314,28 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 	}
 
 	// Always discover active VPN/proxy daemon PIDs in BOTH TUN and Proxy modes
-	if deps.vpnPIDs != nil {
-		snap.VPNPIDs = mergeUniquePIDs(snap.VPNPIDs, deps.vpnPIDs(DefaultProxyPorts))
+	// (single-pass from listProcs when available; never calls ScanSockets in TUN mode).
+	if !opt.SkipPIDScan {
+		if procsLoaded {
+			snap.VPNPIDs = mergeUniquePIDs(snap.VPNPIDs, procVPNPIDs)
+		} else if deps.vpnPIDs != nil {
+			snap.VPNPIDs = mergeUniquePIDs(snap.VPNPIDs, deps.vpnPIDs(DefaultProxyPorts))
+		}
 	}
 	if snap.ProxyPID > 0 {
 		snap.VPNPIDs = mergeUniquePIDs(snap.VPNPIDs, []int{snap.ProxyPID})
 	}
 
 	return snap
+}
+
+func sortAddrs(addrs []netip.Addr) {
+	if len(addrs) <= 1 {
+		return
+	}
+	slices.SortFunc(addrs, func(a, b netip.Addr) int {
+		return a.Compare(b)
+	})
 }
 
 func firstValidIPv4Addr(addrs []netip.Prefix) netip.Addr {
@@ -327,11 +423,18 @@ func ifaceSnapHasRoutableTunnel(ifc ifaceSnapshot, v4Routes, v6Routes []routeEnt
 }
 
 func classifyVPNInterface(ifName string, addrs []netip.Prefix, amnAnchor bool, hasOpenVPN bool) (ipc.ActiveVPNKind, string) {
+	return classifyVPNInterfaceWithSignals(ifName, addrs, amnAnchor, amnAnchor, hasOpenVPN, false)
+}
+
+// classifyVPNInterfaceWithSignals prioritizes explicit interface/process signals over amnAnchor.
+// amnAnchor is treated as an AmneziaVPN classifier only when PF is active and no stronger signal matched,
+// while ActiveVPNInfo.KillSwitchActive reports (pfActive && amnAnchor).
+func classifyVPNInterfaceWithSignals(ifName string, addrs []netip.Prefix, pfActive bool, amnAnchor bool, hasOpenVPN bool, hasAmnezia bool) (ipc.ActiveVPNKind, string) {
 	if strings.HasPrefix(ifName, "ipsec") {
 		return ipc.VPNKindIKEv2, "IKEv2 (" + ifName + ")"
 	}
-	if amnAnchor {
-		return ipc.VPNKindAmnezia, "AmneziaVPN (" + ifName + ")"
+	if strings.HasPrefix(ifName, "ppp") {
+		return ipc.VPNKindOther, "PPP (" + ifName + ")"
 	}
 	for _, p := range addrs {
 		if netip.MustParsePrefix("198.18.0.0/15").Contains(p.Addr()) {
@@ -341,8 +444,11 @@ func classifyVPNInterface(ifName string, addrs []netip.Prefix, amnAnchor bool, h
 	if hasOpenVPN {
 		return ipc.VPNKindOpenVPN, "OpenVPN (" + ifName + ")"
 	}
-	if strings.HasPrefix(ifName, "ppp") {
-		return ipc.VPNKindOther, "PPP (" + ifName + ")"
+	if hasAmnezia {
+		return ipc.VPNKindAmnezia, "AmneziaVPN (" + ifName + ")"
+	}
+	if pfActive && amnAnchor {
+		return ipc.VPNKindAmnezia, "AmneziaVPN (" + ifName + ")"
 	}
 	return ipc.VPNKindOther, "VPN (" + ifName + ")"
 }

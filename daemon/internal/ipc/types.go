@@ -57,6 +57,8 @@ type DaemonStatus struct {
 	PFAnchorInstalled    bool          `json:"pfAnchorInstalled"`
 	LittleSnitchDetected bool          `json:"littleSnitchDetected"`
 	LastError            *string       `json:"lastError,omitempty"`
+	DNSPoisonNotice      *string       `json:"dnsPoisonNotice,omitempty"`
+	PoisonedDomains      []string      `json:"poisonedDomains,omitempty"`
 	DaemonVersion        *string       `json:"daemonVersion,omitempty"`
 	UptimeSeconds        *int          `json:"uptimeSeconds,omitempty"`
 }
@@ -87,6 +89,15 @@ type GetLogsParams struct {
 
 type SelfUninstallParams struct {
 	RemoveUserData bool `json:"removeUserData"`
+}
+
+type SetUIActiveParams struct {
+	Active bool `json:"active"`
+}
+
+type Event struct {
+	Event  string        `json:"event"`
+	Status *DaemonStatus `json:"status,omitempty"`
 }
 
 type ErrorPayload struct {

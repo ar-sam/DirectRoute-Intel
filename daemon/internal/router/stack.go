@@ -1,6 +1,7 @@
 package router
 
 import (
+	"container/list"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -38,11 +39,27 @@ import (
 )
 
 const (
-	UTUNMTU        = 1400
-	nicID          = tcpip.NICID(1)
-	maxPacketBuf   = 2048
-	resetTargetTTL = 15 * time.Second
+	UTUNMTU            = 1400
+	nicID              = tcpip.NICID(1)
+	maxPacketBuf       = 2048
+	resetTargetTTL     = 15 * time.Second
+	minVPNDNSCacheTTL  = 15 * time.Second
+	maxVPNDNSCacheTTL  = 120 * time.Second
+	vpnDNSCacheStale   = 10 * time.Minute
+	browserResetNegCap = 2048
+	socketTombstoneCap = 4096
+	socketTombstoneTTL = 20 * time.Second
+	noARecordLogTTL    = 30 * time.Minute
+	noARecordLogCap    = 2048
+	epermRetryTimeout  = 3 * time.Second
 )
+
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
 
 type RouteTarget struct {
 	PhyIFName             string
@@ -54,6 +71,7 @@ type RouteTarget struct {
 	VPNHasIPv6            bool
 	VPNDNSServers         []netip.Addr
 	VPNPIDs               []int
+	VPNTransitioning      bool
 	ProxyPort             int
 	ProxyPID              int
 	BlockDoH              bool
@@ -75,9 +93,319 @@ type tcpFlowState struct {
 	evalIP        netip.Addr
 	action        policy.Action
 	vpnOwned      bool
+	cancel        context.CancelFunc
 	ep            tcpip.Endpoint
 	clientConn    net.Conn
 	upConn        net.Conn
+}
+
+type vpnDNSCacheKey struct {
+	ifIdx uint32
+	host  string
+}
+
+type vpnDNSCacheEntry struct {
+	ips            []netip.Addr
+	expiresAt      time.Time
+	staleUntil     time.Time
+	dnsFingerprint string
+}
+
+type vpnDNSInflight struct {
+	done chan struct{}
+	ips  []netip.Addr
+	err  error
+}
+
+type flowEpochKey struct {
+	proto   uint8
+	srcIP   netip.Addr
+	srcPort uint16
+	dstIP   netip.Addr
+	dstPort uint16
+	epoch   uint64
+}
+
+type negResetLRU struct {
+	mu    sync.Mutex
+	cap   int
+	ll    *list.List
+	items map[flowEpochKey]*list.Element
+}
+
+func newNegResetLRU(capacity int) *negResetLRU {
+	if capacity <= 0 {
+		capacity = browserResetNegCap
+	}
+	return &negResetLRU{
+		cap:   capacity,
+		ll:    list.New(),
+		items: make(map[flowEpochKey]*list.Element, capacity),
+	}
+}
+
+func (c *negResetLRU) Contains(k flowEpochKey) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	el, ok := c.items[k]
+	if ok {
+		c.ll.MoveToFront(el)
+	}
+	c.mu.Unlock()
+	return ok
+}
+
+func (c *negResetLRU) Add(k flowEpochKey) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if el, ok := c.items[k]; ok {
+		c.ll.MoveToFront(el)
+		c.mu.Unlock()
+		return
+	}
+	if c.ll.Len() >= c.cap {
+		if back := c.ll.Back(); back != nil {
+			c.ll.Remove(back)
+			delete(c.items, back.Value.(flowEpochKey))
+		}
+	}
+	el := c.ll.PushFront(k)
+	c.items[k] = el
+	c.mu.Unlock()
+}
+
+func (c *negResetLRU) Delete(k flowEpochKey) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if el, ok := c.items[k]; ok {
+		c.ll.Remove(el)
+		delete(c.items, k)
+	}
+	c.mu.Unlock()
+}
+
+func (c *negResetLRU) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.ll.Init()
+	clear(c.items)
+	c.mu.Unlock()
+}
+
+type tombstoneEntry struct {
+	vpnOwned bool
+	id       darwin.ProcessIdentity
+	expires  time.Time
+}
+
+type socketTombstoneCache struct {
+	mu    sync.Mutex
+	cap   int
+	ttl   time.Duration
+	nowFn func() time.Time
+	items map[flowEpochKey]tombstoneEntry
+}
+
+func newSocketTombstoneCache(capacity int, ttl time.Duration) *socketTombstoneCache {
+	if capacity <= 0 {
+		capacity = socketTombstoneCap
+	}
+	if ttl <= 0 {
+		ttl = socketTombstoneTTL
+	}
+	return &socketTombstoneCache{
+		cap:   capacity,
+		ttl:   ttl,
+		nowFn: time.Now,
+		items: make(map[flowEpochKey]tombstoneEntry),
+	}
+}
+
+func (c *socketTombstoneCache) Lookup(k flowEpochKey) (vpnOwned bool, id darwin.ProcessIdentity, ok bool) {
+	if c == nil {
+		return false, darwin.ProcessIdentity{}, false
+	}
+	now := c.nowFn()
+	c.mu.Lock()
+	ent, found := c.items[k]
+	if found && !now.Before(ent.expires) {
+		delete(c.items, k)
+		found = false
+	}
+	c.mu.Unlock()
+	if !found {
+		return false, darwin.ProcessIdentity{}, false
+	}
+	return ent.vpnOwned, ent.id, true
+}
+
+func (c *socketTombstoneCache) Add(k flowEpochKey, vpnOwned bool, id darwin.ProcessIdentity) {
+	if c == nil {
+		return
+	}
+	now := c.nowFn()
+	c.mu.Lock()
+	if len(c.items) >= c.cap {
+		for ek, ev := range c.items {
+			if !now.Before(ev.expires) {
+				delete(c.items, ek)
+			}
+		}
+		if len(c.items) >= c.cap {
+			// Evict one arbitrary entry to enforce hard cap.
+			for ek := range c.items {
+				delete(c.items, ek)
+				break
+			}
+		}
+	}
+	c.items[k] = tombstoneEntry{
+		vpnOwned: vpnOwned,
+		id:       id,
+		expires:  now.Add(c.ttl),
+	}
+	c.mu.Unlock()
+}
+
+func (c *socketTombstoneCache) Delete(k flowEpochKey) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.items, k)
+	c.mu.Unlock()
+}
+
+func (c *socketTombstoneCache) Prune() int {
+	if c == nil {
+		return 0
+	}
+	now := c.nowFn()
+	c.mu.Lock()
+	for k, ent := range c.items {
+		if !now.Before(ent.expires) {
+			delete(c.items, k)
+		}
+	}
+	n := len(c.items)
+	c.mu.Unlock()
+	return n
+}
+
+func (c *socketTombstoneCache) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.items)
+	c.mu.Unlock()
+}
+
+func (c *socketTombstoneCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := len(c.items)
+	c.mu.Unlock()
+	return n
+}
+
+type sfCall struct {
+	done chan struct{}
+	eps  []darwin.SocketEndpoint
+	err  error
+}
+
+type scanSingleflight struct {
+	mu   sync.Mutex
+	call *sfCall
+}
+
+func (sf *scanSingleflight) Do(fn func() ([]darwin.SocketEndpoint, error)) ([]darwin.SocketEndpoint, error) {
+	sf.mu.Lock()
+	if sf.call != nil {
+		c := sf.call
+		sf.mu.Unlock()
+		<-c.done
+		return c.eps, c.err
+	}
+	c := &sfCall{done: make(chan struct{})}
+	sf.call = c
+	sf.mu.Unlock()
+
+	eps, err := fn()
+	c.eps = eps
+	c.err = err
+
+	sf.mu.Lock()
+	sf.call = nil
+	close(c.done)
+	sf.mu.Unlock()
+	return eps, err
+}
+
+type noARecordLogLimiter struct {
+	mu    sync.Mutex
+	ttl   time.Duration
+	cap   int
+	nowFn func() time.Time
+	last  map[string]time.Time
+}
+
+func newNoARecordLogLimiter(ttl time.Duration, capacity int) *noARecordLogLimiter {
+	if ttl <= 0 {
+		ttl = noARecordLogTTL
+	}
+	if capacity <= 0 {
+		capacity = noARecordLogCap
+	}
+	return &noARecordLogLimiter{
+		ttl:   ttl,
+		cap:   capacity,
+		nowFn: time.Now,
+		last:  make(map[string]time.Time),
+	}
+}
+
+func (l *noARecordLogLimiter) Allow(host string) bool {
+	if l == nil {
+		return true
+	}
+	norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if norm == "" {
+		norm = "<empty>"
+	}
+	now := l.nowFn()
+	l.mu.Lock()
+	if prev, ok := l.last[norm]; ok && now.Sub(prev) < l.ttl {
+		l.mu.Unlock()
+		return false
+	}
+	if len(l.last) >= l.cap {
+		for k, ts := range l.last {
+			if now.Sub(ts) >= l.ttl {
+				delete(l.last, k)
+			}
+		}
+		if len(l.last) >= l.cap {
+			for k := range l.last {
+				delete(l.last, k)
+				break
+			}
+		}
+	}
+	l.last[norm] = now
+	l.mu.Unlock()
+	return true
 }
 
 type Router struct {
@@ -89,9 +417,14 @@ type Router struct {
 	pf       *netcontrol.PFCoordinator
 	logs     *logbuf.Buffer
 
-	targetMu   sync.RWMutex
-	target     RouteTarget
-	gracePools []*dns.FakeIPPool
+	targetMu    sync.RWMutex
+	target      RouteTarget
+	gracePools  []*dns.FakeIPPool
+	policyEpoch atomic.Uint64
+
+	vpnIDMu       sync.RWMutex
+	vpnIDPIDs     []int
+	vpnIdentities []darwin.ProcessIdentity
 
 	tcpFlowsMu     sync.Mutex
 	activeTCPFlows map[tcpFlowKey]*tcpFlowState
@@ -100,10 +433,21 @@ type Router struct {
 	resetTargetIPs map[netip.Addr]time.Time
 	resetNowFn     func() time.Time
 
-	rawSender     *rawSender
-	rawSendFn     func(uint32, []byte) error
-	scanSocketsFn func() ([]darwin.SocketEndpoint, error)
-	bindDirectUDP func(context.Context, uint32) (net.PacketConn, error)
+	vpnDNSMu       sync.Mutex
+	vpnDNSCache    map[vpnDNSCacheKey]vpnDNSCacheEntry
+	vpnDNSInflight map[vpnDNSCacheKey]*vpnDNSInflight
+	dnsTxSeq       atomic.Uint32
+
+	rawSender       *rawSender
+	rawSendFn       func(uint32, []byte) error
+	scanSocketsFn   func() ([]darwin.SocketEndpoint, error)
+	pidOwnsSocketFn func(darwin.ProcessIdentity, uint8, uint16, netip.Addr, uint16) bool
+	bindDirectUDP   func(context.Context, uint32) (net.PacketConn, error)
+	scanSF          scanSingleflight
+	browserResetNeg *negResetLRU
+	tombstones      *socketTombstoneCache
+	noALogLimiter   *noARecordLogLimiter
+	janitorWakeC    chan struct{}
 
 	stk     *stack.Stack
 	linkEP  *channel.Endpoint
@@ -128,21 +472,28 @@ func NewRouter(
 	ctx, cancel := context.WithCancel(context.Background())
 	rs := newRawSender()
 	r := &Router{
-		utunFile:       utunFile,
-		policy:         pol,
-		pool:           pool,
-		dnsSrv:         dnsSrv,
-		egress:         eg,
-		pf:             pf,
-		logs:           logs,
-		activeTCPFlows: make(map[tcpFlowKey]*tcpFlowState),
-		resetTargetIPs: make(map[netip.Addr]time.Time),
-		resetNowFn:     time.Now,
-		rawSender:      rs,
-		rawSendFn:      rs.SendBoundIF,
-		scanSocketsFn:  darwin.ScanSockets,
-		ctx:            ctx,
-		cancel:         cancel,
+		utunFile:        utunFile,
+		policy:          pol,
+		pool:            pool,
+		dnsSrv:          dnsSrv,
+		egress:          eg,
+		pf:              pf,
+		logs:            logs,
+		activeTCPFlows:  make(map[tcpFlowKey]*tcpFlowState),
+		resetTargetIPs:  make(map[netip.Addr]time.Time),
+		resetNowFn:      time.Now,
+		vpnDNSCache:     make(map[vpnDNSCacheKey]vpnDNSCacheEntry),
+		vpnDNSInflight:  make(map[vpnDNSCacheKey]*vpnDNSInflight),
+		rawSender:       rs,
+		rawSendFn:       rs.SendBoundIF,
+		scanSocketsFn:   nil, // Production uses targeted PidOwnsSocket; tests may inject scanSocketsFn.
+		pidOwnsSocketFn: darwin.PidOwnsSocket,
+		browserResetNeg: newNegResetLRU(browserResetNegCap),
+		tombstones:      newSocketTombstoneCache(socketTombstoneCap, socketTombstoneTTL),
+		noALogLimiter:   newNoARecordLogLimiter(noARecordLogTTL, noARecordLogCap),
+		janitorWakeC:    make(chan struct{}, 1),
+		ctx:             ctx,
+		cancel:          cancel,
 		bufPool: sync.Pool{
 			New: func() any {
 				b := make([]byte, 4+maxPacketBuf)
@@ -150,11 +501,42 @@ func NewRouter(
 			},
 		},
 	}
+	r.policyEpoch.Store(1)
 	r.nat = NewNATTable(MaxUDPNATFlows, func(fip netip.Addr) {
 		if p := r.getPool(); p != nil {
 			p.Release(fip)
 		}
 	})
+	r.nat.onEvict = func(ent *NATEntry) {
+		if r.closed.Load() || ent == nil {
+			return
+		}
+		ent.mu.Lock()
+		decided := ent.Decided
+		vpnOwned := ent.VPNOwned
+		ep := ent.PolicyEpoch
+		pid := ent.OwnerPID
+		ssec := ent.OwnerStartSec
+		susec := ent.OwnerStartUsec
+		ent.mu.Unlock()
+		if !decided || ep != r.currentPolicyEpoch() {
+			return
+		}
+		fk := flowEpochKey{
+			proto:   syscall.IPPROTO_UDP,
+			srcIP:   ent.Key.Src.Addr().Unmap(),
+			srcPort: ent.Key.Src.Port(),
+			dstIP:   ent.Key.Initial.Addr().Unmap(),
+			dstPort: ent.Key.Initial.Port(),
+			epoch:   ep,
+		}
+		r.tombstones.Add(fk, vpnOwned, darwin.ProcessIdentity{
+			PID:       pid,
+			StartSec:  ssec,
+			StartUsec: susec,
+		})
+		r.janitorWake()
+	}
 
 	if err := r.initGVisor(); err != nil {
 		cancel()
@@ -205,7 +587,7 @@ func (r *Router) initGVisor() error {
 		{Destination: header.IPv6EmptySubnet, NIC: nicID},
 	})
 
-	tcpFwd := tcp.NewForwarder(s, 128<<10, 1024, r.handleTCPForward)
+	tcpFwd := tcp.NewForwarder(s, 128<<10, 2048, r.handleTCPForward)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
 	r.stk = s
@@ -213,10 +595,92 @@ func (r *Router) initGVisor() error {
 	return nil
 }
 
+func equalIntSlices(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Router) currentPolicyEpoch() uint64 {
+	ep := r.policyEpoch.Load()
+	if ep == 0 {
+		return 1
+	}
+	return ep
+}
+
+// BumpPolicyEpoch atomically advances the monotonic policy epoch, invalidating cached
+// browser-reset negative entries, post-close tombstones, and stale NAT entries.
+func (r *Router) BumpPolicyEpoch() uint64 {
+	next := r.policyEpoch.Add(1)
+	r.browserResetNeg.Clear()
+	r.tombstones.Clear()
+	if r.nat != nil {
+		r.nat.EvictOtherEpoch(next)
+	}
+	return next
+}
+
+func (r *Router) janitorWake() {
+	if r.janitorWakeC == nil {
+		return
+	}
+	select {
+	case r.janitorWakeC <- struct{}{}:
+	default:
+	}
+}
+
 func (r *Router) UpdateTarget(t RouteTarget) {
+	// Make a defensive copy of VPNPIDs so callers mutating slices cannot race.
+	if len(t.VPNPIDs) > 0 {
+		cp := make([]int, len(t.VPNPIDs))
+		copy(cp, t.VPNPIDs)
+		t.VPNPIDs = cp
+	}
 	r.targetMu.Lock()
+	prev := r.target
 	r.target = t
 	r.targetMu.Unlock()
+
+	pidChanged := prev.ProxyPID != t.ProxyPID || !equalIntSlices(prev.VPNPIDs, t.VPNPIDs)
+	if pidChanged && r.scanSocketsFn == nil {
+		pids := allVPNPIDs(t)
+		var ids []darwin.ProcessIdentity
+		if len(pids) > 0 {
+			ids = darwin.GetProcessIdentities(pids)
+		}
+		r.vpnIDMu.Lock()
+		r.vpnIDPIDs = append([]int(nil), pids...)
+		r.vpnIdentities = ids
+		r.vpnIDMu.Unlock()
+	} else if pidChanged {
+		r.vpnIDMu.Lock()
+		r.vpnIDPIDs = nil
+		r.vpnIdentities = nil
+		r.vpnIDMu.Unlock()
+	}
+
+	vpnOrPolicyChanged := prev.VPNIfIndex != t.VPNIfIndex ||
+		prev.VPNIP != t.VPNIP ||
+		prev.PhyIfIndex != t.PhyIfIndex ||
+		prev.PhyIP != t.PhyIP ||
+		prev.ProxyPort != t.ProxyPort ||
+		prev.VPNTransitioning != t.VPNTransitioning ||
+		pidChanged
+	if vpnOrPolicyChanged {
+		r.BumpPolicyEpoch()
+	}
+
+	if prev.VPNIfIndex != t.VPNIfIndex || dnsListKey(prev.VPNDNSServers) != dnsListKey(t.VPNDNSServers) {
+		r.clearVPNDNSCache()
+	}
 }
 
 func (r *Router) getTarget() RouteTarget {
@@ -268,18 +732,79 @@ func (r *Router) Close() {
 	r.wg.Wait()
 }
 
+func (r *Router) hasJanitorWork() bool {
+	if r.nat != nil && r.nat.Len() > 0 {
+		return true
+	}
+	if r.tombstones != nil && r.tombstones.Len() > 0 {
+		return true
+	}
+	r.tcpFlowsMu.Lock()
+	hasPendingTCP := false
+	for _, st := range r.activeTCPFlows {
+		if !st.adopted {
+			hasPendingTCP = true
+			break
+		}
+	}
+	r.tcpFlowsMu.Unlock()
+	if hasPendingTCP {
+		return true
+	}
+	r.resetTargetsMu.RLock()
+	hasReset := len(r.resetTargetIPs) > 0
+	r.resetTargetsMu.RUnlock()
+	return hasReset
+}
+
 func (r *Router) natJanitorLoop() {
 	defer r.wg.Done()
-	tk := time.NewTicker(10 * time.Second)
-	defer tk.Stop()
+	var tk *time.Ticker
+	var tickC <-chan time.Time
+	stopTicker := func() {
+		if tk != nil {
+			tk.Stop()
+			tk = nil
+			tickC = nil
+		}
+	}
+	ensureTicker := func() {
+		if tk == nil {
+			tk = time.NewTicker(10 * time.Second)
+			tickC = tk.C
+		}
+	}
+	defer stopTicker()
+
+	if r.hasJanitorWork() {
+		ensureTicker()
+	}
+
+	var natWakeC <-chan struct{}
+	if r.nat != nil {
+		natWakeC = r.nat.WakeC()
+	}
+
 	for {
 		select {
 		case <-r.ctx.Done():
 			return
-		case <-tk.C:
-			r.nat.EvictExpired()
+		case <-natWakeC:
+			ensureTicker()
+		case <-r.janitorWakeC:
+			ensureTicker()
+		case <-tickC:
+			if r.nat != nil {
+				r.nat.EvictExpired()
+			}
 			r.pruneStalePendingTCPFlows()
 			r.pruneExpiredResetTargets()
+			if r.tombstones != nil {
+				r.tombstones.Prune()
+			}
+			if !r.hasJanitorWork() {
+				stopTicker()
+			}
 		}
 	}
 }
@@ -309,6 +834,7 @@ func (r *Router) addResetTargetIP(ip netip.Addr, ttl time.Duration) {
 	}
 	r.resetTargetIPs[ip] = exp
 	r.resetTargetsMu.Unlock()
+	r.janitorWake()
 }
 
 func (r *Router) hasResetTargetIP(ip netip.Addr) bool {
@@ -409,10 +935,45 @@ func (r *Router) hasTCPFlow(k tcpFlowKey) bool {
 
 func (r *Router) addTCPFlowPending(k tcpFlowKey) {
 	r.tcpFlowsMu.Lock()
-	if _, exists := r.activeTCPFlows[k]; !exists {
+	_, exists := r.activeTCPFlows[k]
+	if !exists {
 		r.activeTCPFlows[k] = &tcpFlowState{adopted: false, seenAt: time.Now()}
 	}
 	r.tcpFlowsMu.Unlock()
+	if !exists {
+		r.janitorWake()
+	}
+}
+
+func (r *Router) markTCPFlowDialing(k tcpFlowKey, host string, evalIP netip.Addr, act policy.Action, cancel context.CancelFunc) {
+	if k == (tcpFlowKey{}) {
+		return
+	}
+	r.tcpFlowsMu.Lock()
+	r.activeTCPFlows[k] = &tcpFlowState{
+		adopted:       true,
+		seenAt:        time.Now(),
+		effectiveHost: host,
+		evalIP:        evalIP,
+		action:        act,
+		cancel:        cancel,
+	}
+	r.tcpFlowsMu.Unlock()
+}
+
+func (r *Router) completeTCPFlowAdoption(k tcpFlowKey, ep tcpip.Endpoint, clientConn, upConn net.Conn) bool {
+	if k == (tcpFlowKey{}) {
+		return true
+	}
+	r.tcpFlowsMu.Lock()
+	st, ok := r.activeTCPFlows[k]
+	if ok {
+		st.ep = ep
+		st.clientConn = clientConn
+		st.upConn = upConn
+	}
+	r.tcpFlowsMu.Unlock()
+	return ok
 }
 
 func (r *Router) markTCPFlowAdopted(k tcpFlowKey, ep tcpip.Endpoint, clientConn net.Conn) {
@@ -458,8 +1019,23 @@ func (r *Router) removeTCPFlow(k tcpFlowKey) {
 		return
 	}
 	r.tcpFlowsMu.Lock()
-	delete(r.activeTCPFlows, k)
+	st, ok := r.activeTCPFlows[k]
+	if ok {
+		delete(r.activeTCPFlows, k)
+	}
 	r.tcpFlowsMu.Unlock()
+	if ok && st.adopted && !r.closed.Load() && r.tombstones != nil {
+		fk := flowEpochKey{
+			proto:   syscall.IPPROTO_TCP,
+			srcIP:   k.SrcIP.Unmap(),
+			srcPort: k.SrcPort,
+			dstIP:   k.DstIP.Unmap(),
+			dstPort: k.DstPort,
+			epoch:   r.currentPolicyEpoch(),
+		}
+		r.tombstones.Add(fk, st.vpnOwned, darwin.ProcessIdentity{})
+		r.janitorWake()
+	}
 }
 
 func (r *Router) removePendingTCPFlow(k tcpFlowKey) bool {
@@ -504,6 +1080,9 @@ func (r *Router) EvictChangedFlows(pol *policy.Engine) int {
 	r.tcpFlowsMu.Unlock()
 
 	for _, st := range evictedTCP {
+		if st.cancel != nil {
+			st.cancel()
+		}
 		if st.ep != nil {
 			st.ep.Abort()
 		}
@@ -577,10 +1156,11 @@ func (r *Router) utunReadLoop() {
 			continue
 		}
 		family := binary.BigEndian.Uint32(buf[:4])
-		pktCopy := append([]byte(nil), buf[4:n]...)
+		// Every async consumer inside ingestUTUNPacket (gVisor buffer.MakeWithData,
+		// DNS query goroutine, ICMP goroutine, NATEntry pending/orig buffers) makes its
+		// own owned copy before returning, so bufPtr is safely recycled right afterward.
+		r.ingestUTUNPacket(family, buf[4:n])
 		r.bufPool.Put(bufPtr)
-
-		r.ingestUTUNPacket(family, pktCopy)
 	}
 }
 
@@ -607,7 +1187,17 @@ func (r *Router) writeRawUTUNPacket(family uint32, ipBytes []byte) {
 	if r.utunFile == nil || len(ipBytes) == 0 {
 		return
 	}
-	frame := make([]byte, 4+len(ipBytes))
+	need := 4 + len(ipBytes)
+	if need <= 4+maxPacketBuf {
+		bufPtr := r.bufPool.Get().(*[]byte)
+		frame := (*bufPtr)[:need]
+		binary.BigEndian.PutUint32(frame[:4], family)
+		copy(frame[4:], ipBytes)
+		_, _ = r.utunFile.Write(frame)
+		r.bufPool.Put(bufPtr)
+		return
+	}
+	frame := make([]byte, need)
 	binary.BigEndian.PutUint32(frame[:4], family)
 	copy(frame[4:], ipBytes)
 	_, _ = r.utunFile.Write(frame)
@@ -645,23 +1235,41 @@ func (r *Router) ingestUTUNPacket(family uint32, ipPkt []byte) {
 				DstPort: binary.BigEndian.Uint16(ipPkt[ihl+2 : ihl+4]),
 			}
 			flags := ipPkt[ihl+13]
-			if (flags&0x02) == 0 && (flags&0x04) == 0 {
-			if !r.hasTCPFlow(flowKey) {
-				t := r.getTarget()
-				if (flowKey.DstPort == 80 || flowKey.DstPort == 443) && r.isBrowserResetCandidate(flowKey.SrcIP, flowKey.SrcPort, flowKey.DstIP, flowKey.DstPort, syscall.IPPROTO_TCP, t) {
-					if rst := BuildIPv4TCPRST(ipPkt); rst != nil {
-						r.writeRawUTUNPacket(syscall.AF_INET, rst)
+			synSet := (flags & 0x02) != 0
+			rstSet := (flags & 0x04) != 0
+			ackSet := (flags & 0x10) != 0
+			// Mandatory eviction on SYN and RST BEFORE adoption logic so reused
+			// browser ephemeral ports are never suppressed by negative caches.
+			if synSet || rstSet {
+				ep := r.currentPolicyEpoch()
+				fk := flowEpochKey{
+					proto:   syscall.IPPROTO_TCP,
+					srcIP:   flowKey.SrcIP,
+					srcPort: flowKey.SrcPort,
+					dstIP:   flowKey.DstIP,
+					dstPort: flowKey.DstPort,
+					epoch:   ep,
+				}
+				r.browserResetNeg.Delete(fk)
+				r.tombstones.Delete(fk)
+			}
+			if !synSet && !rstSet {
+				if !r.hasTCPFlow(flowKey) {
+					t := r.getTarget()
+					if ackSet && (flowKey.DstPort == 80 || flowKey.DstPort == 443) && r.isBrowserResetCandidate(flowKey.SrcIP, flowKey.SrcPort, flowKey.DstIP, flowKey.DstPort, syscall.IPPROTO_TCP, t) {
+						if rst := BuildIPv4TCPRST(ipPkt); rst != nil {
+							r.writeRawUTUNPacket(syscall.AF_INET, rst)
+						}
+						return
 					}
+					// Zero-collateral passthrough for all other unknown mid-stream TCP flows
+					// (e.g. AntiGravity language_server, Happ Tunnel, OpenVPN Connect, ssh, etc.)
+					r.passthroughIPv4Packet(flowKey.SrcIP, t, ipPkt)
 					return
 				}
-				// Zero-collateral passthrough for all other unknown mid-stream TCP flows
-				// (e.g. AntiGravity language_server, Happ Tunnel, OpenVPN Connect, ssh, etc.)
-				r.passthroughIPv4Packet(flowKey.SrcIP, t, ipPkt)
-				return
-			}
-			} else if (flags&0x02) != 0 && (flags&0x04) == 0 {
+			} else if synSet && !rstSet {
 				r.addTCPFlowPending(flowKey)
-			} else if (flags&0x04) != 0 {
+			} else if rstSet {
 				if !r.removePendingTCPFlow(flowKey) && !r.hasTCPFlow(flowKey) {
 					r.passthroughIPv4Packet(flowKey.SrcIP, r.getTarget(), ipPkt)
 					return
@@ -700,6 +1308,86 @@ func (r *Router) ingestUTUNPacket(family uint32, ipPkt []byte) {
 	}
 }
 
+func (r *Router) lookupFakeDomainAndAcquire(dstIP netip.Addr) (isFakeIP bool, fakeDomain string, orphanFake bool, release func()) {
+	t := r.getTarget()
+	pool := r.getPool()
+	if pool != nil && pool.Contains(dstIP) {
+		dom, _ := pool.Acquire(dstIP)
+		return true, dom, false, func() { pool.Release(dstIP) }
+	}
+	if dom, ok := r.lookupGraceFakeDomain(dstIP); ok {
+		return true, dom, false, func() {}
+	}
+	if dns.IsCandidateFakeIP(dstIP) && (!t.VPNIP.IsValid() || !r.isCandidateFakePoolVPNRange(t, dstIP)) {
+		return false, "", true, func() {}
+	}
+	return false, "", false, func() {}
+}
+
+func (r *Router) logVPNDNSResolveError(kind, host string, err error) {
+	if r.logs == nil || err == nil {
+		return
+	}
+	if errors.Is(err, errVPNNoARecord) {
+		if !r.noALogLimiter.Allow(host) {
+			return
+		}
+	}
+	r.logs.Warn("vpn", "%s for %s: %v", kind, host, err)
+}
+
+func (r *Router) dialUpstreamTCP(flowCtx context.Context, t RouteTarget, act policy.Action, isFakeIP bool, effectiveHost string, dstIP netip.Addr, dstPort uint16) (net.Conn, error) {
+	dialAP := netip.AddrPortFrom(dstIP, dstPort)
+	if act == policy.ActionDirect {
+		if isFakeIP {
+			if effectiveHost == "" {
+				return nil, errors.New("empty fakeip domain")
+			}
+			ips, rerr := r.resolveDirectAs(flowCtx, effectiveHost)
+			if rerr != nil {
+				if errors.Is(rerr, dns.ErrDNSSinkholed) && r.logs != nil {
+					r.logs.Warn("dns", "dns: domain %s poisoned/blocked by ISP DNS — failing closed without VPN fallback", effectiveHost)
+				}
+				return nil, rerr
+			}
+			return r.dialTCPDirectCandidates(t, ips, dstPort)
+		}
+		if r.egress == nil || t.PhyIfIndex == 0 {
+			return nil, errors.New("no physical egress")
+		}
+		return r.dialTCPDirectWithPF(t, dialAP)
+	}
+
+	// ActionVPN
+	if t.VPNIfIndex > 0 {
+		if isFakeIP {
+			ips, rerr := r.resolveVPNAs(flowCtx, effectiveHost, t.VPNIfIndex, t.VPNDNSServers)
+			if rerr != nil {
+				r.logVPNDNSResolveError("vpn dns resolve failed", effectiveHost, rerr)
+				return nil, rerr
+			}
+			upConn, err := r.dialTCPVPNCandidates(flowCtx, t.VPNIfIndex, ips, dstPort)
+			if err != nil && r.logs != nil {
+				r.logs.Warn("vpn", "vpn tcp dial failed for %s (%v:%d): %v", effectiveHost, ips, dstPort, err)
+			}
+			return upConn, err
+		}
+		upConn, err := r.dialTCPVPNCandidates(flowCtx, t.VPNIfIndex, []netip.Addr{dstIP}, dstPort)
+		if err != nil && r.logs != nil {
+			r.logs.Warn("vpn", "vpn tcp dial failed for %s: %v", dialAP, err)
+		}
+		return upConn, err
+	}
+	if t.ProxyPort > 0 {
+		upConn, err := DialProxyTCP(flowCtx, t.ProxyPort, effectiveHost, dialAP, 6*time.Second)
+		if err != nil && r.logs != nil {
+			r.logs.Warn("vpn", "proxy tcp dial failed for %s (%s): %v", effectiveHost, dialAP, err)
+		}
+		return upConn, err
+	}
+	return nil, errors.New("no vpn egress")
+}
+
 func (r *Router) handleTCPForward(req *tcp.ForwarderRequest) {
 	id := req.ID()
 	srcIP, _ := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
@@ -725,24 +1413,114 @@ func (r *Router) handleTCPForward(req *tcp.ForwarderRequest) {
 		}
 	}
 
+	isFakeIP, fakeDomain, orphanFake, releaseFake := r.lookupFakeDomainAndAcquire(dstIP)
+	if orphanFake {
+		releaseFake()
+		r.removeTCPFlow(flowKey)
+		req.Complete(true)
+		return
+	}
+
+	// Fast-accept path when local handling or TLS ClientHello SNI peek is required:
+	// - Port 53 local DNS responder
+	// - Non-Fake-IP sockets owned by VPN daemon PIDs
+	// - Non-Fake-IP TLS (443/8443) requiring SNI peek before policy evaluation
+	vpnPIDs := allVPNPIDs(t)
+	vpnOwnedChecked := false
+	vpnOwnedRaw := false
+	if !isFakeIP && len(vpnPIDs) > 0 && !dstIP.IsLoopback() {
+		vpnOwnedChecked = true
+		vpnOwnedRaw, _ = r.isSocketOwnedByAnyPIDWithID(vpnPIDs, syscall.IPPROTO_TCP, srcIP, id.RemotePort, dstIP, dstPort)
+	}
+	needsEarlyAccept := dstPort == 53 || vpnOwnedRaw || (!isFakeIP && (dstPort == 443 || dstPort == 8443))
+
+	if needsEarlyAccept {
+		var wq waiter.Queue
+		ep, tcperr := req.CreateEndpoint(&wq)
+		if tcperr != nil {
+			releaseFake()
+			r.removeTCPFlow(flowKey)
+			req.Complete(true)
+			return
+		}
+		clientConn := gonet.NewTCPConn(&wq, ep)
+		r.markTCPFlowAdopted(flowKey, ep, clientConn)
+		req.Complete(false)
+
+		r.wg.Add(1)
+		go func() {
+			defer r.wg.Done()
+			defer releaseFake()
+			defer r.removeTCPFlow(flowKey)
+			defer clientConn.Close()
+			r.relayTCPFlowWithOwnership(flowKey, clientConn, dstIP, dstPort, id.RemotePort, vpnOwnedChecked, vpnOwnedRaw)
+		}()
+		return
+	}
+
+	// Deferred-handshake path (Fake-IP flows including TLS 443/8443, and non-TLS raw IPs):
+	// Resolve & dial upstream BEFORE completing the gVisor 3-way TCP handshake so any upstream
+	// DNS/dial failure returns a clean SYN-RST instead of a mid-TLS connection reset by peer.
+	defer releaseFake()
+	if t.BlockDoH && (dstPort == 443 || dstPort == 853) && dns.IsKnownDoHHostname(fakeDomain) {
+		r.removeTCPFlow(flowKey)
+		req.Complete(true)
+		return
+	}
+	var evalIP netip.Addr
+	if !isFakeIP {
+		evalIP = dstIP
+	}
+	act := r.policy.Evaluate(fakeDomain, evalIP)
+	if act == policy.ActionBlock {
+		r.removeTCPFlow(flowKey)
+		req.Complete(true)
+		return
+	}
+
+	flowCtx, flowCancel := context.WithCancel(r.ctx)
+	r.markTCPFlowDialing(flowKey, fakeDomain, evalIP, act, flowCancel)
+
+	upConn, err := r.dialUpstreamTCP(flowCtx, t, act, isFakeIP, fakeDomain, dstIP, dstPort)
+	if err != nil {
+		flowCancel()
+		r.removeTCPFlow(flowKey)
+		req.Complete(true)
+		return
+	}
+
 	var wq waiter.Queue
 	ep, tcperr := req.CreateEndpoint(&wq)
 	if tcperr != nil {
+		flowCancel()
+		_ = upConn.Close()
 		r.removeTCPFlow(flowKey)
 		req.Complete(true)
 		return
 	}
 	clientConn := gonet.NewTCPConn(&wq, ep)
-	r.markTCPFlowAdopted(flowKey, ep, clientConn)
 	req.Complete(false)
+
+	if !r.completeTCPFlowAdoption(flowKey, ep, clientConn, upConn) {
+		flowCancel()
+		ep.Abort()
+		_ = clientConn.Close()
+		_ = upConn.Close()
+		return
+	}
 
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+		defer flowCancel()
+		defer releaseFake()
 		defer r.removeTCPFlow(flowKey)
 		defer clientConn.Close()
-		r.relayTCPFlow(flowKey, clientConn, dstIP, dstPort, id.RemotePort)
+		defer upConn.Close()
+		bidirectionalCopy(clientConn, upConn)
 	}()
+	// Ownership of releaseFake transferred to relay goroutine above; prevent early defer release.
+	releaseFake = func() {}
 }
 
 func (r *Router) relayTCP(clientConn net.Conn, dstIP netip.Addr, dstPort uint16, clientSrcPort uint16) {
@@ -750,19 +1528,15 @@ func (r *Router) relayTCP(clientConn net.Conn, dstIP netip.Addr, dstPort uint16,
 }
 
 func (r *Router) relayTCPFlow(flowKey tcpFlowKey, clientConn net.Conn, dstIP netip.Addr, dstPort uint16, clientSrcPort uint16) {
+	r.relayTCPFlowWithOwnership(flowKey, clientConn, dstIP, dstPort, clientSrcPort, false, false)
+}
+
+func (r *Router) relayTCPFlowWithOwnership(flowKey tcpFlowKey, clientConn net.Conn, dstIP netip.Addr, dstPort uint16, clientSrcPort uint16, vpnOwnedChecked bool, vpnOwnedPreset bool) {
 	t := r.getTarget()
 
-	pool := r.getPool()
-	var fakeDomain string
-	isFakeIP := false
-	if pool != nil && pool.Contains(dstIP) {
-		isFakeIP = true
-		fakeDomain, _ = pool.Acquire(dstIP)
-		defer pool.Release(dstIP)
-	} else if dom, ok := r.lookupGraceFakeDomain(dstIP); ok {
-		isFakeIP = true
-		fakeDomain = dom
-	} else if dns.IsCandidateFakeIP(dstIP) && (!t.VPNIP.IsValid() || !r.isCandidateFakePoolVPNRange(t, dstIP)) {
+	isFakeIP, fakeDomain, orphanFake, releaseFake := r.lookupFakeDomainAndAcquire(dstIP)
+	defer releaseFake()
+	if orphanFake {
 		// Orphaned Fake-IP from an older/wiped pool: reject cleanly instead of dialing a synthetic IP.
 		return
 	}
@@ -770,7 +1544,11 @@ func (r *Router) relayTCPFlow(flowKey tcpFlowKey, clientConn net.Conn, dstIP net
 	// VPN-daemon exemption in BOTH TUN and Proxy modes BEFORE transparent DNS interception & ActionVPN
 	vpnPIDs := allVPNPIDs(t)
 	if !isFakeIP && len(vpnPIDs) > 0 && !dstIP.IsLoopback() {
-		if r.isSocketOwnedByAnyPID(vpnPIDs, syscall.IPPROTO_TCP, clientSrcPort, dstIP, dstPort) {
+		isOwned := vpnOwnedPreset
+		if !vpnOwnedChecked {
+			isOwned, _ = r.isSocketOwnedByAnyPIDWithID(vpnPIDs, syscall.IPPROTO_TCP, flowKey.SrcIP, clientSrcPort, dstIP, dstPort)
+		}
+		if isOwned {
 			if t.ProxyPID > 0 && t.VPNIfIndex == 0 && dstPort != 53 && t.OnProxyPeerDiscovered != nil && !dns.IsKnownDoHBootstrapIP(dstIP) {
 				go t.OnProxyPeerDiscovered(dstIP)
 			}
@@ -828,72 +1606,9 @@ func (r *Router) relayTCPFlow(flowKey tcpFlowKey, clientConn net.Conn, dstIP net
 	}
 	r.setTCPFlowDecision(flowKey, effectiveHost, evalIP, act, false)
 
-	var upConn net.Conn
-	var err error
-	dialAP := netip.AddrPortFrom(dstIP, dstPort)
-
-	if act == policy.ActionDirect {
-		if isFakeIP {
-			if effectiveHost == "" {
-				return
-			}
-			ips, rerr := r.resolveDirectAs(r.ctx, effectiveHost)
-			if rerr != nil {
-				if errors.Is(rerr, dns.ErrDNSSinkholed) && r.logs != nil {
-					r.logs.Warn("dns", "dns: domain %s poisoned/blocked by ISP DNS — failing closed without VPN fallback", effectiveHost)
-				}
-				return
-			}
-			upConn, err = r.dialTCPDirectCandidates(t, ips, dstPort)
-			if err != nil {
-				return
-			}
-		} else {
-			if r.egress == nil || t.PhyIfIndex == 0 {
-				return
-			}
-			upConn, err = r.dialTCPDirectWithPF(t, dialAP)
-			if err != nil {
-				return
-			}
-		}
-	} else { // ActionVPN
-		if t.VPNIfIndex > 0 {
-			if isFakeIP {
-				ips, rerr := r.resolveVPNAs(r.ctx, effectiveHost, t.VPNIfIndex, t.VPNDNSServers)
-				if rerr != nil {
-					if r.logs != nil {
-						r.logs.Warn("vpn", "vpn dns resolve failed for %s: %v", effectiveHost, rerr)
-					}
-					return
-				}
-				upConn, err = r.dialTCPVPNCandidates(r.ctx, t.VPNIfIndex, ips, dstPort)
-				if err != nil {
-					if r.logs != nil {
-						r.logs.Warn("vpn", "vpn tcp dial failed for %s (%v:%d): %v", effectiveHost, ips, dstPort, err)
-					}
-					return
-				}
-			} else {
-				upConn, err = dialTCPBoundIF(r.ctx, t.VPNIfIndex, dialAP, 6*time.Second)
-				if err != nil {
-					if r.logs != nil {
-						r.logs.Warn("vpn", "vpn tcp dial failed for %s: %v", dialAP, err)
-					}
-					return
-				}
-			}
-		} else if t.ProxyPort > 0 {
-			upConn, err = DialProxyTCP(r.ctx, t.ProxyPort, effectiveHost, dialAP, 6*time.Second)
-			if err != nil {
-				if r.logs != nil {
-					r.logs.Warn("vpn", "proxy tcp dial failed for %s (%s): %v", effectiveHost, dialAP, err)
-				}
-				return
-			}
-		} else {
-			return
-		}
+	upConn, err := r.dialUpstreamTCP(r.ctx, t, act, isFakeIP, effectiveHost, dstIP, dstPort)
+	if err != nil {
+		return
 	}
 	defer upConn.Close()
 
@@ -950,8 +1665,9 @@ func bidirectionalCopy(a, b net.Conn) {
 	wg.Add(2)
 	copyOne := func(dst, src net.Conn) {
 		defer wg.Done()
-		buf := make([]byte, 32*1024)
-		_, _ = io.CopyBuffer(dst, src, buf)
+		bp := relayBufPool.Get().(*[]byte)
+		defer relayBufPool.Put(bp)
+		_, _ = io.CopyBuffer(dst, src, *bp)
 		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
@@ -974,6 +1690,7 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 	srcAP := netip.AddrPortFrom(srcIP, srcPort)
 	dstAP := netip.AddrPortFrom(dstIP, dstPort)
 	t := r.getTarget()
+	epoch := r.currentPolicyEpoch()
 	pool := r.getPool()
 	isFake := pool != nil && pool.Contains(dstIP)
 	var graceDomain string
@@ -984,11 +1701,20 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 		}
 	}
 
-	// VPN-daemon exemption in BOTH TUN and Proxy modes BEFORE transparent DNS interception & BlockDoH
+	// Look up NAT BEFORE any proc_pidfdinfo ownership query so established UDP flows
+	// pay zero CGO/syscall overhead on the packet hot path.
+	key := NATKey{Src: srcAP, Initial: dstAP}
+	ent, ok := r.nat.GetForEpoch(key, epoch)
+
 	vpnPIDs := allVPNPIDs(t)
 	vpnOwned := false
-	if !isFake && len(vpnPIDs) > 0 && !dstIP.IsLoopback() && (!t.FakeDNSIP.IsValid() || dstIP != t.FakeDNSIP) {
-		vpnOwned = r.isSocketOwnedByAnyPID(vpnPIDs, syscall.IPPROTO_UDP, srcPort, dstIP, dstPort)
+	var matchedID darwin.ProcessIdentity
+	if ok {
+		ent.mu.Lock()
+		vpnOwned = ent.VPNOwned
+		ent.mu.Unlock()
+	} else if !isFake && len(vpnPIDs) > 0 && !dstIP.IsLoopback() && (!t.FakeDNSIP.IsValid() || dstIP != t.FakeDNSIP) {
+		vpnOwned, matchedID = r.isSocketOwnedByAnyPIDWithID(vpnPIDs, syscall.IPPROTO_UDP, srcIP, srcPort, dstIP, dstPort)
 	}
 
 	// Transparent UDP/53 DNS interception regardless of dstIP, preserving dstAP as reply source
@@ -1014,14 +1740,17 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 		return
 	}
 
-	key := NATKey{Src: srcAP, Initial: dstAP}
-	ent, ok := r.nat.Get(key)
+	// Fail closed for ambiguous UDP during unresolved VPN transitions.
+	if !ok && t.VPNTransitioning && !vpnOwned && !isFake && dstPort != 53 {
+		return
+	}
+
 	if !ok {
 		// Unknown non-Initial QUIC short-header packets:
 		// reset pre-existing browser QUIC sessions bound to VPNIP (User Q1) while passing through VPN/non-browser UDP.
 		if dstPort == 443 && (len(payload) == 0 || (payload[0]&0x80) == 0) {
 			if !isFake {
-				if t.VPNIP.IsValid() && srcIP == t.VPNIP && r.isBrowserResetCandidate(srcIP, srcPort, dstIP, dstPort, syscall.IPPROTO_UDP, t) {
+				if !vpnOwned && t.VPNIP.IsValid() && srcIP == t.VPNIP && r.isBrowserResetCandidate(srcIP, srcPort, dstIP, dstPort, syscall.IPPROTO_UDP, t) {
 					if unreach := BuildICMPv4PortUnreachable(ipPkt); unreach != nil {
 						r.writeRawUTUNPacket(syscall.AF_INET, unreach)
 					}
@@ -1073,14 +1802,23 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 		if quotedLen > len(ipPkt) {
 			quotedLen = len(ipPkt)
 		}
+		ownerClass := OwnerNonVPN
+		if vpnOwned {
+			ownerClass = OwnerVPN
+		}
 		ent = &NATEntry{
-			Key:        key,
-			TargetHost: fdom,
-			TargetIP:   dstAP,
-			FakeIP:     fip,
-			IsQUIC:     dstPort == 443,
-			VPNOwned:   vpnOwned,
-			LastOrigIP: append([]byte(nil), ipPkt[:quotedLen]...),
+			Key:            key,
+			TargetHost:     fdom,
+			TargetIP:       dstAP,
+			FakeIP:         fip,
+			IsQUIC:         dstPort == 443,
+			VPNOwned:       vpnOwned,
+			OwnerClass:     ownerClass,
+			OwnerPID:       matchedID.PID,
+			OwnerStartSec:  matchedID.StartSec,
+			OwnerStartUsec: matchedID.StartUsec,
+			PolicyEpoch:    epoch,
+			LastOrigIP:     append([]byte(nil), ipPkt[:quotedLen]...),
 		}
 		// VPN-daemon UDP guard: force direct immediately
 		if vpnOwned {
@@ -1118,8 +1856,12 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 				r.nat.Delete(key)
 				return
 			}
-			if err := r.ensureUDPUpstream(ent, ipPkt); err != nil {
+			pendingFlag, err := r.ensureUDPUpstreamAsyncEPERM(ent, ipPkt, pending, dstAP)
+			if err != nil {
 				r.nat.Delete(key)
+				return
+			}
+			if pendingFlag {
 				return
 			}
 			for _, p := range pending {
@@ -1134,19 +1876,46 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 	ent.mu.Unlock()
 
 	if needDial {
-		if err := r.ensureUDPUpstream(ent, ipPkt); err != nil {
+		pendingFlag, err := r.ensureUDPUpstreamAsyncEPERM(ent, ipPkt, [][]byte{payload}, dstAP)
+		if err != nil {
 			r.nat.Delete(key)
+			return
+		}
+		if pendingFlag {
 			return
 		}
 	}
 	r.sendUDPViaEntry(ent, payload, dstAP)
 }
 
+func (r *Router) handleDirectEPERM(ctx context.Context, phyIFName string) bool {
+	if r.pf == nil || phyIFName == "" {
+		return false
+	}
+	pctx, cancel := context.WithTimeout(ctx, epermRetryTimeout)
+	defer cancel()
+	installed, _, _ := r.pf.HandleDirectEPERM(pctx, phyIFName)
+	return installed
+}
+
 func (r *Router) ensureUDPUpstream(ent *NATEntry, origIP []byte) error {
+	_, err := r.ensureUDPUpstreamInternal(ent, origIP, nil, ent.Key.Initial, false)
+	return err
+}
+
+func (r *Router) ensureUDPUpstreamAsyncEPERM(ent *NATEntry, origIP []byte, retryPayloads [][]byte, dstAP netip.AddrPort) (deferred bool, err error) {
+	return r.ensureUDPUpstreamInternal(ent, origIP, retryPayloads, dstAP, true)
+}
+
+func (r *Router) ensureUDPUpstreamInternal(ent *NATEntry, origIP []byte, retryPayloads [][]byte, dstAP netip.AddrPort, allowAsyncEPERM bool) (deferred bool, err error) {
 	t := r.getTarget()
 	isFake := ent.FakeIP.IsValid()
 
 	ent.mu.Lock()
+	if ent.Dialing {
+		ent.mu.Unlock()
+		return true, nil
+	}
 	presetAct := ent.Action
 	ent.mu.Unlock()
 
@@ -1160,7 +1929,7 @@ func (r *Router) ensureUDPUpstream(ent *NATEntry, origIP []byte) error {
 		}
 		act = r.policy.Evaluate(ent.TargetHost, evalIP)
 		if act == policy.ActionBlock {
-			return errors.New("blocked by policy")
+			return false, errors.New("blocked by policy")
 		}
 		ent.mu.Lock()
 		ent.Action = act
@@ -1174,7 +1943,7 @@ func (r *Router) ensureUDPUpstream(ent *NATEntry, origIP []byte) error {
 				if errors.Is(err, dns.ErrDNSSinkholed) && r.logs != nil {
 					r.logs.Warn("dns", "dns: domain %s poisoned/blocked by ISP DNS — failing closed without VPN fallback", ent.TargetHost)
 				}
-				return err
+				return false, err
 			}
 			ent.mu.Lock()
 			ent.TargetIP = netip.AddrPortFrom(ip, ent.TargetIP.Port())
@@ -1183,31 +1952,78 @@ func (r *Router) ensureUDPUpstream(ent *NATEntry, origIP []byte) error {
 		if r.bindDirectUDP != nil {
 			pc, err := r.bindDirectUDP(r.ctx, t.PhyIfIndex)
 			if err != nil {
-				return err
+				return false, err
 			}
 			ent.mu.Lock()
 			ent.Conn = pc
 			ent.mu.Unlock()
 			go r.pumpUDPReplies(ent, pc)
-			return nil
+			return false, nil
 		}
 		if r.egress == nil || t.PhyIfIndex == 0 {
-			return errors.New("no physical egress")
+			return false, errors.New("no physical egress")
 		}
 		pc, _, err := r.egress.BindUDP(r.ctx, t.PhyIfIndex, false)
 		if err != nil && errors.Is(err, syscall.EPERM) && r.pf != nil && t.PhyIFName != "" {
-			if installed, _, _ := r.pf.HandleDirectEPERM(r.ctx, t.PhyIFName); installed {
+			if allowAsyncEPERM {
+				// Copy payloads so utunReadLoop scratch buffer can be recycled immediately.
+				var copies [][]byte
+				if len(retryPayloads) > 0 {
+					copies = make([][]byte, len(retryPayloads))
+					for i, p := range retryPayloads {
+						copies[i] = append([]byte(nil), p...)
+					}
+				}
+				phyIFName := t.PhyIFName
+				phyIfIdx := t.PhyIfIndex
+				key := ent.Key
+				ent.mu.Lock()
+				ent.Dialing = true
+				ent.mu.Unlock()
+				r.wg.Add(1)
+				go func() {
+					defer r.wg.Done()
+					defer func() {
+						ent.mu.Lock()
+						ent.Dialing = false
+						ent.mu.Unlock()
+					}()
+					if !r.handleDirectEPERM(r.ctx, phyIFName) {
+						r.nat.Delete(key)
+						return
+					}
+					pc2, _, err2 := r.egress.BindUDP(r.ctx, phyIfIdx, false)
+					if err2 != nil {
+						r.nat.Delete(key)
+						return
+					}
+					ent.mu.Lock()
+					if ent.Conn != nil || r.closed.Load() {
+						ent.mu.Unlock()
+						_ = pc2.Close()
+						return
+					}
+					ent.Conn = pc2
+					ent.mu.Unlock()
+					go r.pumpUDPReplies(ent, pc2)
+					for _, p := range copies {
+						r.sendUDPViaEntry(ent, p, dstAP)
+					}
+				}()
+				return true, nil
+			}
+			if r.handleDirectEPERM(r.ctx, t.PhyIFName) {
 				pc, _, err = r.egress.BindUDP(r.ctx, t.PhyIfIndex, false)
 			}
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		ent.mu.Lock()
 		ent.Conn = pc
 		ent.mu.Unlock()
 		go r.pumpUDPReplies(ent, pc)
-		return nil
+		return false, nil
 	}
 
 	// ActionVPN
@@ -1215,10 +2031,8 @@ func (r *Router) ensureUDPUpstream(ent *NATEntry, origIP []byte) error {
 		if isFake && ent.TargetHost != "" {
 			ips, err := r.resolveVPNAs(r.ctx, ent.TargetHost, t.VPNIfIndex, t.VPNDNSServers)
 			if err != nil {
-				if r.logs != nil {
-					r.logs.Warn("vpn", "vpn udp dns resolve failed for %s: %v", ent.TargetHost, err)
-				}
-				return err
+				r.logVPNDNSResolveError("vpn udp dns resolve failed", ent.TargetHost, err)
+				return false, err
 			}
 			ent.mu.Lock()
 			ent.TargetIP = netip.AddrPortFrom(ips[0], ent.TargetIP.Port())
@@ -1229,13 +2043,13 @@ func (r *Router) ensureUDPUpstream(ent *NATEntry, origIP []byte) error {
 			if r.logs != nil {
 				r.logs.Warn("vpn", "vpn udp bind failed on if=%d: %v", t.VPNIfIndex, err)
 			}
-			return err
+			return false, err
 		}
 		ent.mu.Lock()
 		ent.Conn = pc
 		ent.mu.Unlock()
 		go r.pumpUDPReplies(ent, pc)
-		return nil
+		return false, nil
 	}
 
 	if t.ProxyPort > 0 {
@@ -1247,15 +2061,15 @@ func (r *Router) ensureUDPUpstream(ent *NATEntry, origIP []byte) error {
 					r.writeRawUTUNPacket(syscall.AF_INET, unreach)
 				}
 			}
-			return err
+			return false, err
 		}
 		ent.mu.Lock()
 		ent.SOCKS5UDP = s5
 		ent.mu.Unlock()
 		go r.pumpSOCKS5UDPReplies(ent, s5)
-		return nil
+		return false, nil
 	}
-	return errors.New("no vpn upstream")
+	return false, errors.New("no vpn upstream")
 }
 
 func (r *Router) sendUDPViaEntry(ent *NATEntry, payload []byte, dstAP netip.AddrPort) {
@@ -1330,7 +2144,8 @@ func (r *Router) handleICMPv4(ipPkt []byte, ihl int) {
 	dstIP := netip.AddrFrom4(d4)
 	id := binary.BigEndian.Uint16(ipPkt[ihl+4 : ihl+6])
 	seq := binary.BigEndian.Uint16(ipPkt[ihl+6 : ihl+8])
-	payload := ipPkt[ihl+8:]
+	// Copy payload so utunReadLoop scratch buffer can be recycled safely.
+	payload := append([]byte(nil), ipPkt[ihl+8:]...)
 
 	var host string
 	targetIP := dstIP
@@ -1379,7 +2194,7 @@ func (r *Router) handleICMPv4(ipPkt []byte, ihl int) {
 			}
 			f, err = r.egress.OpenICMP(r.ctx, t.PhyIfIndex, false)
 			if err != nil && errors.Is(err, syscall.EPERM) && r.pf != nil && t.PhyIFName != "" {
-				if installed, _, _ := r.pf.HandleDirectEPERM(r.ctx, t.PhyIFName); installed {
+				if r.handleDirectEPERM(r.ctx, t.PhyIFName) {
 					f, err = r.egress.OpenICMP(r.ctx, t.PhyIfIndex, false)
 				}
 			}
@@ -1477,86 +2292,386 @@ func (r *Router) resolveVPNA(ctx context.Context, host string, vpnIfIdx uint32, 
 	return ips[0], nil
 }
 
+func dnsListKey(addrs []netip.Addr) string {
+	if len(addrs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, a := range addrs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(a.Unmap().String())
+	}
+	return b.String()
+}
+
+func (r *Router) clearVPNDNSCache() {
+	r.vpnDNSMu.Lock()
+	clear(r.vpnDNSCache)
+	r.vpnDNSMu.Unlock()
+}
+
+func buildVPNResolverCandidates(dnsServers []netip.Addr) []netip.Addr {
+	seen := make(map[netip.Addr]struct{}, len(dnsServers)+2)
+	candidates := make([]netip.Addr, 0, len(dnsServers)+2)
+	appendUnique := func(ip netip.Addr) {
+		ip = ip.Unmap()
+		if !ip.IsValid() || !ip.Is4() || ip.IsLoopback() || ip.IsUnspecified() {
+			return
+		}
+		if _, dup := seen[ip]; dup {
+			return
+		}
+		seen[ip] = struct{}{}
+		candidates = append(candidates, ip)
+	}
+	for _, s := range dnsServers {
+		appendUnique(s)
+	}
+	if len(candidates) < 2 {
+		appendUnique(netip.MustParseAddr("1.1.1.1"))
+		appendUnique(netip.MustParseAddr("8.8.8.8"))
+	}
+	if len(candidates) > 3 {
+		candidates = candidates[:3]
+	}
+	return candidates
+}
+
 func (r *Router) resolveVPNAs(ctx context.Context, host string, vpnIfIdx uint32, dnsServers []netip.Addr) ([]netip.Addr, error) {
-	if host == "" || vpnIfIdx == 0 {
+	normHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if normHost == "" || vpnIfIdx == 0 {
 		return nil, errors.New("cannot resolve over vpn")
 	}
-	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x4343, RecursionDesired: true})
-	_ = b.StartQuestions()
-	_ = b.Question(dnsmessage.Question{
-		Name:  dnsmessage.MustNewName(host + "."),
-		Type:  dnsmessage.TypeA,
-		Class: dnsmessage.ClassINET,
-	})
-	q, err := b.Finish()
+
+	candidates := buildVPNResolverCandidates(dnsServers)
+	fp := dnsListKey(candidates)
+	cacheKey := vpnDNSCacheKey{ifIdx: vpnIfIdx, host: normHost}
+
+	// Fast cache lookup & singleflight dedup
+	var staleFallback []netip.Addr
+	r.vpnDNSMu.Lock()
+	if r.vpnDNSCache == nil {
+		r.vpnDNSCache = make(map[vpnDNSCacheKey]vpnDNSCacheEntry)
+	}
+	if r.vpnDNSInflight == nil {
+		r.vpnDNSInflight = make(map[vpnDNSCacheKey]*vpnDNSInflight)
+	}
+	now := time.Now()
+	if ent, ok := r.vpnDNSCache[cacheKey]; ok && ent.dnsFingerprint == fp && len(ent.ips) > 0 {
+		if now.Before(ent.expiresAt) {
+			out := append([]netip.Addr(nil), ent.ips...)
+			r.vpnDNSMu.Unlock()
+			return out, nil
+		}
+		if now.Before(ent.staleUntil) {
+			staleFallback = append([]netip.Addr(nil), ent.ips...)
+		}
+	}
+	if fl, active := r.vpnDNSInflight[cacheKey]; active {
+		r.vpnDNSMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-fl.done:
+			if fl.err == nil && len(fl.ips) > 0 {
+				return append([]netip.Addr(nil), fl.ips...), nil
+			}
+			if len(staleFallback) > 0 {
+				return staleFallback, nil
+			}
+			return nil, fl.err
+		}
+	}
+	fl := &vpnDNSInflight{done: make(chan struct{})}
+	r.vpnDNSInflight[cacheKey] = fl
+	r.vpnDNSMu.Unlock()
+
+	ips, minTTL, err := r.resolveVPNLive(ctx, normHost, vpnIfIdx, candidates)
+
+	r.vpnDNSMu.Lock()
+	delete(r.vpnDNSInflight, cacheKey)
+	if err == nil && len(ips) > 0 {
+		ttl := time.Duration(minTTL) * time.Second
+		if ttl < minVPNDNSCacheTTL {
+			ttl = minVPNDNSCacheTTL
+		} else if ttl > maxVPNDNSCacheTTL {
+			ttl = maxVPNDNSCacheTTL
+		}
+		ts := time.Now()
+		r.vpnDNSCache[cacheKey] = vpnDNSCacheEntry{
+			ips:            append([]netip.Addr(nil), ips...),
+			expiresAt:      ts.Add(ttl),
+			staleUntil:     ts.Add(ttl + vpnDNSCacheStale),
+			dnsFingerprint: fp,
+		}
+		fl.ips = append([]netip.Addr(nil), ips...)
+	} else {
+		fl.err = err
+	}
+	close(fl.done)
+	r.vpnDNSMu.Unlock()
+
 	if err != nil {
+		if len(staleFallback) > 0 {
+			return staleFallback, nil
+		}
 		return nil, err
 	}
+	return ips, nil
+}
 
-	candidates := make([]netip.Addr, 0, len(dnsServers)+2)
-	for _, s := range dnsServers {
-		s = s.Unmap()
-		if s.IsValid() && s.Is4() && !s.IsLoopback() && !s.IsUnspecified() {
-			candidates = append(candidates, s)
-		}
-	}
-	if len(candidates) == 0 {
-		candidates = []netip.Addr{
-			netip.MustParseAddr("1.1.1.1"),
-			netip.MustParseAddr("8.8.8.8"),
-		}
-	}
+func (r *Router) resolveVPNLive(ctx context.Context, host string, vpnIfIdx uint32, candidates []netip.Addr) ([]netip.Addr, uint32, error) {
+	qctx, qcancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	defer qcancel()
 
-	var lastErr error
+	type resMsg struct {
+		ips    []netip.Addr
+		minTTL uint32
+		err    error
+	}
+	ch := make(chan resMsg, len(candidates))
 	for _, srv := range candidates {
-		conn, derr := dialUDPBoundIF(vpnIfIdx, netip.AddrPortFrom(srv, 53))
-		if derr != nil {
-			lastErr = derr
-			continue
+		go func(serverIP netip.Addr) {
+			ips, minTTL, err := r.querySingleVPNResolver(qctx, host, vpnIfIdx, serverIP)
+			ch <- resMsg{ips: ips, minTTL: minTTL, err: err}
+		}(srv)
+	}
+
+	seen := make(map[netip.Addr]struct{}, 8)
+	var merged []netip.Addr
+	var minTTL uint32
+	var lastErr error
+	var mergeTimer *time.Timer
+	var mergeC <-chan time.Time
+	defer func() {
+		if mergeTimer != nil {
+			mergeTimer.Stop()
 		}
-		dl := time.Now().Add(2 * time.Second)
-		if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-			dl = ctxDL
+	}()
+
+	remaining := len(candidates)
+	for remaining > 0 {
+		select {
+		case res := <-ch:
+			remaining--
+			if res.err != nil {
+				lastErr = res.err
+				continue
+			}
+			for _, ip := range res.ips {
+				if _, dup := seen[ip]; !dup {
+					seen[ip] = struct{}{}
+					merged = append(merged, ip)
+				}
+			}
+			if res.minTTL > 0 && (minTTL == 0 || res.minTTL < minTTL) {
+				minTTL = res.minTTL
+			}
+			// If we already have multiple distinct PoP IPs, return immediately (draining any buffered reply non-blockingly).
+			if len(merged) >= 2 || remaining == 0 {
+				return merged, minTTL, nil
+			}
+			// Otherwise wait briefly (150ms) for another concurrent resolver (e.g. 8.8.8.8 alongside 1.1.1.1)
+			// so single-IP Google PoP responses gain an alternate edge IP before TCP dialing begins.
+			if mergeTimer == nil {
+				mergeTimer = time.NewTimer(150 * time.Millisecond)
+				mergeC = mergeTimer.C
+			}
+		case <-mergeC:
+			if len(merged) > 0 {
+				return merged, minTTL, nil
+			}
+			mergeC = nil
+		case <-qctx.Done():
+			if len(merged) > 0 {
+				return merged, minTTL, nil
+			}
+			if lastErr != nil {
+				return nil, 0, lastErr
+			}
+			return nil, 0, qctx.Err()
 		}
-		_ = conn.SetDeadline(dl)
-		if _, werr := conn.Write(q); werr != nil {
-			_ = conn.Close()
-			lastErr = werr
-			continue
-		}
-		buf := make([]byte, 2048)
-		n, rerr := conn.Read(buf)
-		_ = conn.Close()
-		if rerr != nil {
-			lastErr = rerr
-			continue
-		}
-		ips, perr := extractValidARecords(buf[:n])
-		if perr == nil && len(ips) > 0 {
-			return ips, nil
-		}
-		lastErr = perr
+	}
+
+	if len(merged) > 0 {
+		return merged, minTTL, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("vpn dns lookup failed")
 	}
-	return nil, lastErr
+	return nil, 0, lastErr
+}
+
+// querySingleVPNResolver sends an initial UDP DNS query to serverIP over vpnIfIdx,
+// hedging with a UDP retry + TCP/53 fallback after 600ms if UDP stalls or drops.
+func (r *Router) querySingleVPNResolver(ctx context.Context, host string, vpnIfIdx uint32, serverIP netip.Addr) ([]netip.Addr, uint32, error) {
+	txid := uint16(r.dnsTxSeq.Add(1))
+	if txid == 0 {
+		txid = 1
+	}
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: txid, RecursionDesired: true})
+	_ = b.StartQuestions()
+	if err := b.Question(dnsmessage.Question{
+		Name:  dnsmessage.MustNewName(host + "."),
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	}); err != nil {
+		return nil, 0, err
+	}
+	q, err := b.Finish()
+	if err != nil {
+		return nil, 0, err
+	}
+
+	type attemptRes struct {
+		ips    []netip.Addr
+		minTTL uint32
+		err    error
+	}
+	ch := make(chan attemptRes, 3)
+
+	sendUDP := func(subCtx context.Context) {
+		ips, minTTL, uerr := queryVPNResolverUDP(subCtx, vpnIfIdx, serverIP, q)
+		ch <- attemptRes{ips: ips, minTTL: minTTL, err: uerr}
+	}
+	sendTCP := func(subCtx context.Context) {
+		ips, minTTL, terr := queryVPNResolverTCP(subCtx, vpnIfIdx, serverIP, q)
+		ch <- attemptRes{ips: ips, minTTL: minTTL, err: terr}
+	}
+
+	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
+
+	go sendUDP(subCtx)
+	hedgeTimer := time.NewTimer(600 * time.Millisecond)
+	defer hedgeTimer.Stop()
+
+	launched := 1
+	hedged := false
+	var lastErr error
+
+	for launched > 0 || !hedged {
+		var hedgeC <-chan time.Time
+		if !hedged {
+			hedgeC = hedgeTimer.C
+		}
+		select {
+		case res := <-ch:
+			launched--
+			if res.err == nil && len(res.ips) > 0 {
+				return res.ips, res.minTTL, nil
+			}
+			lastErr = res.err
+			// Trigger immediate retry/TCP hedge on early UDP error (unless resolver cleanly returned no A record).
+			if !hedged && !errors.Is(res.err, errVPNNoARecord) {
+				hedged = true
+				hedgeTimer.Stop()
+				launched += 2
+				go sendUDP(subCtx)
+				go sendTCP(subCtx)
+			}
+		case <-hedgeC:
+			hedged = true
+			launched += 2
+			go sendUDP(subCtx)
+			go sendTCP(subCtx)
+		case <-ctx.Done():
+			if lastErr != nil {
+				return nil, 0, lastErr
+			}
+			return nil, 0, ctx.Err()
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("vpn dns lookup failed")
+	}
+	return nil, 0, lastErr
+}
+
+func queryVPNResolverUDP(ctx context.Context, vpnIfIdx uint32, serverIP netip.Addr, q []byte) ([]netip.Addr, uint32, error) {
+	conn, err := dialUDPBoundIF(vpnIfIdx, netip.AddrPortFrom(serverIP, 53))
+	if err != nil {
+		return nil, 0, err
+	}
+	defer conn.Close()
+
+	dl := time.Now().Add(2200 * time.Millisecond)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = conn.SetDeadline(dl)
+	stopDone := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopDone()
+
+	if _, werr := conn.Write(q); werr != nil {
+		return nil, 0, werr
+	}
+	buf := make([]byte, 2048)
+	n, rerr := conn.Read(buf)
+	if rerr != nil {
+		return nil, 0, rerr
+	}
+	return extractValidARecordsWithTTL(buf[:n])
+}
+
+func queryVPNResolverTCP(ctx context.Context, vpnIfIdx uint32, serverIP netip.Addr, q []byte) ([]netip.Addr, uint32, error) {
+	conn, err := dialTCPBoundIF(ctx, vpnIfIdx, netip.AddrPortFrom(serverIP, 53), 2500*time.Millisecond)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer conn.Close()
+
+	dl := time.Now().Add(2500 * time.Millisecond)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = conn.SetDeadline(dl)
+
+	frame := make([]byte, 2+len(q))
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(q)))
+	copy(frame[2:], q)
+	if _, werr := conn.Write(frame); werr != nil {
+		return nil, 0, werr
+	}
+	var lenBuf [2]byte
+	if _, rerr := io.ReadFull(conn, lenBuf[:]); rerr != nil {
+		return nil, 0, rerr
+	}
+	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if respLen <= 0 || respLen > 8192 {
+		return nil, 0, errors.New("invalid tcp dns response length")
+	}
+	buf := make([]byte, respLen)
+	if _, rerr := io.ReadFull(conn, buf); rerr != nil {
+		return nil, 0, rerr
+	}
+	return extractValidARecordsWithTTL(buf)
 }
 
 // extractValidARecords extracts all valid IPv4 A records from a VPN DNS response,
 // intentionally permitting 198.18.0.0/15 Happ Fake-IPs without sinkhole rejection.
 func extractValidARecords(raw []byte) ([]netip.Addr, error) {
+	ips, _, err := extractValidARecordsWithTTL(raw)
+	return ips, err
+}
+
+var errVPNNoARecord = errors.New("no A record found")
+
+func extractValidARecordsWithTTL(raw []byte) ([]netip.Addr, uint32, error) {
 	var p dnsmessage.Parser
 	if _, err := p.Start(raw); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	_, _ = p.AllQuestions()
 	ans, err := p.AllAnswers()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	seen := make(map[netip.Addr]struct{}, len(ans))
 	var ips []netip.Addr
+	var minTTL uint32
 	for _, a := range ans {
 		ar, ok := a.Body.(*dnsmessage.AResource)
 		if !ok {
@@ -1571,32 +2686,139 @@ func extractValidARecords(raw []byte) ([]netip.Addr, error) {
 		}
 		seen[ip] = struct{}{}
 		ips = append(ips, ip)
+		if a.Header.TTL > 0 && (minTTL == 0 || a.Header.TTL < minTTL) {
+			minTTL = a.Header.TTL
+		}
 	}
 	if len(ips) == 0 {
-		return nil, errors.New("no A record found")
+		return nil, 0, errVPNNoARecord
 	}
-	return ips, nil
+	return ips, minTTL, nil
 }
 
+// dialTCPVPNCandidates uses Happy Eyeballs v2 staggered parallel dialing across unique
+// resolved VPN candidates (250ms stagger), and hedges with fresh-socket retries (900ms stagger)
+// when only a single candidate IP exists so intermittent SYN drops over lossy VPNs recover cleanly.
 func (r *Router) dialTCPVPNCandidates(ctx context.Context, vpnIfIdx uint32, ips []netip.Addr, dstPort uint16) (net.Conn, error) {
 	if vpnIfIdx == 0 {
 		return nil, errors.New("no vpn interface")
 	}
-	timeout := 6 * time.Second
-	if len(ips) > 1 {
-		timeout = 2500 * time.Millisecond
-	}
-	var lastErr error
+
+	seen := make(map[netip.Addr]struct{}, len(ips))
+	unique := make([]netip.Addr, 0, len(ips))
 	for _, ip := range ips {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		ip = ip.Unmap()
+		if !ip.IsValid() {
+			continue
 		}
-		conn, err := dialTCPBoundIF(ctx, vpnIfIdx, netip.AddrPortFrom(ip, dstPort), timeout)
-		if err == nil {
-			return conn, nil
+		if _, dup := seen[ip]; dup {
+			continue
 		}
-		lastErr = err
+		seen[ip] = struct{}{}
+		unique = append(unique, ip)
+		if len(unique) >= 6 {
+			break
+		}
 	}
+	if len(unique) == 0 {
+		return nil, errors.New("no vpn candidate IPs")
+	}
+
+	var attempts []netip.Addr
+	stagger := 250 * time.Millisecond
+	perAttemptTimeout := 4500 * time.Millisecond
+	totalBudget := 9 * time.Second
+
+	if len(unique) == 1 {
+		// Single candidate IP: launch fresh parallel sockets at t=0, t=900ms, t=2000ms
+		attempts = []netip.Addr{unique[0], unique[0], unique[0]}
+		stagger = 900 * time.Millisecond
+		perAttemptTimeout = 5500 * time.Millisecond
+	} else {
+		attempts = append(attempts, unique...)
+		// Append primary fallback slot after diverse IPs in case early SYNs dropped
+		attempts = append(attempts, unique[0])
+	}
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, totalBudget)
+	defer dialCancel()
+
+	type dialRes struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan dialRes, len(attempts))
+	var won atomic.Bool
+
+	launchAttempt := func(ip netip.Addr) {
+		go func() {
+			conn, err := dialTCPBoundIF(dialCtx, vpnIfIdx, netip.AddrPortFrom(ip, dstPort), perAttemptTimeout)
+			if err == nil {
+				if !won.CompareAndSwap(false, true) {
+					_ = conn.Close()
+					return
+				}
+			}
+			ch <- dialRes{conn: conn, err: err}
+		}()
+	}
+
+	nextIdx := 0
+	inFlight := 0
+	launchNext := func() bool {
+		if nextIdx >= len(attempts) {
+			return false
+		}
+		launchAttempt(attempts[nextIdx])
+		nextIdx++
+		inFlight++
+		return true
+	}
+
+	launchNext()
+	timer := time.NewTimer(stagger)
+	defer timer.Stop()
+
+	var lastErr error
+	for inFlight > 0 || nextIdx < len(attempts) {
+		var timerC <-chan time.Time
+		if nextIdx < len(attempts) {
+			timerC = timer.C
+		}
+		select {
+		case res := <-ch:
+			inFlight--
+			if res.err == nil && res.conn != nil {
+				dialCancel()
+				return res.conn, nil
+			}
+			if res.err != nil {
+				lastErr = res.err
+			}
+			// Fast error (e.g. ECONNREFUSED on candidate #1): advance immediately instead of waiting for stagger
+			if nextIdx < len(attempts) {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				if launchNext() && nextIdx < len(attempts) {
+					timer.Reset(stagger)
+				}
+			}
+		case <-timerC:
+			if launchNext() && nextIdx < len(attempts) {
+				timer.Reset(stagger)
+			}
+		case <-dialCtx.Done():
+			if lastErr == nil {
+				lastErr = dialCtx.Err()
+			}
+			return nil, lastErr
+		}
+	}
+
 	if lastErr == nil {
 		lastErr = errors.New("no vpn candidate IPs")
 	}
@@ -1709,7 +2931,7 @@ func (r *Router) dialTCPDirectWithPFTimeout(t RouteTarget, dialAP netip.AddrPort
 	}
 	conn, err := r.egress.DialTCP(r.ctx, t.PhyIfIndex, dialAP, timeout)
 	if err != nil && errors.Is(err, syscall.EPERM) && r.pf != nil && t.PhyIFName != "" {
-		if installed, _, _ := r.pf.HandleDirectEPERM(r.ctx, t.PhyIFName); installed {
+		if r.handleDirectEPERM(r.ctx, t.PhyIFName) {
 			conn, err = r.egress.DialTCP(r.ctx, t.PhyIfIndex, dialAP, timeout)
 		}
 	}
@@ -1738,10 +2960,77 @@ func (r *Router) scanSockets() ([]darwin.SocketEndpoint, error) {
 	return darwin.ScanSockets()
 }
 
+func (r *Router) scanSocketsSingleflight() ([]darwin.SocketEndpoint, error) {
+	return r.scanSF.Do(r.scanSockets)
+}
+
 func (r *Router) isSocketOwnedByAnyPID(pids []int, proto uint8, srcPort uint16, dstIP netip.Addr, dstPort uint16) bool {
+	owned, _ := r.isSocketOwnedByAnyPIDWithID(pids, proto, netip.Addr{}, srcPort, dstIP, dstPort)
+	return owned
+}
+
+func (r *Router) isSocketOwnedByAnyPIDWithID(pids []int, proto uint8, srcIP netip.Addr, srcPort uint16, dstIP netip.Addr, dstPort uint16) (bool, darwin.ProcessIdentity) {
 	if len(pids) == 0 {
-		return false
+		return false, darwin.ProcessIdentity{}
 	}
+	dstIP = dstIP.Unmap()
+	srcIP = srcIP.Unmap()
+	ep := r.currentPolicyEpoch()
+	fk := flowEpochKey{
+		proto:   proto,
+		srcIP:   srcIP,
+		srcPort: srcPort,
+		dstIP:   dstIP,
+		dstPort: dstPort,
+		epoch:   ep,
+	}
+	if srcIP.IsValid() {
+		if owned, id, hit := r.tombstones.Lookup(fk); hit {
+			return owned, id
+		}
+	}
+
+	// Unit tests that inject scanSocketsFn always route through the singleflight-coalesced scan.
+	if r.scanSocketsFn != nil {
+		return r.scanFallbackForPIDs(pids, proto, srcPort, dstIP, dstPort)
+	}
+
+	// Production path: targeted per-PID proc_pidfdinfo guarded by start timestamp (anti PID-reuse).
+	pidOwnsFn := r.pidOwnsSocketFn
+	if pidOwnsFn == nil {
+		pidOwnsFn = darwin.PidOwnsSocket
+	}
+	r.vpnIDMu.RLock()
+	cachedIDs := r.vpnIdentities
+	r.vpnIDMu.RUnlock()
+
+	if len(cachedIDs) > 0 {
+		pidSet := make(map[int]struct{}, len(pids))
+		for _, pid := range pids {
+			if pid > 0 {
+				pidSet[pid] = struct{}{}
+			}
+		}
+		covered := 0
+		for _, id := range cachedIDs {
+			if _, want := pidSet[id.PID]; !want {
+				continue
+			}
+			covered++
+			if pidOwnsFn(id, proto, srcPort, dstIP, dstPort) {
+				return true, id
+			}
+		}
+		if covered >= len(pidSet) {
+			return false, darwin.ProcessIdentity{}
+		}
+	}
+
+	// Identities missing (e.g. helper spawned before UpdateTarget refreshed cache): singleflight fallback scan.
+	return r.scanFallbackForPIDs(pids, proto, srcPort, dstIP, dstPort)
+}
+
+func (r *Router) scanFallbackForPIDs(pids []int, proto uint8, srcPort uint16, dstIP netip.Addr, dstPort uint16) (bool, darwin.ProcessIdentity) {
 	pidSet := make(map[int]struct{}, len(pids))
 	for _, pid := range pids {
 		if pid > 0 {
@@ -1749,22 +3038,21 @@ func (r *Router) isSocketOwnedByAnyPID(pids []int, proto uint8, srcPort uint16, 
 		}
 	}
 	if len(pidSet) == 0 {
-		return false
+		return false, darwin.ProcessIdentity{}
 	}
-	eps, err := r.scanSockets()
+	eps, err := r.scanSocketsSingleflight()
 	if err != nil {
-		return false
+		return false, darwin.ProcessIdentity{}
 	}
-	dstIP = dstIP.Unmap()
 	for _, ep := range eps {
 		if _, ok := pidSet[ep.PID]; !ok {
 			continue
 		}
 		if ep.Proto == proto && ep.LocalPort == srcPort && ep.RemotePort == dstPort && ep.RemoteAddr.Unmap() == dstIP {
-			return true
+			return true, darwin.ProcessIdentity{PID: ep.PID, Name: ep.ProcName}
 		}
 	}
-	return false
+	return false, darwin.ProcessIdentity{}
 }
 
 func isBrowserProcessName(procName string) bool {
@@ -1797,7 +3085,21 @@ func (r *Router) isBrowserResetCandidate(srcIP netip.Addr, srcPort uint16, dstIP
 		return false
 	}
 
-	eps, err := r.scanSockets()
+	sIP := srcIP.Unmap()
+	dIP := dstIP.Unmap()
+	negKey := flowEpochKey{
+		proto:   proto,
+		srcIP:   sIP,
+		srcPort: srcPort,
+		dstIP:   dIP,
+		dstPort: dstPort,
+		epoch:   r.currentPolicyEpoch(),
+	}
+	if r.browserResetNeg.Contains(negKey) {
+		return false
+	}
+
+	eps, err := r.scanSocketsSingleflight()
 	if err != nil {
 		return false
 	}
@@ -1808,7 +3110,6 @@ func (r *Router) isBrowserResetCandidate(srcIP netip.Addr, srcPort uint16, dstIP
 		}
 	}
 
-	dIP := dstIP.Unmap()
 	for _, ep := range eps {
 		if ep.Proto != proto || ep.LocalPort != srcPort {
 			continue
@@ -1819,12 +3120,14 @@ func (r *Router) isBrowserResetCandidate(srcIP netip.Addr, srcPort uint16, dstIP
 			continue
 		}
 		if _, isVPN := vpnSet[ep.PID]; isVPN {
+			r.browserResetNeg.Add(negKey)
 			return false
 		}
 		if isBrowserProcessName(ep.ProcName) {
 			return true
 		}
 	}
+	r.browserResetNeg.Add(negKey)
 	return false
 }
 

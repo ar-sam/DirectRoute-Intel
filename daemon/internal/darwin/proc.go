@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -20,6 +21,16 @@ type ProcessInfo struct {
 	PID  int
 	Name string
 	Path string
+}
+
+// ProcessIdentity binds a PID to its kernel creation timestamp (pbi_start_tvsec/usec)
+// so socket-ownership queries reject recycled PIDs.
+type ProcessIdentity struct {
+	PID       int
+	StartSec  uint64
+	StartUsec uint64
+	Name      string
+	Path      string
 }
 
 var knownVPNDaemonNames = []string{
@@ -65,12 +76,328 @@ func HasOpenVPNProcess() bool {
 	if err != nil {
 		return false
 	}
+	hasOpenVPN, _ := FilterOpenVPNAndVPNPIDs(procs, nil)
+	return hasOpenVPN
+}
+
+// FilterOpenVPNAndVPNPIDs performs a single-pass classification over procs without scanning sockets.
+// It returns whether any OpenVPN process is present and the sorted unique list of known VPN daemon PIDs.
+func FilterOpenVPNAndVPNPIDs(procs []ProcessInfo, proxyPorts []uint16) (hasOpenVPN bool, vpnPIDs []int) {
+	_ = proxyPorts // Reserved; socket scanning is intentionally skipped in TUN / single-pass mode.
+	selfPID := os.Getpid()
+	seen := make(map[int]struct{})
 	for _, p := range procs {
+		if p.PID <= 0 || p.PID == selfPID {
+			continue
+		}
 		if isOpenVPNProcess(p) {
-			return true
+			hasOpenVPN = true
+			seen[p.PID] = struct{}{}
+			continue
+		}
+		if isKnownVPNDaemonProcess(p) {
+			seen[p.PID] = struct{}{}
 		}
 	}
-	return false
+	if len(seen) == 0 {
+		return hasOpenVPN, nil
+	}
+	vpnPIDs = make([]int, 0, len(seen))
+	for pid := range seen {
+		vpnPIDs = append(vpnPIDs, pid)
+	}
+	sort.Ints(vpnPIDs)
+	return hasOpenVPN, vpnPIDs
+}
+
+// GetProcessIdentity fetches a PID's kernel start timestamp and process name/path.
+func GetProcessIdentity(pid int) (ProcessIdentity, bool) {
+	if pid <= 0 {
+		return ProcessIdentity{}, false
+	}
+	var cID C.dr_proc_identity_t
+	if rc := C.dr_get_process_identity(C.int32_t(pid), &cID); rc != 0 {
+		return ProcessIdentity{}, false
+	}
+	return ProcessIdentity{
+		PID:       int(cID.pid),
+		StartSec:  uint64(cID.start_tvsec),
+		StartUsec: uint64(cID.start_tvusec),
+		Name:      strings.TrimSpace(C.GoString(&cID.proc_name[0])),
+		Path:      strings.TrimSpace(C.GoString(&cID.proc_path[0])),
+	}, true
+}
+
+// GetProcessIdentities resolves unique positive PIDs into verified ProcessIdentity values,
+// skipping PIDs that have already exited or cannot be inspected.
+func GetProcessIdentities(pids []int) []ProcessIdentity {
+	if len(pids) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(pids))
+	out := make([]ProcessIdentity, 0, len(pids))
+	for _, pid := range pids {
+		if pid <= 0 {
+			continue
+		}
+		if _, dup := seen[pid]; dup {
+			continue
+		}
+		seen[pid] = struct{}{}
+		if id, ok := GetProcessIdentity(pid); ok {
+			out = append(out, id)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
+	return out
+}
+
+// PidOwnsSocket verifies id's kernel start timestamp against PID reuse and checks whether
+// that single process currently owns a matching TCP/UDP socket.
+func PidOwnsSocket(id ProcessIdentity, proto uint8, srcPort uint16, dstIP netip.Addr, dstPort uint16) bool {
+	if id.PID <= 0 || (id.StartSec == 0 && id.StartUsec == 0) {
+		return false
+	}
+	var raddrFamily C.uint8_t
+	var raddrBuf [16]byte
+	var raddrPtr *C.uint8_t
+	if dstIP.IsValid() && dstPort != 0 {
+		d := dstIP.Unmap()
+		if d.Is4() {
+			raddrFamily = C.uint8_t(syscall.AF_INET)
+			a4 := d.As4()
+			copy(raddrBuf[:4], a4[:])
+			raddrPtr = (*C.uint8_t)(unsafe.Pointer(&raddrBuf[0]))
+		} else if d.Is6() {
+			raddrFamily = C.uint8_t(syscall.AF_INET6)
+			a16 := d.As16()
+			copy(raddrBuf[:16], a16[:])
+			raddrPtr = (*C.uint8_t)(unsafe.Pointer(&raddrBuf[0]))
+		}
+	}
+	rc := C.dr_pid_owns_socket(
+		C.int32_t(id.PID),
+		C.uint64_t(id.StartSec),
+		C.uint64_t(id.StartUsec),
+		C.uint8_t(proto),
+		C.uint16_t(srcPort),
+		raddrFamily,
+		raddrPtr,
+		C.uint16_t(dstPort),
+	)
+	return rc == 1
+}
+
+// ProcWatcher monitors PIDs via kqueue EVFILT_PROC (NOTE_EXIT|NOTE_FORK|NOTE_EXEC).
+type ProcWatcher struct {
+	mu      sync.Mutex
+	kq      int
+	wakeR   int
+	wakeW   int
+	watched map[int]struct{}
+	onEvent func(pid int, flags uint32)
+	started bool
+	stopped bool
+	done    chan struct{}
+}
+
+// NewProcWatcher creates a kqueue EVFILT_PROC watcher invoking onEvent(pid, flags).
+func NewProcWatcher(onEvent func(pid int, flags uint32)) (*ProcWatcher, error) {
+	kq, err := syscall.Kqueue()
+	if err != nil {
+		return nil, err
+	}
+	syscall.CloseOnExec(kq)
+
+	var p [2]int
+	if err := syscall.Pipe(p[:]); err != nil {
+		_ = syscall.Close(kq)
+		return nil, err
+	}
+	syscall.CloseOnExec(p[0])
+	syscall.CloseOnExec(p[1])
+	_ = syscall.SetNonblock(p[0], true)
+	_ = syscall.SetNonblock(p[1], true)
+
+	wakeEv := []syscall.Kevent_t{{
+		Ident:  uint64(p[0]),
+		Filter: syscall.EVFILT_READ,
+		Flags:  syscall.EV_ADD | syscall.EV_ENABLE,
+	}}
+	if _, err := syscall.Kevent(kq, wakeEv, nil, nil); err != nil {
+		_ = syscall.Close(p[0])
+		_ = syscall.Close(p[1])
+		_ = syscall.Close(kq)
+		return nil, err
+	}
+
+	return &ProcWatcher{
+		kq:      kq,
+		wakeR:   p[0],
+		wakeW:   p[1],
+		watched: make(map[int]struct{}),
+		onEvent: onEvent,
+		done:    make(chan struct{}),
+	}, nil
+}
+
+// WatchPIDs updates the set of watched PIDs, adding new ones and deleting removed ones.
+// Already-exited PIDs (ESRCH) are silently ignored.
+func (w *ProcWatcher) WatchPIDs(pids []int) {
+	if w == nil {
+		return
+	}
+	desired := make(map[int]struct{}, len(pids))
+	for _, pid := range pids {
+		if pid > 0 {
+			desired[pid] = struct{}{}
+		}
+	}
+
+	w.mu.Lock()
+	if w.stopped || w.kq < 0 {
+		w.mu.Unlock()
+		return
+	}
+	kq := w.kq
+	var changes []syscall.Kevent_t
+	for pid := range w.watched {
+		if _, keep := desired[pid]; !keep {
+			changes = append(changes, syscall.Kevent_t{
+				Ident:  uint64(pid),
+				Filter: syscall.EVFILT_PROC,
+				Flags:  syscall.EV_DELETE,
+			})
+			delete(w.watched, pid)
+		}
+	}
+	var toAdd []int
+	for pid := range desired {
+		if _, already := w.watched[pid]; !already {
+			toAdd = append(toAdd, pid)
+		}
+	}
+	for _, ev := range changes {
+		_, _ = syscall.Kevent(kq, []syscall.Kevent_t{ev}, nil, nil)
+	}
+	for _, pid := range toAdd {
+		ev := []syscall.Kevent_t{{
+			Ident:  uint64(pid),
+			Filter: syscall.EVFILT_PROC,
+			Flags:  syscall.EV_ADD | syscall.EV_ENABLE | syscall.EV_CLEAR,
+			Fflags: syscall.NOTE_EXIT | syscall.NOTE_FORK | syscall.NOTE_EXEC,
+		}}
+		if _, err := syscall.Kevent(kq, ev, nil, nil); err == nil {
+			w.watched[pid] = struct{}{}
+		}
+	}
+	w.mu.Unlock()
+}
+
+// Start launches the background kqueue event loop.
+func (w *ProcWatcher) Start() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.started || w.stopped {
+		w.mu.Unlock()
+		return
+	}
+	w.started = true
+	w.mu.Unlock()
+	go w.loop()
+}
+
+func (w *ProcWatcher) loop() {
+	defer close(w.done)
+	events := make([]syscall.Kevent_t, 32)
+	for {
+		w.mu.Lock()
+		if w.stopped {
+			w.mu.Unlock()
+			return
+		}
+		kq := w.kq
+		wakeR := w.wakeR
+		w.mu.Unlock()
+
+		n, err := syscall.Kevent(kq, nil, events, nil)
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			return
+		}
+		for i := 0; i < n; i++ {
+			ev := events[i]
+			if ev.Filter == syscall.EVFILT_READ && int(ev.Ident) == wakeR {
+				var drain [64]byte
+				for {
+					if _, rerr := syscall.Read(wakeR, drain[:]); rerr != nil {
+						break
+					}
+				}
+				w.mu.Lock()
+				stopped := w.stopped
+				w.mu.Unlock()
+				if stopped {
+					return
+				}
+				continue
+			}
+			if ev.Filter == syscall.EVFILT_PROC {
+				pid := int(ev.Ident)
+				flags := ev.Fflags
+				if (flags & syscall.NOTE_EXIT) != 0 {
+					w.mu.Lock()
+					delete(w.watched, pid)
+					w.mu.Unlock()
+				}
+				w.mu.Lock()
+				cb := w.onEvent
+				stopped := w.stopped
+				w.mu.Unlock()
+				if !stopped && cb != nil {
+					cb(pid, flags)
+				}
+			}
+		}
+	}
+}
+
+// Stop terminates the kqueue watcher and releases file descriptors.
+func (w *ProcWatcher) Stop() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.stopped {
+		w.mu.Unlock()
+		return
+	}
+	w.stopped = true
+	started := w.started
+	kq := w.kq
+	wakeR := w.wakeR
+	wakeW := w.wakeW
+	w.mu.Unlock()
+
+	if wakeW >= 0 {
+		_, _ = syscall.Write(wakeW, []byte{1})
+	}
+	if started {
+		<-w.done
+	}
+	if wakeW >= 0 {
+		_ = syscall.Close(wakeW)
+	}
+	if wakeR >= 0 {
+		_ = syscall.Close(wakeR)
+	}
+	if kq >= 0 {
+		_ = syscall.Close(kq)
+	}
 }
 
 func ListProcesses() ([]ProcessInfo, error) {

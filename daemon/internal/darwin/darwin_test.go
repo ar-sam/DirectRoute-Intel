@@ -2,9 +2,13 @@ package darwin
 
 import (
 	"net"
+	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestParsePinnedCDHashFailClosed(t *testing.T) {
@@ -146,4 +150,128 @@ func TestFilterVPNPIDsAndNetConfigMonitor(t *testing.T) {
 		t.Fatalf("NetConfigMonitor.Start failed: %v", err)
 	}
 	nm.Stop()
+}
+
+func TestFilterOpenVPNAndVPNPIDsSinglePass(t *testing.T) {
+	procs := []ProcessInfo{
+		{PID: 10, Name: "Tunnel", Path: "/Applications/Happ.app/Contents/PlugIns/Tunnel.appex/Contents/MacOS/Tunnel"},
+		{PID: 18, Name: "OpenVPN Connect", Path: "/Applications/OpenVPN Connect/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect"},
+		{PID: 14, Name: "Google Chrome", Path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"},
+		{PID: 18, Name: "OpenVPN Connect", Path: "/Applications/OpenVPN Connect/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect"}, // duplicate
+	}
+	hasOVPN, pids := FilterOpenVPNAndVPNPIDs(procs, []uint16{10808, 10820})
+	if !hasOVPN {
+		t.Fatal("expected hasOpenVPN=true")
+	}
+	if len(pids) != 2 || pids[0] != 10 || pids[1] != 18 {
+		t.Fatalf("unexpected vpnPIDs: %v (want [10 18])", pids)
+	}
+
+	hasOVPN2, pids2 := FilterOpenVPNAndVPNPIDs([]ProcessInfo{
+		{PID: 10, Name: "Tunnel", Path: "/Applications/Happ.app/Contents/PlugIns/Tunnel.appex/Contents/MacOS/Tunnel"},
+	}, nil)
+	if hasOVPN2 || len(pids2) != 1 || pids2[0] != 10 {
+		t.Fatalf("expected hasOpenVPN=false, pids=[10], got %v %v", hasOVPN2, pids2)
+	}
+}
+
+func TestProcessIdentityAndPidOwnsSocket(t *testing.T) {
+	selfPID := os.Getpid()
+	id, ok := GetProcessIdentity(selfPID)
+	if !ok || id.PID != selfPID || (id.StartSec == 0 && id.StartUsec == 0) {
+		t.Fatalf("GetProcessIdentity(self) failed: ok=%v id=%+v", ok, id)
+	}
+	ids := GetProcessIdentities([]int{selfPID, selfPID, -1, 0})
+	if len(ids) != 1 || ids[0].PID != selfPID {
+		t.Fatalf("expected deduplicated [self], got %+v", ids)
+	}
+
+	// TCP connected loopback socket
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	srvPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+	cli, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer cli.Close()
+	srvConn, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	defer srvConn.Close()
+	cliPort := uint16(cli.LocalAddr().(*net.TCPAddr).Port)
+
+	if !PidOwnsSocket(id, syscall.IPPROTO_TCP, cliPort, netip.MustParseAddr("127.0.0.1"), srvPort) {
+		t.Fatalf("expected PidOwnsSocket to match TCP %d -> 127.0.0.1:%d", cliPort, srvPort)
+	}
+	// IPv4-mapped IPv6 address must also match
+	mapped := netip.MustParseAddr("::ffff:127.0.0.1")
+	if !PidOwnsSocket(id, syscall.IPPROTO_TCP, cliPort, mapped, srvPort) {
+		t.Fatalf("expected PidOwnsSocket to match IPv4-mapped %s", mapped)
+	}
+	// Wrong remote port must NOT match
+	if PidOwnsSocket(id, syscall.IPPROTO_TCP, cliPort, netip.MustParseAddr("127.0.0.1"), srvPort+1) {
+		t.Fatal("expected mismatch on wrong remote port")
+	}
+	// PID-reuse protection: altered start timestamp MUST be rejected
+	reused := id
+	reused.StartUsec++
+	if PidOwnsSocket(reused, syscall.IPPROTO_TCP, cliPort, netip.MustParseAddr("127.0.0.1"), srvPort) {
+		t.Fatal("expected PID-reuse timestamp mismatch to return false")
+	}
+	zeroTS := id
+	zeroTS.StartSec = 0
+	zeroTS.StartUsec = 0
+	if PidOwnsSocket(zeroTS, syscall.IPPROTO_TCP, cliPort, netip.MustParseAddr("127.0.0.1"), srvPort) {
+		t.Fatal("expected zero start timestamp to return false")
+	}
+
+	// Unconnected wildcard UDP socket bound to 0.0.0.0:<port>
+	pc, err := net.ListenPacket("udp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("udp listen: %v", err)
+	}
+	defer pc.Close()
+	udpPort := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+	if !PidOwnsSocket(id, syscall.IPPROTO_UDP, udpPort, netip.MustParseAddr("8.8.8.8"), 53) {
+		t.Fatalf("expected wildcard UDP socket port %d to match", udpPort)
+	}
+	if PidOwnsSocket(reused, syscall.IPPROTO_UDP, udpPort, netip.MustParseAddr("8.8.8.8"), 53) {
+		t.Fatal("expected PID-reuse rejection on UDP socket")
+	}
+}
+
+func TestProcWatcherNoteExit(t *testing.T) {
+	exited := make(chan int, 4)
+	w, err := NewProcWatcher(func(pid int, flags uint32) {
+		if (flags & syscall.NOTE_EXIT) != 0 {
+			exited <- pid
+		}
+	})
+	if err != nil {
+		t.Fatalf("NewProcWatcher: %v", err)
+	}
+	w.Start()
+	defer w.Stop()
+
+	cmd := exec.Command("/bin/sleep", "0.15")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	childPID := cmd.Process.Pid
+	w.WatchPIDs([]int{childPID})
+	_ = cmd.Wait()
+
+	select {
+	case got := <-exited:
+		if got != childPID {
+			t.Fatalf("expected NOTE_EXIT for pid %d, got %d", childPID, got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for NOTE_EXIT on pid %d", childPID)
+	}
 }

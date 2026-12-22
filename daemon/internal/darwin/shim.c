@@ -615,6 +615,210 @@ int32_t dr_list_processes(dr_proc_info_t *out, int32_t max_out,
   return 0;
 }
 
+static bool dr_is_v4_mapped_v6(const uint8_t b[16]) {
+  static const uint8_t prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+  return memcmp(b, prefix, 12) == 0;
+}
+
+static bool dr_is_all_zero(const uint8_t *b, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (b[i] != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int32_t dr_get_process_identity(int32_t pid, dr_proc_identity_t *out) {
+  if (pid <= 0 || out == NULL) {
+    return -1;
+  }
+  memset(out, 0, sizeof(*out));
+  struct proc_bsdinfo binfo;
+  memset(&binfo, 0, sizeof(binfo));
+  int ret = proc_pidinfo((pid_t)pid, PROC_PIDTBSDINFO, 0, &binfo,
+                         (int)sizeof(binfo));
+  if (ret != (int)sizeof(binfo)) {
+    return -1;
+  }
+  out->pid = pid;
+  out->start_tvsec = (uint64_t)binfo.pbi_start_tvsec;
+  out->start_tvusec = (uint64_t)binfo.pbi_start_tvusec;
+  if (out->start_tvsec == 0 && out->start_tvusec == 0) {
+    return -1;
+  }
+  (void)proc_name((pid_t)pid, out->proc_name, sizeof(out->proc_name));
+  char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
+  memset(pathbuf, 0, sizeof(pathbuf));
+  if (proc_pidpath((pid_t)pid, pathbuf, sizeof(pathbuf)) > 0) {
+    strlcpy(out->proc_path, pathbuf, sizeof(out->proc_path));
+  }
+  return 0;
+}
+
+int32_t dr_pid_owns_socket(int32_t pid, uint64_t start_tvsec,
+                           uint64_t start_tvusec, uint8_t proto,
+                           uint16_t lport, uint8_t raddr_family,
+                           const uint8_t *raddr, uint16_t rport) {
+  if (pid <= 0 || (start_tvsec == 0 && start_tvusec == 0)) {
+    return 0;
+  }
+  if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) {
+    return 0;
+  }
+
+  /* Verify process start timestamp first to defeat PID reuse. */
+  struct proc_bsdinfo binfo;
+  memset(&binfo, 0, sizeof(binfo));
+  int bret = proc_pidinfo((pid_t)pid, PROC_PIDTBSDINFO, 0, &binfo,
+                          (int)sizeof(binfo));
+  if (bret != (int)sizeof(binfo)) {
+    return 0;
+  }
+  if ((uint64_t)binfo.pbi_start_tvsec != start_tvsec ||
+      (uint64_t)binfo.pbi_start_tvusec != start_tvusec) {
+    return 0;
+  }
+
+  bool has_raddr = false;
+  bool req_is_v4 = false;
+  uint8_t req_v4[4] = {0, 0, 0, 0};
+  uint8_t req_v6[16];
+  memset(req_v6, 0, sizeof(req_v6));
+  if (raddr != NULL && rport != 0) {
+    if (raddr_family == AF_INET) {
+      memcpy(req_v4, raddr, 4);
+      has_raddr = true;
+      req_is_v4 = true;
+    } else if (raddr_family == AF_INET6) {
+      memcpy(req_v6, raddr, 16);
+      has_raddr = true;
+      if (dr_is_v4_mapped_v6(req_v6)) {
+        memcpy(req_v4, req_v6 + 12, 4);
+        req_is_v4 = true;
+      }
+    } else {
+      return 0;
+    }
+  }
+
+  int fd_bytes = proc_pidinfo((pid_t)pid, PROC_PIDLISTFDS, 0, NULL, 0);
+  if (fd_bytes <= 0) {
+    return 0;
+  }
+  int fd_cap = fd_bytes / (int)sizeof(struct proc_fdinfo) + 16;
+  if (fd_cap < 32) {
+    fd_cap = 32;
+  }
+  if (fd_cap > 16384) {
+    fd_cap = 16384;
+  }
+  struct proc_fdinfo *fds =
+      (struct proc_fdinfo *)calloc((size_t)fd_cap, sizeof(struct proc_fdinfo));
+  if (fds == NULL) {
+    return 0;
+  }
+  int got_bytes = proc_pidinfo((pid_t)pid, PROC_PIDLISTFDS, 0, fds,
+                               fd_cap * (int)sizeof(struct proc_fdinfo));
+  if (got_bytes <= 0) {
+    free(fds);
+    return 0;
+  }
+  int nfds = got_bytes / (int)sizeof(struct proc_fdinfo);
+
+  int32_t matched = 0;
+  for (int j = 0; j < nfds; j++) {
+    if (fds[j].proc_fdtype != PROX_FDTYPE_SOCKET) {
+      continue;
+    }
+    struct socket_fdinfo si;
+    memset(&si, 0, sizeof(si));
+    int sret = proc_pidfdinfo((pid_t)pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO,
+                              &si, (int)sizeof(si));
+    if (sret != (int)sizeof(si)) {
+      continue;
+    }
+    if (si.psi.soi_kind != SOCKINFO_TCP && si.psi.soi_kind != SOCKINFO_IN) {
+      continue;
+    }
+
+    const struct in_sockinfo *ini = NULL;
+    uint8_t sproto = 0;
+    if (si.psi.soi_kind == SOCKINFO_TCP) {
+      if (si.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN) {
+        continue;
+      }
+      ini = &si.psi.soi_proto.pri_tcp.tcpsi_ini;
+      sproto = IPPROTO_TCP;
+    } else {
+      ini = &si.psi.soi_proto.pri_in;
+      sproto = (uint8_t)si.psi.soi_protocol;
+    }
+    if (sproto != proto) {
+      continue;
+    }
+    uint16_t sock_lport = ntohs((uint16_t)ini->insi_lport);
+    if (sock_lport != lport) {
+      continue;
+    }
+
+    /* Wildcard/remote-agnostic check */
+    if (!has_raddr) {
+      matched = 1;
+      break;
+    }
+
+    uint16_t sock_fport = ntohs((uint16_t)ini->insi_fport);
+    bool sock_is_v4 = false;
+    bool sock_unspec = false;
+    uint8_t sock_v4[4] = {0, 0, 0, 0};
+    uint8_t sock_v6[16];
+    memset(sock_v6, 0, sizeof(sock_v6));
+
+    if (ini->insi_vflag & INI_IPV4) {
+      memcpy(sock_v4, &ini->insi_faddr.ina_46.i46a_addr4, 4);
+      sock_is_v4 = true;
+      sock_unspec = dr_is_all_zero(sock_v4, 4);
+    } else if (ini->insi_vflag & INI_IPV6) {
+      memcpy(sock_v6, &ini->insi_faddr.ina_6, 16);
+      if (dr_is_v4_mapped_v6(sock_v6)) {
+        memcpy(sock_v4, sock_v6 + 12, 4);
+        sock_is_v4 = true;
+        sock_unspec = dr_is_all_zero(sock_v4, 4);
+      } else {
+        sock_unspec = dr_is_all_zero(sock_v6, 16);
+      }
+    } else {
+      continue;
+    }
+
+    /* Unconnected bound UDP socket (0.0.0.0:0 or [::]:0) can emit to any peer. */
+    if (proto == IPPROTO_UDP && sock_fport == 0 && sock_unspec) {
+      matched = 1;
+      break;
+    }
+
+    if (sock_fport != rport) {
+      continue;
+    }
+    if (sock_unspec) {
+      matched = 1;
+      break;
+    }
+    if (req_is_v4 && sock_is_v4 && memcmp(req_v4, sock_v4, 4) == 0) {
+      matched = 1;
+      break;
+    }
+    if (!req_is_v4 && !sock_is_v4 && memcmp(req_v6, sock_v6, 16) == 0) {
+      matched = 1;
+      break;
+    }
+  }
+
+  free(fds);
+  return matched;
+}
+
 /* --- Ephemeral SCDynamicStore DNS --- */
 
 static pthread_mutex_t g_dns_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -711,6 +915,40 @@ static bool dict_matches_ifname(CFDictionaryRef dict, CFStringRef target_if) {
   return CFStringCompare(ifVal, target_if, 0) == kCFCompareEqualTo;
 }
 
+static void append_dns_addrs_from_dict(CFDictionaryRef dnsDict, char *out_buf,
+                                       size_t out_len, size_t *used,
+                                       int32_t *count) {
+  if (dnsDict == NULL || CFGetTypeID(dnsDict) != CFDictionaryGetTypeID()) {
+    return;
+  }
+  CFArrayRef addrs = (CFArrayRef)CFDictionaryGetValue(
+      dnsDict, kSCPropNetDNSServerAddresses);
+  if (addrs == NULL || CFGetTypeID(addrs) != CFArrayGetTypeID()) {
+    return;
+  }
+  CFIndex naddrs = CFArrayGetCount(addrs);
+  for (CFIndex j = 0; j < naddrs; j++) {
+    CFStringRef ipStr = (CFStringRef)CFArrayGetValueAtIndex(addrs, j);
+    if (ipStr == NULL || CFGetTypeID(ipStr) != CFStringGetTypeID()) {
+      continue;
+    }
+    char ipBuf[64];
+    if (!CFStringGetCString(ipStr, ipBuf, sizeof(ipBuf),
+                            kCFStringEncodingUTF8)) {
+      continue;
+    }
+    size_t ilen = strlen(ipBuf);
+    if (ilen == 0 || *used + ilen + 2 > out_len) {
+      continue;
+    }
+    memcpy(out_buf + *used, ipBuf, ilen);
+    *used += ilen;
+    out_buf[(*used)++] = '\n';
+    out_buf[*used] = '\0';
+    (*count)++;
+  }
+}
+
 int32_t dr_dns_get_interface_servers(const char *ifname, char *out_buf,
                                      size_t out_len) {
   if (ifname == NULL || ifname[0] == '\0' || out_buf == NULL || out_len == 0) {
@@ -802,37 +1040,58 @@ int32_t dr_dns_get_interface_servers(const char *ifname, char *out_buf,
     }
 
     if (matchedIf) {
-      CFArrayRef addrs = (CFArrayRef)CFDictionaryGetValue(
-          (CFDictionaryRef)dnsVal, kSCPropNetDNSServerAddresses);
-      if (addrs != NULL && CFGetTypeID(addrs) == CFArrayGetTypeID()) {
-        CFIndex naddrs = CFArrayGetCount(addrs);
-        for (CFIndex j = 0; j < naddrs; j++) {
-          CFStringRef ipStr = (CFStringRef)CFArrayGetValueAtIndex(addrs, j);
-          if (ipStr == NULL || CFGetTypeID(ipStr) != CFStringGetTypeID()) {
-            continue;
-          }
-          char ipBuf[64];
-          if (!CFStringGetCString(ipStr, ipBuf, sizeof(ipBuf),
-                                  kCFStringEncodingUTF8)) {
-            continue;
-          }
-          size_t ilen = strlen(ipBuf);
-          if (ilen == 0 || used + ilen + 2 > out_len) {
-            continue;
-          }
-          memcpy(out_buf + used, ipBuf, ilen);
-          used += ilen;
-          out_buf[used++] = '\n';
-          out_buf[used] = '\0';
-          count++;
-        }
-      }
+      append_dns_addrs_from_dict((CFDictionaryRef)dnsVal, out_buf, out_len,
+                                 &used, &count);
     }
     CFRelease(dnsVal);
   }
 
   CFRelease(keys);
   CFRelease(cfTargetIf);
+  CFRelease(store);
+  return count;
+}
+
+int32_t dr_dns_get_setup_servers(char *out_buf, size_t out_len) {
+  if (out_buf == NULL || out_len == 0) {
+    return -1;
+  }
+  out_buf[0] = '\0';
+
+  SCDynamicStoreRef store = SCDynamicStoreCreate(
+      kCFAllocatorDefault, CFSTR("co.directroute.dnssetupread"), NULL, NULL);
+  if (store == NULL) {
+    return -1;
+  }
+
+  CFArrayRef keys = SCDynamicStoreCopyKeyList(
+      store, CFSTR("Setup:/Network/Service/[^/]+/DNS"));
+  if (keys == NULL) {
+    CFRelease(store);
+    return 0;
+  }
+
+  int32_t count = 0;
+  size_t used = 0;
+  CFIndex nkeys = CFArrayGetCount(keys);
+  for (CFIndex i = 0; i < nkeys; i++) {
+    CFStringRef dnsKey = (CFStringRef)CFArrayGetValueAtIndex(keys, i);
+    if (dnsKey == NULL || CFGetTypeID(dnsKey) != CFStringGetTypeID()) {
+      continue;
+    }
+    if (CFStringFind(dnsKey, CFSTR("co.directroute.dns"), 0).location !=
+        kCFNotFound) {
+      continue;
+    }
+    CFPropertyListRef dnsVal = SCDynamicStoreCopyValue(store, dnsKey);
+    if (dnsVal != NULL) {
+      append_dns_addrs_from_dict((CFDictionaryRef)dnsVal, out_buf, out_len,
+                                 &used, &count);
+      CFRelease(dnsVal);
+    }
+  }
+
+  CFRelease(keys);
   CFRelease(store);
   return count;
 }

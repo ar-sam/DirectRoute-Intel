@@ -12,7 +12,14 @@ import (
 // PF_INET/SOCK_RAW/IPPROTO_RAW with IP_HDRINCL=1.
 // Per Darwin's `man 4 ip`, ip_len (bytes 2..3) and ip_off (bytes 6..7) MUST be
 // converted from network byte order to host byte order before sendto().
+// The caller's pkt slice is never mutated.
 func PrepareDarwinRawIPv4Packet(pkt []byte) ([]byte, [4]byte, error) {
+	return PrepareDarwinRawIPv4PacketInto(nil, pkt)
+}
+
+// PrepareDarwinRawIPv4PacketInto formats pkt into caller-owned scratch buffer dst
+// (allocating only if cap(dst) < len(pkt)) without mutating pkt.
+func PrepareDarwinRawIPv4PacketInto(dst, pkt []byte) ([]byte, [4]byte, error) {
 	var dst4 [4]byte
 	if len(pkt) < 20 || (pkt[0]>>4) != 4 {
 		return nil, dst4, errors.New("invalid ipv4 packet")
@@ -22,7 +29,12 @@ func PrepareDarwinRawIPv4Packet(pkt []byte) ([]byte, [4]byte, error) {
 		return nil, dst4, errors.New("invalid ipv4 header length")
 	}
 
-	out := make([]byte, len(pkt))
+	var out []byte
+	if cap(dst) >= len(pkt) {
+		out = dst[:len(pkt)]
+	} else {
+		out = make([]byte, len(pkt))
+	}
 	copy(out, pkt)
 
 	ipLen := binary.BigEndian.Uint16(out[2:4])
@@ -39,14 +51,21 @@ func PrepareDarwinRawIPv4Packet(pkt []byte) ([]byte, [4]byte, error) {
 }
 
 type rawSender struct {
-	mu     sync.Mutex
-	closed bool
-	fds    map[uint32]int
+	mu      sync.Mutex
+	closed  bool
+	fds     map[uint32]int
+	pktPool sync.Pool
 }
 
 func newRawSender() *rawSender {
 	return &rawSender{
 		fds: make(map[uint32]int),
+		pktPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, maxPacketBuf)
+				return &b
+			},
+		},
 	}
 }
 
@@ -87,7 +106,14 @@ func (s *rawSender) invalidateFD(ifIdx uint32, fd int) {
 }
 
 func (s *rawSender) SendBoundIF(ifIdx uint32, pkt []byte) error {
-	rawPkt, dst4, err := PrepareDarwinRawIPv4Packet(pkt)
+	var bufPtr *[]byte
+	var scratch []byte
+	if len(pkt) <= maxPacketBuf {
+		bufPtr = s.pktPool.Get().(*[]byte)
+		scratch = *bufPtr
+		defer s.pktPool.Put(bufPtr)
+	}
+	rawPkt, dst4, err := PrepareDarwinRawIPv4PacketInto(scratch, pkt)
 	if err != nil {
 		return err
 	}

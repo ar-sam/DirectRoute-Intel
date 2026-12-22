@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"co.directroute/daemon/internal/darwin"
 	"co.directroute/daemon/internal/ipc"
 )
 
@@ -549,5 +550,630 @@ func TestOwnUTUNRouteExcludedFromBusyPrefixesAndUnchangedFromSCIgnored(t *testin
 	needSettle, refreshNow := sm.handleTransitionEvent(ctx, true, false)
 	if needSettle || refreshNow || armCount.Load() != before {
 		t.Fatalf("unchanged fromSC event must not re-reconcile (needSettle=%v refreshNow=%v arms=%d->%d)", needSettle, refreshNow, before, armCount.Load())
+	}
+}
+
+func TestOpenVPNSetupDNSFallbackAndGatewayExclusion(t *testing.T) {
+	var excluded []netip.Addr
+	deps := discoverDeps{
+		ifaces: func() []ifaceSnapshot {
+			return []ifaceSnapshot{
+				{Name: "en0", Index: 5, Flags: net.FlagUp, Addrs: []netip.Prefix{netip.MustParsePrefix("192.168.0.2/24")}},
+				{Name: "utun11", Index: 18, Flags: net.FlagUp, Addrs: []netip.Prefix{netip.MustParsePrefix("172.16.7.21/22")}},
+			}
+		},
+		v4Routes: func() []routeEntry {
+			return []routeEntry{
+				{dst: netip.MustParsePrefix("0.0.0.0/0"), gateway: netip.MustParseAddr("192.168.0.1"), ifIndex: 5},
+				{dst: netip.MustParsePrefix("0.0.0.0/1"), gateway: netip.MustParseAddr("172.16.0.1"), ifIndex: 18},
+				{dst: netip.MustParsePrefix("172.16.4.0/22"), gateway: netip.MustParseAddr("172.16.7.21"), ifIndex: 18},
+			}
+		},
+		v6Routes:   func() []routeEntry { return nil },
+		hasOpenVPN: func() bool { return true },
+		getDNS: func(ifName string, _ ...netip.Addr) []netip.Addr {
+			if ifName == "en0" {
+				return []netip.Addr{netip.MustParseAddr("192.168.0.1"), netip.MustParseAddr("1.1.1.1")}
+			}
+			// OpenVPN Connect does not bind State:/.../DNS to utun11
+			return nil
+		},
+		getSetupDNS: func(ex ...netip.Addr) []netip.Addr {
+			excluded = append(excluded, ex...)
+			exSet := make(map[netip.Addr]struct{}, len(ex))
+			for _, ip := range ex {
+				exSet[ip] = struct{}{}
+			}
+			var out []netip.Addr
+			for _, cand := range []string{"192.168.0.1", "8.8.8.8", "1.1.1.1"} {
+				ip := netip.MustParseAddr(cand)
+				if _, skip := exSet[ip]; !skip {
+					out = append(out, ip)
+				}
+			}
+			return out
+		},
+		littleSnitch: func() bool { return false },
+	}
+
+	snap := discoverWithDeps("utun8", false, false, deps)
+	if len(snap.VPNDNS) != 2 || snap.VPNDNS[0] != netip.MustParseAddr("8.8.8.8") || snap.VPNDNS[1] != netip.MustParseAddr("1.1.1.1") {
+		t.Fatalf("expected OpenVPN Setup DNS fallback [8.8.8.8 1.1.1.1], got %v (excluded=%v)", snap.VPNDNS, excluded)
+	}
+}
+
+type threadSafePFRunner struct {
+	mu           sync.Mutex
+	enabled      bool
+	anchors      []string
+	queryCalls   int
+	installCalls int
+	installIFs   []string
+	removeCalls  int
+	queryDelay   time.Duration
+	onQuery      func(call int)
+}
+
+func (m *threadSafePFRunner) QueryInfo(context.Context) (bool, []string, error) {
+	m.mu.Lock()
+	m.queryCalls++
+	call := m.queryCalls
+	delay := m.queryDelay
+	hook := m.onQuery
+	m.mu.Unlock()
+
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if hook != nil {
+		hook(call)
+	}
+
+	m.mu.Lock()
+	en := m.enabled
+	anc := append([]string(nil), m.anchors...)
+	m.mu.Unlock()
+	return en, anc, nil
+}
+
+func (m *threadSafePFRunner) InstallBypassAnchor(_ context.Context, phyIF string, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.installCalls++
+	m.installIFs = append(m.installIFs, phyIF)
+	if !strings.Contains(strings.Join(m.anchors, ","), DirectBypassAnchor) {
+		m.anchors = append(m.anchors, DirectBypassAnchor)
+	}
+	return nil
+}
+
+func (m *threadSafePFRunner) RemoveBypassAnchor(context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.removeCalls++
+	var kept []string
+	for _, a := range m.anchors {
+		if a != DirectBypassAnchor {
+			kept = append(kept, a)
+		}
+	}
+	m.anchors = kept
+	return nil
+}
+
+func (m *threadSafePFRunner) counts() (queries, installs int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.queryCalls, m.installCalls
+}
+
+func TestPFCoordinatorSingleflightBackoffAndCacheInvalidation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+
+	runner := &threadSafePFRunner{
+		enabled:    true,
+		anchors:    []string{},
+		queryDelay: 25 * time.Millisecond,
+	}
+	// Simulate AmneziaVPN anchor appearing right as dr_bypass is installed
+	runner.onQuery = func(call int) {
+		if call >= 2 {
+			runner.mu.Lock()
+			hasAmn := false
+			for _, a := range runner.anchors {
+				if a == "amn" {
+					hasAmn = true
+				}
+			}
+			if !hasAmn {
+				runner.anchors = append(runner.anchors, "amn")
+			}
+			runner.mu.Unlock()
+		}
+	}
+
+	coord := NewPFCoordinator(runner)
+	coord.nowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	var statusUpdates atomic.Int32
+	coord.SetOnStatusChange(func(active, amn, inst bool) {
+		statusUpdates.Add(1)
+	})
+
+	// 1. Singleflight: 8 concurrent EPERM calls produce 1 install + 1 post-install amn refresh
+	var wg sync.WaitGroup
+	var installedCount atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			inst, en, err := coord.HandleDirectEPERM(ctx, "en0")
+			if err != nil || !en {
+				t.Errorf("unexpected EPERM result: inst=%v en=%v err=%v", inst, en, err)
+			}
+			if inst {
+				installedCount.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	q, inst := runner.counts()
+	if q != 2 || inst != 1 || installedCount.Load() != 8 {
+		t.Fatalf("expected singleflight (queries=2 installs=1 waiters=8), got q=%d inst=%d waiters=%d", q, inst, installedCount.Load())
+	}
+	if pfAct, amn, ancInst := coord.Snapshot(); !pfAct || !amn || !ancInst {
+		t.Fatalf("expected post-install refresh to capture amnAnchor, got active=%v amn=%v installed=%v", pfAct, amn, ancInst)
+	}
+	if statusUpdates.Load() == 0 {
+		t.Fatal("expected onStatusChange notification after HandleDirectEPERM")
+	}
+
+	// 2. dr_bypass is already present -> backs off 5s -> 15s -> 60s
+	runner.queryDelay = 0
+	qBefore, _ := runner.counts()
+	if _, _, _ = coord.HandleDirectEPERM(ctx, "en0"); true {
+		qAfter, instAfter := runner.counts()
+		if qAfter != qBefore+1 || instAfter != 1 {
+			t.Fatalf("expected 1 probe verifying dr_bypass present without reinstall, got q=%d->%d inst=%d", qBefore, qAfter, instAfter)
+		}
+	}
+	// Within 5s backoff -> 0 extra queries
+	nowMu.Lock()
+	now = now.Add(4 * time.Second)
+	nowMu.Unlock()
+	_, _, _ = coord.HandleDirectEPERM(ctx, "en0")
+	if qNow, _ := runner.counts(); qNow != qBefore+1 {
+		t.Fatalf("expected backoff to suppress query within 5s, got q=%d->%d", qBefore+1, qNow)
+	}
+
+	// After 5s -> probes once, enters 15s backoff
+	nowMu.Lock()
+	now = now.Add(2 * time.Second)
+	nowMu.Unlock()
+	_, _, _ = coord.HandleDirectEPERM(ctx, "en0")
+	if qNow, _ := runner.counts(); qNow != qBefore+2 {
+		t.Fatalf("expected probe after 5s backoff, got q=%d->%d", qBefore+1, qNow)
+	}
+	nowMu.Lock()
+	now = now.Add(14 * time.Second)
+	nowMu.Unlock()
+	_, _, _ = coord.HandleDirectEPERM(ctx, "en0")
+	if qNow, _ := runner.counts(); qNow != qBefore+2 {
+		t.Fatalf("expected 15s backoff to suppress query at +14s, got q=%d->%d", qBefore+2, qNow)
+	}
+
+	// After 15s -> probes once, enters 60s backoff
+	nowMu.Lock()
+	now = now.Add(2 * time.Second)
+	nowMu.Unlock()
+	_, _, _ = coord.HandleDirectEPERM(ctx, "en0")
+	if qNow, _ := runner.counts(); qNow != qBefore+3 {
+		t.Fatalf("expected probe after 15s backoff, got q=%d->%d", qBefore+2, qNow)
+	}
+	nowMu.Lock()
+	now = now.Add(59 * time.Second)
+	nowMu.Unlock()
+	_, _, _ = coord.HandleDirectEPERM(ctx, "en0")
+	if qNow, _ := runner.counts(); qNow != qBefore+3 {
+		t.Fatalf("expected 60s backoff to suppress query at +59s, got q=%d->%d", qBefore+3, qNow)
+	}
+
+	// 3. ResetEPERMBackoff + external PF reload wiping dr_bypass -> invalidates cache & reinstalls
+	runner.mu.Lock()
+	runner.anchors = []string{"amn"}
+	runner.mu.Unlock()
+	coord.ResetEPERMBackoff()
+	reinstalled, _, err := coord.HandleDirectEPERM(ctx, "en0")
+	if err != nil || !reinstalled {
+		t.Fatalf("expected reinstall after ResetEPERMBackoff and wiped dr_bypass, got reinstalled=%v err=%v", reinstalled, err)
+	}
+	if _, instAfter := runner.counts(); instAfter != 2 {
+		t.Fatalf("expected 2 total installs, got %d", instAfter)
+	}
+
+	// 4. PF disabled backoff
+	offRunner := &threadSafePFRunner{enabled: false}
+	offCoord := NewPFCoordinator(offRunner)
+	offCoord.nowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	_, _, _ = offCoord.HandleDirectEPERM(ctx, "en0")
+	_, _, _ = offCoord.HandleDirectEPERM(ctx, "en0")
+	if qOff, iOff := offRunner.counts(); qOff != 1 || iOff != 0 {
+		t.Fatalf("expected PF-disabled backoff to cap queries at 1, got q=%d inst=%d", qOff, iOff)
+	}
+}
+
+func TestPFCoordinatorSyncBypassAnchorOnPhyIFChange(t *testing.T) {
+	ctx := context.Background()
+	runner := &threadSafePFRunner{enabled: true, anchors: []string{"amn"}}
+	coord := NewPFCoordinator(runner)
+
+	// Not installed yet -> no-op
+	synced, err := coord.SyncBypassAnchorIfInstalled(ctx, "en1")
+	if err != nil || synced {
+		t.Fatalf("expected no-op before dr_bypass is installed, got synced=%v err=%v", synced, err)
+	}
+	if q, inst := runner.counts(); q != 0 || inst != 0 {
+		t.Fatalf("expected 0 calls when not installed, got q=%d inst=%d", q, inst)
+	}
+
+	// Install on en0
+	if inst, _, err := coord.HandleDirectEPERM(ctx, "en0"); err != nil || !inst {
+		t.Fatalf("initial install failed: inst=%v err=%v", inst, err)
+	}
+	// Same phyIF -> no-op
+	if synced, err := coord.SyncBypassAnchorIfInstalled(ctx, "en0"); err != nil || synced {
+		t.Fatalf("expected no-op on unchanged phyIF, got synced=%v err=%v", synced, err)
+	}
+	// Switch to en1 -> re-sync!
+	if synced, err := coord.SyncBypassAnchorIfInstalled(ctx, "en1"); err != nil || !synced {
+		t.Fatalf("expected re-sync on en0->en1, got synced=%v err=%v", synced, err)
+	}
+	runner.mu.Lock()
+	ifs := append([]string(nil), runner.installIFs...)
+	runner.mu.Unlock()
+	if len(ifs) != 2 || ifs[0] != "en0" || ifs[1] != "en1" {
+		t.Fatalf("expected installs [en0 en1], got %v", ifs)
+	}
+
+	// PF turned off before next phyIF change -> clears anchorInstalled without reinstalling
+	runner.mu.Lock()
+	runner.enabled = false
+	runner.mu.Unlock()
+	if synced, err := coord.SyncBypassAnchorIfInstalled(ctx, "en2"); err != nil || synced {
+		t.Fatalf("expected no reinstall when PF disabled, got synced=%v err=%v", synced, err)
+	}
+	if _, _, ancInst := coord.Snapshot(); ancInst {
+		t.Fatal("expected anchorInstalled cleared when PF turned off")
+	}
+}
+
+func TestSinglePassDiscoverAndClassifyPriority(t *testing.T) {
+	var listProcsCalls int
+	var proxyScanCalls int
+	tunUp := true
+
+	deps := discoverDeps{
+		ifaces: func() []ifaceSnapshot {
+			out := []ifaceSnapshot{
+				{Name: "en0", Index: 5, Flags: net.FlagUp, Addrs: []netip.Prefix{netip.MustParsePrefix("192.168.1.5/24")}},
+			}
+			if tunUp {
+				out = append(out, ifaceSnapshot{
+					Name:  "utun4",
+					Index: 12,
+					Flags: net.FlagUp,
+					Addrs: []netip.Prefix{netip.MustParsePrefix("198.18.0.1/15")},
+				})
+			}
+			return out
+		},
+		v4Routes: func() []routeEntry {
+			out := []routeEntry{{dst: netip.MustParsePrefix("0.0.0.0/0"), gateway: netip.MustParseAddr("192.168.1.1"), ifIndex: 5}}
+			if tunUp {
+				out = append(out, routeEntry{dst: netip.MustParsePrefix("0.0.0.0/1"), ifIndex: 12})
+			}
+			return out
+		},
+		v6Routes: func() []routeEntry { return nil },
+		listProcs: func() ([]darwin.ProcessInfo, error) {
+			listProcsCalls++
+			return []darwin.ProcessInfo{
+				{PID: 201, Name: "openvpn", Path: "/Applications/OpenVPN Connect.app/Contents/MacOS/openvpn"},
+				{PID: 302, Name: "Little Snitch Agent", Path: "/Library/Little Snitch/Little Snitch Agent"},
+			}, nil
+		},
+		proxyScan: func(_ []uint16) (uint16, int, string, []netip.Addr, error) {
+			proxyScanCalls++
+			return 10808, 777, "Tunnel", []netip.Addr{netip.MustParseAddr("9.9.9.9"), netip.MustParseAddr("1.1.1.1")}, nil
+		},
+		getDNS: func(string, ...netip.Addr) []netip.Addr { return nil },
+	}
+
+	// 1. TUN active with stale amnAnchor and pfActive=false:
+	//    - listProcs called ONCE
+	//    - proxyScan NOT called (TUN > Proxy)
+	//    - Happ 198.18.0.0/15 beats amnAnchor
+	//    - KillSwitchActive is false because pfActive is false
+	snap := discoverWithDeps("utun9", false, true, deps)
+	if listProcsCalls != 1 {
+		t.Fatalf("expected single-pass listProcs=1, got %d", listProcsCalls)
+	}
+	if proxyScanCalls != 0 {
+		t.Fatalf("expected 0 proxyScan calls in TUN mode, got %d", proxyScanCalls)
+	}
+	if snap.ActiveVPN.Kind != ipc.VPNKindHappTun || snap.ActiveVPN.KillSwitchActive {
+		t.Fatalf("expected Happ TUN with KillSwitchActive=false, got %+v", snap.ActiveVPN)
+	}
+	if !snap.LittleSnitch {
+		t.Fatal("expected LittleSnitch detected from single-pass listProcs")
+	}
+	if len(snap.VPNPIDs) != 1 || snap.VPNPIDs[0] != 201 {
+		t.Fatalf("expected openvpn PID 201 from single-pass listProcs, got %v", snap.VPNPIDs)
+	}
+
+	// 2. TUN teardown -> proxyScan runs immediately and ProxyRemoteIPs are sorted!
+	tunUp = false
+	snap2 := discoverWithDeps("utun9", false, false, deps)
+	if proxyScanCalls != 1 {
+		t.Fatalf("expected immediate proxyScan on TUN teardown, got %d", proxyScanCalls)
+	}
+	if snap2.ActiveVPN.Kind != ipc.VPNKindHappProxy || len(snap2.ProxyRemoteIPs) != 2 || snap2.ProxyRemoteIPs[0] != netip.MustParseAddr("1.1.1.1") {
+		t.Fatalf("unexpected proxy fallback snap: %+v peers=%v", snap2.ActiveVPN, snap2.ProxyRemoteIPs)
+	}
+
+	// 3. Classify priority check: OpenVPN beats stale amnAnchor; pfActive+amnAnchor classifies Amnezia when no stronger signal.
+	if k, _ := classifyVPNInterfaceWithSignals("utun5", []netip.Prefix{netip.MustParsePrefix("172.16.0.2/24")}, true, true, true, false); k != ipc.VPNKindOpenVPN {
+		t.Fatalf("expected OpenVPN to beat amnAnchor, got %v", k)
+	}
+	if k, _ := classifyVPNInterfaceWithSignals("utun5", []netip.Prefix{netip.MustParsePrefix("10.8.0.2/24")}, true, true, false, false); k != ipc.VPNKindAmnezia {
+		t.Fatalf("expected Amnezia when pfActive && amnAnchor and no stronger signal, got %v", k)
+	}
+	if k, _ := classifyVPNInterfaceWithSignals("utun5", []netip.Prefix{netip.MustParsePrefix("10.8.0.2/24")}, false, true, false, false); k != ipc.VPNKindOther {
+		t.Fatalf("expected VPNKindOther when pfActive==false and only amnAnchor present, got %v", k)
+	}
+}
+
+func TestFourStatePollingPolicy(t *testing.T) {
+	mr := &mockRouteRunner{}
+	rm := NewRouteManager(mr)
+	rm.SetManagedExemptsPath(filepath.Join(t.TempDir(), "managed_exempts.json"))
+	pfRunner := &threadSafePFRunner{enabled: false}
+	pf := NewPFCoordinator(pfRunner)
+
+	var (
+		discoverCalls atomic.Int32
+		proxyCalls    atomic.Int32
+		pidSweepCalls atomic.Int32
+		epochBumps    atomic.Int32
+		mu            sync.Mutex
+		curSnap       = Snapshot{
+			ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone},
+			PhysicalIF:      "en0",
+			PhysicalIfIndex: 5,
+			PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+		}
+		proxyPort  uint16
+		proxyPID   = 500
+		proxyPeers = []netip.Addr{netip.MustParseAddr("203.0.113.10")}
+	)
+
+	sm := NewStateMachine(rm, pf, nil, func(Snapshot) error { return nil }, nil)
+	sm.SetUTUNInfo("utun9", "198.19.0.0/16")
+	sm.eventDebounce = 30 * time.Millisecond
+	sm.settleQuiet = 40 * time.Millisecond
+	sm.settleMax = 120 * time.Millisecond
+	sm.tunRecheckDelay = 80 * time.Millisecond
+	sm.pfSweepActive = 90 * time.Millisecond
+	sm.pfSweepUI = 60 * time.Millisecond
+	sm.proxyWaitFast = 50 * time.Millisecond
+	sm.proxyWaitSlow = 120 * time.Millisecond
+	sm.proxyWaitFastDur = 10 * time.Second
+	sm.proxyActiveInt = 50 * time.Millisecond
+	sm.pidSweepInt = 70 * time.Millisecond
+	sm.SetOnPolicyEpochBump(func(string) { epochBumps.Add(1) })
+	sm.discoverFn = func(string, bool, bool) Snapshot {
+		discoverCalls.Add(1)
+		mu.Lock()
+		defer mu.Unlock()
+		return curSnap
+	}
+	sm.proxyScanFn = func([]uint16) (uint16, int, string, []netip.Addr, error) {
+		proxyCalls.Add(1)
+		mu.Lock()
+		defer mu.Unlock()
+		return proxyPort, proxyPID, "Tunnel", append([]netip.Addr(nil), proxyPeers...), nil
+	}
+	sm.listProcsFn = func() ([]darwin.ProcessInfo, error) {
+		pidSweepCalls.Add(1)
+		return []darwin.ProcessInfo{{PID: 701, Name: "Tunnel"}}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sm.StartWatcher(ctx)
+	defer sm.StopWatcher()
+
+	// 1. Standby: 0 polls even on injected events!
+	sm.injectEventCh <- watchSignal{fromSCDynamicStore: false}
+	time.Sleep(160 * time.Millisecond)
+	q0, _ := pfRunner.counts()
+	if q0 != 0 || discoverCalls.Load() != 0 || proxyCalls.Load() != 0 || pidSweepCalls.Load() != 0 {
+		t.Fatalf("Standby must perform 0 polls, got pf=%d discover=%d proxy=%d pidSweep=%d", q0, discoverCalls.Load(), proxyCalls.Load(), pidSweepCalls.Load())
+	}
+
+	// 2. Armed + WaitingForVPN: proxy scan runs; 0 periodic pfctl after entry
+	sm.Enable(ctx)
+	qAfterEnable, _ := pfRunner.counts()
+	time.Sleep(160 * time.Millisecond)
+	qWaitEnd, _ := pfRunner.counts()
+	if qWaitEnd != qAfterEnable {
+		t.Fatalf("WaitingForVPN must do 0 periodic pfctl, got %d -> %d", qAfterEnable, qWaitEnd)
+	}
+	if proxyCalls.Load() < 2 {
+		t.Fatalf("expected fast proxy scanning in WaitingForVPN, got %d", proxyCalls.Load())
+	}
+
+	// 3. Armed + Active TUN (PF off, UI closed):
+	//    - one-shot +tunRecheckDelay PF check fires once
+	//    - 0 proxy scans
+	//    - pidSafetySweep runs
+	//    - after one-shot, 0 additional periodic pfctl calls!
+	utun4 := "utun4"
+	mu.Lock()
+	curSnap.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindHappTun, Name: "Happ", Interface: &utun4}
+	curSnap.VPNIfIndex = 12
+	curSnap.VPNPIDs = []int{701}
+	mu.Unlock()
+	proxyBeforeTUN := proxyCalls.Load()
+	sm.Reconcile(ctx)
+	qAfterTUNEntry, _ := pfRunner.counts()
+	proxyAfterTUNEntry := proxyCalls.Load()
+	_ = proxyBeforeTUN
+
+	// Wait past tunRecheckDelay (80ms) + two extra sweep intervals (220ms total)
+	time.Sleep(240 * time.Millisecond)
+	qAfterRecheck, _ := pfRunner.counts()
+	if qAfterRecheck != qAfterTUNEntry+1 {
+		t.Fatalf("expected exactly 1 one-shot PF re-check after TUN-up (PF off, UI closed), got %d -> %d", qAfterTUNEntry, qAfterRecheck)
+	}
+	if proxyCalls.Load() != proxyAfterTUNEntry {
+		t.Fatalf("expected 0 proxy scans in Active TUN mode, got %d -> %d", proxyAfterTUNEntry, proxyCalls.Load())
+	}
+	if pidSweepCalls.Load() == 0 {
+		t.Fatal("expected pidSafetySweep to run in Active TUN mode")
+	}
+
+	// Opening UI in Active TUN enables pfSweepUI
+	sm.SetUIActive(true)
+	time.Sleep(150 * time.Millisecond)
+	qWithUI, _ := pfRunner.counts()
+	if qWithUI <= qAfterRecheck {
+		t.Fatalf("expected periodic PF sweep when uiActive=true, got %d -> %d", qAfterRecheck, qWithUI)
+	}
+	sm.SetUIActive(false)
+
+	// 4. Armed + Active Proxy: 0 periodic pfctl; proxy scan catches peer rotation & disconnect
+	p := 10808
+	mu.Lock()
+	curSnap.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindHappProxy, Name: "Happ (Proxy)", ProxyPort: &p}
+	curSnap.VPNIfIndex = 0
+	curSnap.ProxyPID = proxyPID
+	curSnap.ProxyRemoteIPs = append([]netip.Addr(nil), proxyPeers...)
+	proxyPort = 10808
+	mu.Unlock()
+	sm.Reconcile(ctx)
+	qProxyEntry, _ := pfRunner.counts()
+	epBeforeRot := epochBumps.Load()
+
+	// Rotate proxy peer IP
+	mu.Lock()
+	proxyPeers = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
+	mu.Unlock()
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) && epochBumps.Load() == epBeforeRot {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if epochBumps.Load() == epBeforeRot {
+		t.Fatal("expected proxy peer rotation to bump PolicyEpoch")
+	}
+	if qNow, _ := pfRunner.counts(); qNow != qProxyEntry {
+		t.Fatalf("expected 0 periodic pfctl in Active Proxy mode, got %d -> %d", qProxyEntry, qNow)
+	}
+
+	// In-process proxy disconnect (port == 0)
+	mu.Lock()
+	proxyPort = 0
+	curSnap.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}
+	mu.Unlock()
+	deadline = time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		_, _, s, _, _, _, _, _ := sm.Snapshot()
+		if s.ActiveVPN.Kind == ipc.VPNKindNone {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, _, sAfter, _, _, _, _, _ := sm.Snapshot()
+	if sAfter.ActiveVPN.Kind != ipc.VPNKindNone {
+		t.Fatalf("expected in-process proxy disconnect to clear ActiveVPN, got %+v", sAfter.ActiveVPN)
+	}
+}
+
+func TestDebouncedSingleReconcileOnEventBurst(t *testing.T) {
+	mr := &mockRouteRunner{}
+	rm := NewRouteManager(mr)
+	rm.SetManagedExemptsPath(filepath.Join(t.TempDir(), "managed_exempts.json"))
+	pfRunner := &threadSafePFRunner{enabled: false}
+	pf := NewPFCoordinator(pfRunner)
+
+	utun4 := "utun4"
+	var (
+		discoverCalls atomic.Int32
+		mu            sync.Mutex
+		curSnap       = Snapshot{
+			ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindHappTun, Name: "Happ", Interface: &utun4},
+			PhysicalIF:      "en0",
+			PhysicalIfIndex: 5,
+			PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+			VPNIfIndex:      12,
+			VPNPIDs:         []int{400},
+		}
+	)
+
+	sm := NewStateMachine(rm, pf, nil, func(Snapshot) error { return nil }, nil)
+	sm.SetUTUNInfo("utun9", "198.19.0.0/16")
+	sm.eventDebounce = 150 * time.Millisecond
+	sm.tunRecheckDelay = 5 * time.Second
+	sm.pidSweepInt = 5 * time.Second
+	sm.discoverFn = func(string, bool, bool) Snapshot {
+		discoverCalls.Add(1)
+		mu.Lock()
+		defer mu.Unlock()
+		return curSnap
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sm.StartWatcher(ctx)
+	defer sm.StopWatcher()
+
+	sm.Enable(ctx)
+	// Wait past routes.RecentlyMutated(500ms) self-mutation suppression window from Enable's route install.
+	time.Sleep(520 * time.Millisecond)
+	qBefore, _ := pfRunner.counts()
+	dBefore := discoverCalls.Load()
+
+	// Mutate target and send burst of 5 events inside debounce window.
+	mu.Lock()
+	curSnap.VPNPIDs = []int{400, 401}
+	mu.Unlock()
+	for i := 0; i < 5; i++ {
+		sm.injectEventCh <- watchSignal{fromSCDynamicStore: i%2 == 0}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Wait past 150ms debounce.
+	time.Sleep(240 * time.Millisecond)
+	qAfter, _ := pfRunner.counts()
+	dAfter := discoverCalls.Load()
+	if qAfter != qBefore+1 || dAfter != dBefore+1 {
+		t.Fatalf("expected debounced burst to run exactly 1 pf.Refresh and 1 discover, got pf=%d->%d discover=%d->%d", qBefore, qAfter, dBefore, dAfter)
+	}
+
+	// NotifyPIDExit bumps policyEpoch immediately.
+	ep0 := sm.PolicyEpoch()
+	sm.NotifyPIDExit(401)
+	if sm.PolicyEpoch() <= ep0 {
+		t.Fatalf("expected NotifyPIDExit to bump PolicyEpoch, got %d -> %d", ep0, sm.PolicyEpoch())
 	}
 }

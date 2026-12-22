@@ -76,3 +76,37 @@ func TestRunCleanupMode(t *testing.T) {
 		t.Fatalf("runCleanup failed: %v", err)
 	}
 }
+
+func TestVersionAndDNSPoisonStatusNotice(t *testing.T) {
+	if daemonVersion != "1.1.0" {
+		t.Fatalf("expected daemonVersion 1.1.0, got %s", daemonVersion)
+	}
+	app, err := NewDaemonApp("", UninstallPaths{})
+	if err != nil {
+		t.Fatalf("NewDaemonApp: %v", err)
+	}
+	defer app.Close(context.Background())
+
+	ctx := context.Background()
+	app.logs.Warn("dns", "dns: domain youtube.com poisoned/blocked by ISP DNS — failing closed without VPN fallback")
+	// Even when disabled, scanDNSPoisonLogs only surfaces while enabled.
+	stOff := app.GetStatus(ctx)
+	if stOff.DNSPoisonNotice != nil {
+		t.Fatalf("expected nil DNSPoisonNotice when disabled, got %q", *stOff.DNSPoisonNotice)
+	}
+	// Calling clearDNSPoisonNotice advances cursor past old warnings.
+	app.clearDNSPoisonNotice()
+	app.logs.Warn("dns", "dns: domain Example.IR poisoned/blocked by ISP DNS — failing closed without VPN fallback")
+	notice, doms := app.scanDNSPoisonLogs()
+	if notice == nil || len(doms) != 1 || doms[0] != "example.ir" {
+		t.Fatalf("expected notice with domain example.ir, got notice=%v doms=%v", notice, doms)
+	}
+	app.clearDNSPoisonNotice()
+	notice2, doms2 := app.scanDNSPoisonLogs()
+	if notice2 != nil || len(doms2) != 0 {
+		t.Fatalf("expected cleared poison state, got notice=%v doms=%v", notice2, doms2)
+	}
+
+	app.SetUIActive(ctx, true)
+	app.SetUIActive(ctx, false)
+}

@@ -11,6 +11,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -27,7 +29,8 @@ import (
 
 const (
 	defaultEgressPath = "/Library/PrivilegedHelperTools/direct-egress"
-	daemonVersion     = "1.0.1"
+	daemonVersion     = "1.1.0"
+	maxPoisonDomains  = 16
 )
 
 // Set at link time via -ldflags "-X main.pinnedAppCDHash=<40hex>"
@@ -77,6 +80,12 @@ type DaemonApp struct {
 	lastPhyIF      string
 	lastPhyGW      netip.Addr
 	ephemeralDNSIP string
+	ipcSrv         *ipc.Server
+
+	poisonMu        sync.Mutex
+	lastPoisonLogID uint64
+	dnsPoisonNotice string
+	poisonedDomains []string
 
 	uninstallPaths UninstallPaths
 	shutdownOnce   sync.Once
@@ -138,6 +147,20 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 	}
 
 	app.sm = netcontrol.NewStateMachine(routes, pf, logs, app.onArm, app.onDisarm)
+	app.sm.SetOnStatusChange(func() {
+		app.broadcastStatusAsync(context.Background())
+	})
+	app.sm.SetOnPolicyEpochBump(func(_ string) {
+		app.mu.Lock()
+		rtr := app.rtr
+		app.mu.Unlock()
+		if rtr != nil {
+			rtr.BumpPolicyEpoch()
+		}
+	})
+	app.pf.SetOnStatusChange(func(_, _, _ bool) {
+		app.broadcastStatusAsync(context.Background())
+	})
 	return app, nil
 }
 
@@ -205,6 +228,11 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 	if phyChanged {
 		a.lastPhyIF = snap.PhysicalIF
 		a.lastPhyGW = snap.PhysicalGateway
+		if snap.PhysicalIF != "" {
+			if _, err := a.pf.SyncBypassAnchorIfInstalled(context.Background(), snap.PhysicalIF); err != nil {
+				a.logs.Warn("pf", "sync dr_bypass on %s failed: %v", snap.PhysicalIF, err)
+			}
+		}
 	}
 
 	dnsChanged := false
@@ -284,6 +312,113 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 	return nil
 }
 
+func (a *DaemonApp) SetIPCServer(srv *ipc.Server) {
+	a.mu.Lock()
+	a.ipcSrv = srv
+	a.mu.Unlock()
+}
+
+func (a *DaemonApp) broadcastStatusAsync(ctx context.Context) {
+	a.mu.Lock()
+	srv := a.ipcSrv
+	a.mu.Unlock()
+	if srv == nil || srv.SubscriberCount() == 0 {
+		return
+	}
+	srv.BroadcastStatus(a.GetStatus(ctx))
+}
+
+func isDNSPoisonMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "sinkhole") ||
+		strings.Contains(lower, "poison") ||
+		strings.Contains(lower, "errdnssinkholed") ||
+		strings.Contains(lower, "blocked by isp") ||
+		strings.Contains(lower, "10.10.34.") {
+		return true
+	}
+	return strings.Contains(lower, "dns") &&
+		(strings.Contains(lower, "hijack") || strings.Contains(lower, "spoof") || strings.Contains(lower, "filtered"))
+}
+
+func extractPoisonedDomain(msg string) string {
+	fields := strings.Fields(msg)
+	for i := 0; i+1 < len(fields); i++ {
+		if strings.EqualFold(fields[i], "domain") {
+			cand := strings.Trim(fields[i+1], ".,:;\"'()[]")
+			if strings.Contains(cand, ".") {
+				return strings.ToLower(cand)
+			}
+		}
+	}
+	return ""
+}
+
+func (a *DaemonApp) scanDNSPoisonLogs() (*string, []string) {
+	entries := a.logs.Tail(80)
+	a.poisonMu.Lock()
+	defer a.poisonMu.Unlock()
+
+	for _, e := range entries {
+		id, err := strconv.ParseUint(e.ID, 10, 64)
+		if err != nil || id <= a.lastPoisonLogID {
+			continue
+		}
+		a.lastPoisonLogID = id
+		isCandidate := strings.EqualFold(e.Component, "dns") ||
+			strings.EqualFold(e.Level, "WARN") ||
+			strings.EqualFold(e.Level, "ERROR")
+		if !isCandidate || !isDNSPoisonMessage(e.Message) {
+			continue
+		}
+		a.dnsPoisonNotice = e.Message
+		if dom := extractPoisonedDomain(e.Message); dom != "" {
+			found := false
+			for i, existing := range a.poisonedDomains {
+				if existing == dom {
+					// Move to tail as most recently seen
+					a.poisonedDomains = append(append(a.poisonedDomains[:i], a.poisonedDomains[i+1:]...), dom)
+					found = true
+					break
+				}
+			}
+			if !found {
+				if len(a.poisonedDomains) >= maxPoisonDomains {
+					a.poisonedDomains = a.poisonedDomains[1:]
+				}
+				a.poisonedDomains = append(a.poisonedDomains, dom)
+			}
+		}
+	}
+
+	if a.dnsPoisonNotice == "" {
+		return nil, nil
+	}
+	notice := a.dnsPoisonNotice
+	var doms []string
+	if len(a.poisonedDomains) > 0 {
+		doms = append([]string(nil), a.poisonedDomains...)
+	}
+	return &notice, doms
+}
+
+func (a *DaemonApp) clearDNSPoisonNotice() {
+	entries := a.logs.Tail(1)
+	var latestID uint64
+	if len(entries) > 0 {
+		if id, err := strconv.ParseUint(entries[0].ID, 10, 64); err == nil {
+			latestID = id
+		}
+	}
+	a.poisonMu.Lock()
+	if latestID > a.lastPoisonLogID {
+		a.lastPoisonLogID = latestID
+	}
+	a.dnsPoisonNotice = ""
+	a.poisonedDomains = nil
+	a.poisonMu.Unlock()
+}
+
 func (a *DaemonApp) onDisarm() {
 	a.mu.Lock()
 	hadDNS := a.ephemeralDNSIP != ""
@@ -336,6 +471,11 @@ func (a *DaemonApp) GetStatus(_ context.Context) ipc.DaemonStatus {
 		le := lastErr
 		res.LastError = &le
 	}
+	if en {
+		notice, doms := a.scanDNSPoisonLogs()
+		res.DNSPoisonNotice = notice
+		res.PoisonedDomains = doms
+	}
 	return res
 }
 
@@ -359,6 +499,7 @@ func (a *DaemonApp) Enable(ctx context.Context, rules []policy.Rule, blockDoH, s
 
 func (a *DaemonApp) Disable(ctx context.Context) (ipc.DaemonStatus, error) {
 	a.logs.Info("ipc", "disable requested")
+	a.clearDNSPoisonNotice()
 	a.sm.Disable(ctx)
 	return a.GetStatus(ctx), nil
 }
@@ -397,6 +538,13 @@ func (a *DaemonApp) ApplyRules(ctx context.Context, rules []policy.Rule, blockDo
 
 func (a *DaemonApp) GetLogs(_ context.Context, limit int) ipc.DaemonLogsResult {
 	return ipc.DaemonLogsResult{Entries: a.logs.Tail(limit)}
+}
+
+func (a *DaemonApp) SetUIActive(ctx context.Context, active bool) {
+	a.sm.SetUIActive(active)
+	if active {
+		a.sm.RefreshOnDemand(ctx)
+	}
 }
 
 func (a *DaemonApp) SelfUninstall(ctx context.Context, removeUserData bool) (ipc.DaemonUninstallResult, error) {
@@ -490,7 +638,7 @@ func runCleanup(ctx context.Context) error {
 
 func main() {
 	debug.SetMemoryLimit(160 << 20) // 160 MiB cap for Haswell 2-core hosts
-	debug.SetGCPercent(50)
+	debug.SetGCPercent(100)
 
 	sockFlag := flag.String("socket", ipc.DefaultSocketPath, "Unix control socket path")
 	egressFlag := flag.String("egress", "", "Path to direct-egress helper")
@@ -533,6 +681,7 @@ func main() {
 	app.sm.StartWatcher(ctx)
 
 	srv := ipc.NewServer(*sockFlag, authCfg, app, app.logs)
+	app.SetIPCServer(srv)
 	if err := srv.Start(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "directrouted: ipc listen failed: %v\n", err)
 		os.Exit(1)
