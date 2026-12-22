@@ -1,51 +1,50 @@
-# DirectRoute 1.1.0 for Intel macOS 12+
+# DirectRoute 1.2.0 for Intel macOS 12+
 
 [فارسی](README-fa.md) · [Technical Audit (FA)](AUDIT-fa.md) · [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases/latest)
 
 DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling utility built so selected websites and services (such as Iranian banking portals, government services, and local platforms) bypass your VPN directly over your physical connection, while all other TCP, UDP, DNS, QUIC, and WebRTC traffic remains protected inside your active VPN.
 
-## Performance & Architecture Highlights (v1.1.0)
+## What's New in v1.2.0
 
-- **Targeted Socket Ownership & `EVFILT_PROC` Watcher:** Replaced hot-path full-system `ScanSockets()` loops with `pbi_start_tvsec`/`usec`-verified `dr_pid_owns_socket` lookups, `kqueue` `EVFILT_PROC` (`NOTE_EXIT | NOTE_FORK | NOTE_EXEC`) invalidation, epoch-keyed NAT caching (`nat.Get` before PID lookup), and bounded LRU negative caching (evicted on `SYN`/`RST`) for browser-reset candidates.
-- **4-State Tiered `netcontrol` & Hardened `PF`:** Zero periodic `pfctl`/proxy polling in `Standby`; `0 Hz` proxy polling in `Active TUN` (`TUN > Proxy` precedence); `-s Anchors` skipped whenever `PF` is disabled; singleflight + exponential backoff (`5s → 15s → 60s`) on `HandleDirectEPERM` with cache invalidation and `PhyIFName` re-sync; `+2s` one-shot TUN-up re-check; single-pass `dr_list_processes()` and debounced transitions.
-- **Push `AF_UNIX` IPC & Lazy `DirectRoute.app`:** Replaced 4.0s timer polling and background `get_logs` polling with persistent `subscribe_events` push streaming (CDHash-authenticated once at `accept()`, instant `EOF` disconnect detection, capped exponential backoff `0.5s → 5s`, DNS poison notices pushed inside `DaemonStatus`). Releases `MainWindowView`/`PopoverView` trees on close while preserving tab/filter state in `Store`, caches menu-bar `NSImage`, precompiles discovery regexes, and runs `NetworkDiscovery` only on `NWPathMonitor` changes (`500ms` debounce) or UI open.
-- **Zero-Extra-Copy Packet Path & GC Tuning:** Single owned copy into gVisor (`buffer.MakeWithData`), pooled 4-byte `utun` headroom and `32 KiB` relay buffers, paused NAT janitor when idle, NODATA log deduplication, and `debug.SetGCPercent(100)` (`GOMEMLIMIT=160 MiB`).
+### Seamless Real-Time VPN Switching
+- **Deterministic Tunnel Election & `utun_control` PID Attribution:** Replaces arbitrary `net.Interfaces()` ordering and global process-name checks with a 3-tier FIB election (`PrimaryInterface` → active `State:/Network/Service/*/IPv4` → dual `0/1` + `128/1` route owner) paired with 30s-cached `AF_SYSTEM` / `com.apple.net.utun_control` (`sc_unit == N+1`) owner PID attribution. Correctly distinguishes coexisting **Happ**, **OpenVPN Connect**, and **AmneziaVPN** (including `AmneziaVPN-service`).
+- **Expanded `SCDynamicStore` Watching & Service-Scoped DNS:** Watches `State:/Network/Global/{IPv4,DNS,Proxies}`, `State:/Network/Service/[^/]+/(IPv4|IPv6|DNS)`, `State:/Network/Interface/utun[0-9]+/(IPv4|IPv6|Link)`, and `Setup:/Network/Service/[^/]+/DNS`. Filters `Setup:/` DNS servers strictly by the active VPN interface so stale DNS from disconnected VPNs never leaks.
+- **Orthogonal Epochs (Zero Collateral Drops):** Replaces the single global epoch kill with independent `vpnEpochCtx` / `directEpochCtx` contexts and `RouteClass` (`Direct` / `VPN` / `Proxy`) tagging on TCP flows and UDP NAT entries. Switching VPNs aborts/RSTs **only** dead-VPN TCP/UDP flows—100% of Direct TCP and UDP/QUIC sessions survive untouched.
+- **Two-Phase Grace Window & `StateRetrying`:** On VPN drop or switch, enters a fail-closed `6s` transition grace window (`VPNTransitioning=true`) while exempting VPN daemon PIDs so incoming VPNs can resolve & connect without deadlock, guarded by a monotonic `transitionEpoch` against teardown/re-arm races. Extended drops cleanly disarm to `Standby` (with ordered teardown + `FlushSystemDNSCache()`); transient route/interface errors enter `StateRetrying` with bounded exponential backoff (`250ms → 5s`). Optional **`strictKillSwitch`** toggle with one-click **Emergency Disarm**.
+- **Verified Proxy-Mode Election:** Strict `TUN > Proxy` precedence. Auto-attaches to a local proxy port only when `State:/Network/Global/Proxies` points to `127.0.0.1:<port>` or a user-configured `customProxyPort` is set—and after a fast SOCKS5/HTTP liveness probe succeeds.
 
-## Key Capabilities (v1.0.2)
+### Resilience for Unstable Iranian Internet
+- **Permanent `100.126.0.0/16` Fake-IP (`TTL=5s`):** Steps permanently off `198.19.0.0/16` to eliminate collisions with Happ/sing-box `198.18.0.0/15`, avoiding active `100.64.0.0/10` (Tailscale/CGNAT) at boot. Replaces hardcoded `198.19.0.1` exclusion with the active runtime gateway IP, and sweeps legacy `198.19.0.0/16` routes on startup.
+- **Split Direct DNS & Persistent Pooled DoH/DoT:**
+  - Domestic `.ir` domains, built-in Iranian service suffixes (including `.com` portals like `digikala.com`, `zarinpal.com`, `aparat.com`, `blubank.com`), and rules set to `dnsMode: localDHCP` resolve via physical `en0` DHCP DNS with targeted sinkhole filtering (`10.10.34.0/24`, `0.0.0.0`, `::`, non-localhost `127.0.0.1` rejected; legitimate RFC 1918 LAN answers allowed).
+  - Foreign Direct domains (and `dnsMode: encrypted` rules) use **persistent pooled HTTP/2 DoH & pipelined RFC 7766 DoT** with IP-literal bootstrap, TLS session caching, hedged queries (`350ms` head-start, `2.2s` budget), adaptive half-open breakers (`4` fails, `10s → 60s`), `singleflight` + `15m` RFC 8767 `stale-if-error` (`TTL=5s`), and custom `DoH`/`DoT`/`bootstrapIP` settings—with **zero plaintext `UDP/53` fallback**.
+  - Forwards non-`A/AAAA/HTTPS` record types (`TXT`, `SRV`, `MX`, `CNAME`, `PTR`, `CAA`, `SVCB`) instead of returning empty `NOERROR`.
+- **Fixed `UTUNMTU = 1280`:** Eliminates post-quantum TLS 1.3 ClientHello and QUIC fragmentation blackholes across double-TUN stacks on Iranian LTE/PPPoE links.
+- **`direct-egress` `OP_CANCEL` & `MAX_INFLIGHT = 256`:** Advisory `DR_EGRESS_OP_CANCEL` with monotonic `uint64 req_id`, capability negotiation, and guaranteed `SCM_RIGHTS` FD cleanup on cancel; prevents `EBUSY` slot starvation under bursty packet loss.
+- **Happy Eyeballs v2 Direct TCP & Smart FD Recovery:** Staggered parallel Direct TCP dialing (`250ms` stagger, `AAAA` gated on physical IPv6) with real TCP `RST` (`Abort()`) on failure. `raw_darwin.go` invalidates raw FDs on `EBADF`/`ENETDOWN`/`EHOSTUNREACH`/`ENXIO`/`EADDRNOTAVAIL` without tearing down healthy sockets on transient `ENOBUFS`.
 
-- **Smart Domain & URL Matching (Default `domain` Rule):** Pasting a bare domain (`myip.com`) or full URL (`https://www.example.com/path?x=1`) defaults to matching both the apex domain and all subdomains (`example.com` + `*.example.com`). Explicit `=host` (or *Exact host only*), `*.subdomain`, `IP`, `CIDR`, and `block` / `vpn` overrides remain supported with strict precedence (`block` > `exact` > `domain`/`wildcard` > `ip`/`cidr` > default `vpn` or `block`).
-- **Order-Independent Operation & Collision-Free Fake-IP:** Start your VPN first and then DirectRoute—or enable DirectRoute first (`ArmedWaitingForVPN` standby) and connect your VPN later. An event-driven `PF_ROUTE` + `SCDynamicStore` watcher settles new tunnels cleanly before arming, excludes DirectRoute's own `utun*` Fake-IP routes from collision checks so the Fake-IP subnet stays rock-solid, and flushes capture routes immediately on VPN drop.
-- **Zero-Disruption Isolation for Unrelated Apps:**
-  - Pre-existing OS `-ifscope` routes (`configd`) are preserved on enable and disable.
-  - Active VPN/proxy daemon PIDs (`Tunnel`, `OpenVPN Connect`, `openvpn`, `ovpnagent`, `ovpnhelper`, `amneziawg-go`, `wireguard-go`, `xray`, `sing-box`, `clash`, `mihomo`, `racoon`, `nesessionmanager`) are exempt in both TUN and Proxy modes.
-  - Unrelated established connections (`AntiGravity`, `SSH`, terminals, downloads, and VPN outer tunnels) pass through unmodified via Darwin `SOCK_RAW` (`IP_HDRINCL` + `IP_BOUND_IF`)—never reset.
-  - Pre-existing browser HTTP/HTTPS & HTTP/3 QUIC sessions (`Chrome`, `Safari`, `WebKit`/`com.apple.WebKi`, `Firefox`, `Brave`, `Arc`, `Edge`, `Opera`) bound to the VPN tunnel on ports `80`/`443` are reset cleanly (`TCP RST` / `ICMPv4 Port Unreachable`) alongside live rule-change flow eviction and DNS cache flushing, so open tabs switch immediately without restarting the browser.
-- **Unified Fake-IP, Fast DNS & Strict Anti-Poisoning:**
-  - Both `direct` and `vpn` lookups receive collision-avoiding `Fake-IP` (`TTL=1s`) responses while suppressing `AAAA` (when physical IPv6 is absent) and `HTTPS` (Type 65) `ech` negotiation so TLS ECH cannot force Direct sites back through the VPN.
-  - Direct upstream resolution uses a hedged DoH/DoT circuit breaker (`200ms` head-start, `120s` cooldown when blocked) with physical `UDP/53` fallback and an internal `A` cache (`30s–300s`).
-  - Sinkholed/bogon ISP DNS answers (e.g., `10.10.34.x`, RFC 1918, `100.64.0.0/10`) are rejected (`ErrDNSSinkholed`), never cached, and surfaced in the UI without silently falling back to the VPN.
-- **Resilient VPN Egress, OpenVPN DNS Discovery & Happy Eyeballs v2 (v1.0.2):**
-  - Discovers VPN DNS pushed into macOS `Setup:/Network/Service/*/DNS` (such as OpenVPN Connect `MacDNSAction`) in addition to per-interface `State:/.../DNS`.
-  - VPN-side resolution runs concurrently across resolvers with TTL/stale caching, singleflight deduplication, UDP retry + `TCP/53` fallback, and multi-resolver A-record merging so edge PoPs (e.g., `oauth2.googleapis.com`, `chatgpt.com`, `antigravity.google`) yield diverse candidate IPs.
-  - Outbound VPN TCP dialing uses Happy Eyeballs v2 staggered parallel racing (`250ms` across distinct IPs, or `900ms` fresh-socket retries on single-IP targets), while Fake-IP TCP flows defer gVisor's 3-way handshake until upstream connects so failures fail cleanly at `SYN` rather than resetting active TLS handshakes.
-- **Startup, Login & Safe Quit Controls:**
-  - **Launch at Login:** Optional per-user `~/Library/LaunchAgents/co.directroute.ui.plist` (`--launched-at-login` starts quietly in the menu bar, compatible with macOS 12–26 and ad-hoc signing).
-  - **Auto-Enable on Launch:** Independent toggle to automatically arm DirectRoute on app launch/login (waiting cleanly for a VPN if none is active yet).
-  - **Safe Quit:** Quitting `DirectRoute.app` automatically disarms splitting (`<= 2s` bounded teardown) so no background routing stays active without the menu bar icon.
+### macOS 12–26 Menubar Panel & Lifecycle
+- **`KeyableMenubarPanel` (Borderless `.nonactivatingPanel` `NSPanel`):** Replaces `NSPopover` to eliminate focus-stealing and Space jumps. Supports immediate `TextField` typing, `Esc` dismissal via `cancelOperation(_:)` (no TCC prompt), `Cmd+A/C/V/X/Z` via `performKeyEquivalent(with:)`, dynamic downward sizing, and keeps `contentViewController` mounted on close.
+- **Standard macOS Polish:** Programmatic `NSApp.mainMenu` (`App`/`Edit`/`Window`), `setFrameAutosaveName("DirectRouteMainWindow")` + `deminiaturize`, Dock-icon-only-when-window-open under `hiddenDock`, unconditional `flock()` single-instance lock with `DistributedNotificationCenter` focus handoff, right-click `NSStatusItem` menu (including **Emergency Disarm**), distinct status glyphs, decoupled panel open (no synchronous `pfctl`), state-driven auto-enable retry, and unconditional `1.5s` quit disarm (with detached `10s` daemon `disable` context, plus opt-in `keepDaemonOnQuit`).
 
-## Architecture (v1.0.0)
+## Performance & Architecture Highlights (v1.1.0+)
 
-DirectRoute v1.0.0 replaces the legacy v0.6.0 PAC/SOCKS5 gateway (`engine.c`) with a three-part privilege-separated design:
+- **Targeted Socket Ownership & `EVFILT_PROC` Watcher:** `pbi_start_tvsec`/`usec`-verified `dr_pid_owns_socket` lookups, `kqueue` `EVFILT_PROC` invalidation, rate-limited & cached `isBrowserResetCandidate` (`<= 1 scan / 500ms`, `3s` TTL), and bounded LRU negative caching.
+- **4-State Tiered `netcontrol` & Hardened `PF`:** Zero periodic polling in `Standby`; `0 Hz` proxy polling in `Active TUN`; proactive `dr_bypass` reload on `PhyIF` change; singleflight + exponential backoff (`5s → 15s → 60s`) on `HandleDirectEPERM`.
+- **Push `AF_UNIX` IPC:** Persistent `subscribe_events` push streaming (CDHash-authenticated once at `accept()`, instant `EOF` disconnect detection, `0.5s → 5s` reconnect backoff).
+- **Zero-Extra-Copy Packet Path & GC Tuning:** Single owned copy into gVisor (`buffer.MakeWithData`), pooled 4-byte `utun` headroom and `32 KiB` relay buffers, paused NAT janitor when idle, `debug.SetGCPercent(100)` (`GOMEMLIMIT=160 MiB`).
 
-- **`DirectRoute.app`** (`/Applications/DirectRoute.app`, bundle ID `co.directroute.v3`): Unprivileged SwiftUI + AppKit app (`source/*.swift`). Stores settings in `~/Library/Application Support/DirectRoute3/settings.json` (schema v3, automatically migrating v0.6.0/v1/v2 rules) and communicates over `/var/run/co.directroute/control.sock` (NDJSON, `1 MiB` max frame). Includes an in-process `EgressVerifier` and bilingual RTL/LTR UI.
-- **`co.directroute.daemon`** (`/Library/PrivilegedHelperTools/co.directroute.daemon`, Go + gVisor userspace netstack): Managed by `launchd` (`/Library/LaunchDaemons/co.directroute.daemon.plist`). Authenticates IPC clients via `LOCAL_PEERTOKEN` + `csops_audittoken` (`CS_VALID | CS_RUNTIME`, `!CS_DEBUGGED`, EUID `0` or active console UID, and build-time pinned 20-byte `main.pinnedAppCDHash`, failing closed if unpinned). Configures a `utun*` interface (`MTU 1400`), quadrant capture routes (`0/2..192/2`, `::/2..c000::/2`), a non-colliding Fake-IP `/16` subnet, ephemeral `SCDynamicStore` DNS, `pf` anchor `dr_bypass` coordination on verified `pf` `EPERM`, and startup orphan cleanup (`StartupOrphanSweep` / `--cleanup`).
-- **`direct-egress`** (`/Library/PrivilegedHelperTools/direct-egress`, C11): Spawned under the unprivileged `_directroute_direct` system user created during installation. Opens physical-interface-bound (`IP_BOUND_IF` / `IPV6_BOUND_IF`) TCP/UDP/ICMP sockets and passes descriptors back over `SCM_RIGHTS`.
+## Architecture
+
+- **`DirectRoute.app`** (`/Applications/DirectRoute.app`, bundle ID `co.directroute.v3`): Unprivileged SwiftUI + AppKit app (`source/*.swift`). Stores settings in `~/Library/Application Support/DirectRoute3/settings.json` (**schema v4**, migrating `v0.6.0`/`v1`/`v2`/`v3` automatically) and communicates over `/var/run/co.directroute/control.sock` (NDJSON, `1 MiB` max frame).
+- **`co.directroute.daemon`** (`/Library/PrivilegedHelperTools/co.directroute.daemon`, Go + gVisor userspace netstack): Managed by `launchd` (`/Library/LaunchDaemons/co.directroute.daemon.plist`). Authenticates IPC clients via `LOCAL_PEERTOKEN` + `csops_audittoken` and build-time pinned 20-byte `main.pinnedAppCDHash`. Configures `utun*` (`MTU 1280`), quadrant capture routes (`0/2..192/2`, `::/2..c000::/2`), permanent `100.126.0.0/16` Fake-IP subnet, ephemeral `SCDynamicStore` DNS, `pf` anchor `dr_bypass`, and startup/legacy orphan cleanup.
+- **`direct-egress`** (`/Library/PrivilegedHelperTools/direct-egress`, C11): Spawned under `_directroute_direct`. Opens `IP_BOUND_IF`/`IPV6_BOUND_IF` TCP/UDP/ICMP sockets and passes descriptors back over `SCM_RIGHTS` with `OP_CANCEL` support (`MAX_INFLIGHT = 256`).
 
 ## Supported VPNs
 
-- **Happ** (TUN Fake-IP `198.18.0.0/15` collision avoidance and Proxy mode `10808`/`10820`)
-- **OpenVPN Connect** (`utun*`)
-- **AmneziaVPN** (`utun*` and `pf` kill-switch anchor compatibility)
+- **Happ** (TUN mode with `100.126.0.0/16` collision-free Fake-IP and verified Proxy mode `10808`/`10820`)
+- **OpenVPN Connect** (`utun*` and service-scoped `Setup:/` DNS discovery)
+- **AmneziaVPN** (`utun*`, `AmneziaVPN-service` exemption, and `pf` kill-switch anchor compatibility)
 - **WireGuard**, **IKEv2** (`ipsec*`), and standard `utun*`/`ppp*`/proxy VPNs (`10809`, `7890`)
 
 > [!NOTE]
@@ -53,16 +52,16 @@ DirectRoute v1.0.0 replaces the legacy v0.6.0 PAC/SOCKS5 gateway (`engine.c`) wi
 
 ## Installation & macOS 15–26 Gatekeeper Note
 
-DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.0.1.pkg`. Daily toggling, rule edits, login startup, and VPN switches require no password prompt.
+DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.2.0.pkg`. Upgrading from `v1.0.x`/`v1.1.0` gracefully disarms the running daemon in `preinstall` before replacing binaries.
 
-1. Verify the SHA-256 checksum of `DirectRoute-1.0.1.pkg`:
+1. Verify the SHA-256 checksum of `DirectRoute-1.2.0.pkg`:
    ```text
-   b72685a7827371af2c7cb2fe944efd0f9d5b7defd974747e86e337a464c8469c
+   56fbe03ba8e58e1b13a9a58e3712ca364a6b30585a977b3cd0913319c8968c76
    ```
 2. Because binaries are ad-hoc signed (`codesign --sign - --options runtime`) and the `.pkg` is not Apple-notarized, Gatekeeper on **macOS 15–26** may block double-clicking a downloaded `.pkg`. Install from Terminal after clearing quarantine (or use **System Settings → Privacy & Security → Open Anyway**):
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.0.1.pkg
-   sudo installer -pkg DirectRoute-1.0.1.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.2.0.pkg
+   sudo installer -pkg DirectRoute-1.2.0.pkg -target /
    open /Applications/DirectRoute.app
    ```
 3. To remove DirectRoute completely, use the in-app **Uninstall** button or run `./Uninstall.command`.
@@ -83,4 +82,4 @@ DirectRoute requires administrator privileges **once during installation** via `
   ```
 
 > [!IMPORTANT]
-> **Verification boundary:** Automated shell lint, Go `-race` tests across all 9 testable packages, Swift model/migration tests (`tests/test_swift_models.swift`), and `.pkg` `CDHash`/signature/`otool -L`/`plutil` verification (`tests/test_pkg_verify.py`) pass in `./tests/run_all.sh`, and live non-root OpenVPN Connect split-egress, DNS stability, DoH block, and AntiGravity isolation probes passed on `macOS 26.7.1 x86_64`. Full packet-capture (`sudo`/`tcpdump`) tests in `tests/verify_live_leaks.sh` require interactive root execution on the target host alongside active VPN connections.
+> **Verification boundary:** Automated shell lint, Go `-p 2 -race` tests across all 9 testable packages (including `OP_CANCEL` FD-leak stress, multi-`utun` election, orthogonal epoch cancellation, two-phase grace/epoch race, `StateRetrying`, `ENOBUFS`, Split Direct DNS, and legacy `198.19.0.0/16` orphan sweep), Swift model/migration tests (`v1/v2/v3 → v4`), and `DirectRoute-1.2.0.pkg` `CDHash` (`8240a55cf925c8d6d9a5b0af6573bae1ffc655f3`)/signature/`otool -L`/`plutil` checks pass in `./tests/run_all.sh`. Full packet-capture (`sudo`/`tcpdump`) tests in `tests/verify_live_leaks.sh` require interactive root execution on the target host alongside active VPN connections.
