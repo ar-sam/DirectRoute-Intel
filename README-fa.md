@@ -1,8 +1,15 @@
-# DirectRoute نسخهٔ ۱٫۲٫۰ برای مک اینتل (macOS 12+)
+# DirectRoute نسخهٔ ۱٫۲٫۱ برای مک اینتل (macOS 12+)
 
 [English](README.md) · [گزارش بررسی فنی](AUDIT-fa.md) · [صفحهٔ انتشار](https://github.com/ar-sam/DirectRoute-Intel/releases/latest)
 
 DirectRoute یک سامانهٔ بومی تفکیک ترافیک (Split-Tunneling) برای مک اینتل (`x86_64`، macOS 12.0 به بالا) است تا وب‌سایت‌ها و سرویس‌های انتخابی شما (مانند بانک‌ها، درگاه‌های پرداخت، سامانه‌های دولتی و سایت‌های داخلی) بدون نیاز به قطع VPN، به‌صورت خام از اینترنت اصلی عبور کنند و سایر ترافیک TCP، ‏UDP، ‏DNS، ‏QUIC و WebRTC به‌صورت امن داخل VPN فعال باقی بماند.
+
+## تغییرات کلیدی نسخهٔ ۱٫۲٫۱ (جلوگیری از قفل اتصال مجدد VPNها)
+- **معافیت اختصاصی DNS سرورهای VPN (`VPNBypassDomainSet` و `LearnedVPNBypassSet`):** برگرداندن آی‌پی واقعی (`TTL <= 60s`، اولویت DoH/DoT با بودجهٔ `1.5s` و fallback به DHCP DNS روی `en0` با فیلتر sinkhole) در تمام حالت‌ها (`Armed`، `Grace`، `FailClosed`) با لیست ممنوعهٔ CDNهای چندمستأجری و LRU-256 / ۲۴ ساعته.
+- **استخراج امن نام سرورها (`VPNConfigDiscovery.swift`):** خواندن غیرممتاز با `O_NOFOLLOW`، سقف `256 KB` و اعتبارسنجی سختگیرانهٔ FQDN از پروفایل‌های OpenVPN Connect، WireGuard/AmneziaWG و Happ/Clash/sing-box/xray به‌همراه بخش ویرایش `vpnBypassDomains` در تنظیمات.
+- **قلاب‌های دوگانه `Hook B1`/`Hook B2` و TTL تطبیقی:** حذف شرط `!isFakeIP` در هر ۳ مسیر معافیت VPN در `stack.go` (ارتقای دامنه، ارسال TCP `RST` / ICMPv4 Port Unreachable و فلاش محدود DNS)، رهگیری و حذف روت‌های جعلی `/32` داخل محدودهٔ Fake-IP در `AF_ROUTE`، استثنای IPsec/IKEv2 (ESP `50`، UDP `500`/`4500`) و TTL برابر `5s` در `Armed` / `1s` در `Grace` و `FailClosed`.
+- **ماشین حالت لبه-محور و `Sleep/Wake`:** ورود به `Grace` صرفاً روی لبهٔ `Armed → dropped` (رفع طوفان ریست تایمر و افزایش `epoch` در برابر روت‌های `/32`)، فریز تایمر روی `PowerWillSleep` و بازیابی منظم روی `PowerDidWake`.
+- **طبقه‌بندی ۳-سطحی، Watchdog و هشدار دوزبانه:** افزودن معافیت‌های `neagent`، `nesessionmanager`، `racoon`، `amneziavpn`، `charon`، `wireguard`، `tailscaled`، `mullvad-daemon`، `hiddify` و `*.appex` با کش `2s`/`5s`، اصلاح لاگ و متن `strictKillSwitch`، افزودن `pause_kill_switch` (۶۰ ثانیه با بازگشت خودکار) و بنر دوزبانهٔ فارسی/انگلیسی بازیابی اتصال.
 
 ## تغییرات کلیدی نسخهٔ ۱٫۲٫۰
 
@@ -29,16 +36,16 @@ DirectRoute یک سامانهٔ بومی تفکیک ترافیک (Split-Tunnelin
 
 ## نصب و ارتقا (macOS 15 تا 26)
 
-مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بستهٔ `DirectRoute-1.2.0.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن `disable` می‌کند تا هیچ مسیر یتیمی باقی نماند.
+مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بستهٔ `DirectRoute-1.2.1.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0`/`v1.2.0` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن `disable` می‌کند تا هیچ مسیر یتیمی باقی نماند.
 
-1. مقدار `SHA-256` بستهٔ `DirectRoute-1.2.0.pkg` را بررسی کنید:
+1. مقدار `SHA-256` بستهٔ `DirectRoute-1.2.1.pkg` را بررسی کنید:
    ```text
-   56fbe03ba8e58e1b13a9a58e3712ca364a6b30585a977b3cd0913319c8968c76
+   cb360074f4350104603407ca0c569add9ad2823b6bbf16ec2524f322a2fa02ff
    ```
 2. به دلیل امضای محلی (`codesign --sign - --options runtime`)، برای نصب بدون خطای Gatekeeper در **macOS 15 تا 26**:
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.2.0.pkg
-   sudo installer -pkg DirectRoute-1.2.0.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.2.1.pkg
+   sudo installer -pkg DirectRoute-1.2.1.pkg -target /
    open /Applications/DirectRoute.app
    ```
 3. برای حذف کامل، از دکمهٔ **حذف برنامه** در خود اپ یا اجرای `./Uninstall.command` استفاده کنید.
@@ -52,4 +59,4 @@ sudo ./tests/verify_live_leaks.sh --modes "happ-tun happ-proxy openvpn amnezia"
 ```
 
 > [!IMPORTANT]
-> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint، `go test -p 2 -race` روی هر ۹ پکیج Go شامل تست استرس نشت FD برای `OP_CANCEL`، انتخاب چند-`utun`، epochهای متعامد، پنجرهٔ انتقال و `transitionEpoch`، `StateRetrying`، `ENOBUFS` و Split Direct DNS، آزمون‌های Swift مهاجرت `v1/v2/v3 → v4` و تأیید `CDHash` بستهٔ `DirectRoute-1.2.0.pkg` با مقدار `8240a55cf925c8d6d9a5b0af6573bae1ffc655f3`) در `./tests/run_all.sh` موفق بوده‌اند. آزمون زندهٔ `tcpdump` در `tests/verify_live_leaks.sh` نیازمند اجرای دستی با `sudo` است.
+> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint، `go test -p 2 -race` روی هر ۹ پکیج Go شامل `Hook B1`/`B2`، تست طوفان `AF_ROUTE`، Watchdog و `pause_kill_switch`، تست استرس نشت FD برای `OP_CANCEL`، انتخاب چند-`utun`، epochهای متعامد، `StateRetrying`، `ENOBUFS` و Split Direct DNS، آزمون‌های Swift مهاجرت `v1/v2/v3 → v4` و `VPNConfigDiscoveryTests` (`T-05`) و تأیید `CDHash` بستهٔ `DirectRoute-1.2.1.pkg` با مقدار `d0fc1153852faac426172215dffe5443e12d4314`) در `./tests/run_all.sh` موفق بوده‌اند. آزمون زندهٔ `tcpdump` در `tests/verify_live_leaks.sh` نیازمند اجرای دستی با `sudo` است.

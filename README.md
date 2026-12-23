@@ -1,8 +1,15 @@
-# DirectRoute 1.2.0 for Intel macOS 12+
+# DirectRoute 1.2.1 for Intel macOS 12+
 
 [فارسی](README-fa.md) · [Technical Audit (FA)](AUDIT-fa.md) · [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases/latest)
 
 DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling utility built so selected websites and services (such as Iranian banking portals, government services, and local platforms) bypass your VPN directly over your physical connection, while all other TCP, UDP, DNS, QUIC, and WebRTC traffic remains protected inside your active VPN.
+
+## What's New in v1.2.1 (VPN Reconnect Anti-Lockout)
+- **Dedicated VPN Bypass DNS (`VPNBypassDomainSet` & `LearnedVPNBypassSet`):** Returns Real IPs (`TTL <= 60s`, DoH/DoT `1.5s` timeout → `en0` DHCP DNS fallback with targeted sinkhole filtering) for VPN server hostnames across all states (`Armed`, `Grace`, `FailClosed`), guarded by a multi-tenant CDN denylist and LRU-256 / 24h eviction.
+- **Unprivileged Config Discovery (`VPNConfigDiscovery.swift`):** Safely extracts server FQDNs (`O_NOFOLLOW`, `256 KB` cap, strict FQDN regex) from OpenVPN Connect `.ovpn`, WireGuard/AmneziaWG, and Happ/Clash/sing-box/xray configs, plus editable `vpnBypassDomains` in Settings.
+- **Dual Reactive Hooks (`Hook B1` & `Hook B2`) & Adaptive Fake-IP TTL:** Removes the `!isFakeIP` skip across all 3 VPN-exemption paths in `stack.go` (promoting Fake-IP domains, sending TCP `RST` / ICMPv4 Port Unreachable, and rate-limited DNS flush); intercepts bogus `/32` `AF_ROUTE` `RTM_ADD` entries inside the Fake-IP range; adds IPsec/IKEv2 bypass (ESP `50`, UDP `500`/`4500`); sets Fake-IP TTL to `5s` when `Armed` and `1s` in `Grace`/`FailClosed`.
+- **Edge-Triggered Transition FSM & Sleep/Wake:** Enters `Grace` strictly on the `Armed → dropped` edge (eliminating repeated `AF_ROUTE` timer resets and CPU spikes), filters `/32` host-route noise, freezes grace timers on `PowerWillSleep`, and recovers cleanly on `PowerDidWake`.
+- **3-Tier VPN Classifier, Watchdog & Honest Recovery UX:** Expands `proc.go` exemptions (`neagent`, `nesessionmanager`, `racoon`, `amneziavpn`, `charon`, `wireguard`, `tailscaled`, `mullvad-daemon`, `hiddify`, `*.appex`, `proc_pidpath` matching, `2s`/`5s` PID cache), fixes `strictKillSwitch` logging & UI copy, adds `pause_kill_switch` (`60s` auto-rearm), and shows a bilingual FA/EN `vpnBlockAlert` recovery banner.
 
 ## What's New in v1.2.0
 
@@ -52,16 +59,16 @@ DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling util
 
 ## Installation & macOS 15–26 Gatekeeper Note
 
-DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.2.0.pkg`. Upgrading from `v1.0.x`/`v1.1.0` gracefully disarms the running daemon in `preinstall` before replacing binaries.
+DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.2.1.pkg`. Upgrading from `v1.0.x`/`v1.1.0`/`v1.2.0` gracefully disarms the running daemon in `preinstall` before replacing binaries.
 
-1. Verify the SHA-256 checksum of `DirectRoute-1.2.0.pkg`:
+1. Verify the SHA-256 checksum of `DirectRoute-1.2.1.pkg`:
    ```text
-   56fbe03ba8e58e1b13a9a58e3712ca364a6b30585a977b3cd0913319c8968c76
+   cb360074f4350104603407ca0c569add9ad2823b6bbf16ec2524f322a2fa02ff
    ```
 2. Because binaries are ad-hoc signed (`codesign --sign - --options runtime`) and the `.pkg` is not Apple-notarized, Gatekeeper on **macOS 15–26** may block double-clicking a downloaded `.pkg`. Install from Terminal after clearing quarantine (or use **System Settings → Privacy & Security → Open Anyway**):
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.2.0.pkg
-   sudo installer -pkg DirectRoute-1.2.0.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.2.1.pkg
+   sudo installer -pkg DirectRoute-1.2.1.pkg -target /
    open /Applications/DirectRoute.app
    ```
 3. To remove DirectRoute completely, use the in-app **Uninstall** button or run `./Uninstall.command`.
@@ -82,4 +89,4 @@ DirectRoute requires administrator privileges **once during installation** via `
   ```
 
 > [!IMPORTANT]
-> **Verification boundary:** Automated shell lint, Go `-p 2 -race` tests across all 9 testable packages (including `OP_CANCEL` FD-leak stress, multi-`utun` election, orthogonal epoch cancellation, two-phase grace/epoch race, `StateRetrying`, `ENOBUFS`, Split Direct DNS, and legacy `198.19.0.0/16` orphan sweep), Swift model/migration tests (`v1/v2/v3 → v4`), and `DirectRoute-1.2.0.pkg` `CDHash` (`8240a55cf925c8d6d9a5b0af6573bae1ffc655f3`)/signature/`otool -L`/`plutil` checks pass in `./tests/run_all.sh`. Full packet-capture (`sudo`/`tcpdump`) tests in `tests/verify_live_leaks.sh` require interactive root execution on the target host alongside active VPN connections.
+> **Verification boundary:** Automated shell lint, Go `-p 2 -race` tests across all 9 testable packages (including `Hook B1`/`B2`, edge-triggered FSM `AF_ROUTE` storm immunity, Watchdog/`pause_kill_switch`, `OP_CANCEL` FD-leak stress, multi-`utun` election, orthogonal epoch cancellation, `StateRetrying`, `ENOBUFS`, Split Direct DNS, and legacy `198.19.0.0/16` orphan sweep), Swift model/migration & T-05 `VPNConfigDiscoveryTests` (`v1/v2/v3 → v4`), and `DirectRoute-1.2.1.pkg` `CDHash` (`d0fc1153852faac426172215dffe5443e12d4314`)/signature/`otool -L`/`plutil` checks pass in `./tests/run_all.sh`. Full packet-capture (`sudo`/`tcpdump`) tests in `tests/verify_live_leaks.sh` require interactive root execution on the target host alongside active VPN connections.

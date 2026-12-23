@@ -44,6 +44,8 @@ final class Store: ObservableObject {
   @Published var logsLoading = false
   @Published var logsError: String?
   @Published var uninstalledNotice: String?
+  @Published var discoveredVPNBypassDomains: [String] = []
+  @Published var vpnBypassError: String?
 
   let daemonClient = DaemonClient()
   let verifier = EgressVerifier()
@@ -80,6 +82,7 @@ final class Store: ObservableObject {
     Task {
       await LoginItemManager.syncIfNeeded(enabled: settings.launchAtLogin)
       await refreshLocalSnapshot()
+      await rescanVPNBypassDomains()
     }
   }
 
@@ -127,6 +130,21 @@ final class Store: ObservableObject {
       && (daemonStatus.transitionGraceActive
         || daemonStatus.state == .reconciling
         || daemonStatus.state == .retrying)
+  }
+
+  var effectiveVPNBypassDomains: [String] {
+    var set = Set<String>()
+    for d in settings.vpnBypassDomains {
+      if let norm = VPNConfigDiscovery.normalizeAcceptedDomain(d) {
+        set.insert(norm)
+      }
+    }
+    for d in discoveredVPNBypassDomains {
+      if let norm = VPNConfigDiscovery.normalizeAcceptedDomain(d) {
+        set.insert(norm)
+      }
+    }
+    return set.sorted()
   }
 
   var effectiveVPN: ActiveVPNInfo {
@@ -455,7 +473,8 @@ final class Store: ObservableObject {
         customProxyPort: settings.customProxyPort,
         customDoHURL: settings.customDoHURL,
         customDoTHost: settings.customDoTHost,
-        customDoHBootstrapIP: settings.customDoHBootstrapIP
+        customDoHBootstrapIP: settings.customDoHBootstrapIP,
+        vpnBypassDomains: effectiveVPNBypassDomains
       )
       self.daemonStatus = status
       self.daemonReachable = true
@@ -541,7 +560,8 @@ final class Store: ObservableObject {
         customProxyPort: settings.customProxyPort,
         customDoHURL: settings.customDoHURL,
         customDoTHost: settings.customDoTHost,
-        customDoHBootstrapIP: settings.customDoHBootstrapIP
+        customDoHBootstrapIP: settings.customDoHBootstrapIP,
+        vpnBypassDomains: effectiveVPNBypassDomains
       )
       self.daemonStatus = status
       self.daemonReachable = true
@@ -723,6 +743,81 @@ final class Store: ObservableObject {
     settings.customDoHBootstrapIP = trimmed.isEmpty ? nil : trimmed
     saveSettings()
     Task { await applyRulesIfArmed() }
+  }
+
+  func rescanVPNBypassDomains() async {
+    let prev = effectiveVPNBypassDomains
+    let discovered = await Task.detached(priority: .utility) {
+      VPNConfigDiscovery.discoverDomains()
+    }.value
+    self.discoveredVPNBypassDomains = discovered
+    if effectiveVPNBypassDomains != prev && isArmed {
+      await applyRulesIfArmed()
+    }
+  }
+
+  @discardableResult
+  func addVPNBypassDomain(_ raw: String) -> Bool {
+    guard let normalized = VPNConfigDiscovery.normalizeAcceptedDomain(raw) else {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if VPNConfigDiscovery.isDeniedCDN(trimmed) {
+        vpnBypassError = t(
+          "دامنه‌های CDN عمومی (مثل cloudflare.com یا google.com) نمی‌توانند برای معافیت VPN ثبت شوند.",
+          "Shared CDN domains (such as cloudflare.com or google.com) cannot be added to VPN bypass."
+        )
+      } else {
+        vpnBypassError = t(
+          "نام دامنه معتبر نیست (مثال: vpn.example.com).",
+          "Invalid FQDN (example: vpn.example.com)."
+        )
+      }
+      return false
+    }
+    vpnBypassError = nil
+    if !settings.vpnBypassDomains.contains(normalized) {
+      settings.vpnBypassDomains.append(normalized)
+      settings.vpnBypassDomains.sort()
+      saveSettings()
+      Task { await applyRulesIfArmed() }
+    }
+    return true
+  }
+
+  func removeVPNBypassDomain(_ domain: String) {
+    let lower = domain.lowercased()
+    settings.vpnBypassDomains.removeAll { $0.lowercased() == lower }
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  func exemptDomainAndRetry(_ domain: String?) async {
+    if let domain, !domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      _ = addVPNBypassDomain(domain)
+    }
+    await applyRulesIfArmed()
+    if !isArmed {
+      await enableSplitting()
+    }
+  }
+
+  func pauseKillSwitch(durationSeconds: Int = 60) async {
+    statusBannerMessage = nil
+    do {
+      let status = try await daemonClient.pauseKillSwitch(durationSeconds: durationSeconds)
+      self.daemonStatus = status
+      self.daemonReachable = true
+      self.daemonErrorMessage = status.lastError
+      onMenuChange?()
+    } catch let err as DaemonError {
+      if err.isOffline { daemonReachable = false }
+      statusBannerMessage = err.localizedMessage(fa: fa)
+    } catch {
+      statusBannerMessage = error.localizedDescription
+    }
+  }
+
+  func openDiagnostics() {
+    selectedSection = .diagnostics
   }
 
   func setLaunchAtLogin(_ enabled: Bool) {

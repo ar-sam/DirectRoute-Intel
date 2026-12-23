@@ -29,7 +29,7 @@ import (
 
 const (
 	defaultEgressPath = "/Library/PrivilegedHelperTools/direct-egress"
-	daemonVersion     = "1.2.0"
+	daemonVersion     = "1.2.1"
 	maxPoisonDomains  = 16
 )
 
@@ -85,6 +85,7 @@ type DaemonApp struct {
 	customDoHURL         string
 	customDoTHost        string
 	customDoHBootstrapIP string
+	vpnBypassDomains     []string
 	vpnTransitioning     bool
 
 	poisonMu        sync.Mutex
@@ -166,13 +167,34 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 	app.sm.SetOnTransitionChange(func(transitioning bool, snap netcontrol.Snapshot) {
 		app.mu.Lock()
 		app.vpnTransitioning = transitioning
+		dnsSrv := app.dnsSrv
 		rtr := app.rtr
+		if dnsSrv != nil {
+			dnsSrv.SetRestrictedState(transitioning)
+		}
 		if rtr != nil {
 			t := app.buildRouteTargetLocked(snap, app.blockDoH)
 			t.VPNTransitioning = transitioning
 			rtr.UpdateTarget(t)
 		}
 		app.mu.Unlock()
+	})
+	app.sm.SetOnHookB1Trap(func(fakeIP netip.Addr) string {
+		app.mu.Lock()
+		dnsSrv := app.dnsSrv
+		app.mu.Unlock()
+		if dnsSrv == nil {
+			return ""
+		}
+		domain, ok := dnsSrv.LookupFakeIP(fakeIP)
+		if !ok || domain == "" {
+			return ""
+		}
+		if dnsSrv.LearnVPNBypassDomain(domain) {
+			app.logs.Info("hook_b1", "promoted VPN bypass domain %s from bogus /32 %s", domain, fakeIP)
+		}
+		dnsSrv.FlushDNSRateLimited()
+		return domain
 	})
 	app.sm.SetOnStatusChange(func() {
 		app.broadcastStatusAsync(context.Background())
@@ -240,6 +262,16 @@ func (a *DaemonApp) buildRouteTargetLocked(snap netcontrol.Snapshot, blockDoH bo
 		OnProxyPeerDiscovered: func(peerIP netip.Addr) {
 			a.routes.AddProxyPeerExemption(context.Background(), peerIP, phyIF, phyGW)
 		},
+		OnVPNBypassDrop: func(ev router.VPNBypassDropEvent) {
+			procPath := ""
+			if id, ok := darwin.GetProcessIdentity(ev.PID); ok {
+				procPath = id.Path
+				if procPath == "" {
+					procPath = id.Name
+				}
+			}
+			a.sm.RecordVPNDrop(ev.PID, procPath, ev.Domain, ev.DstIP.String())
+		},
 	}
 }
 
@@ -294,6 +326,9 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 			}
 		}
 		a.dnsSrv = dns.NewServer(a.policy, a.fakePool, a.dohRes, a.logs)
+		a.dnsSrv.SetFlushDNSFunc(darwin.FlushSystemDNSCache)
+		a.dnsSrv.SetVPNBypassDomains(a.vpnBypassDomains)
+		a.dnsSrv.SetRestrictedState(a.vpnTransitioning)
 		dnsChanged = true
 	}
 
@@ -498,6 +533,7 @@ func (a *DaemonApp) GetStatus(_ context.Context) ipc.DaemonStatus {
 		UptimeSeconds:         &up,
 		StrictKillSwitch:      a.sm.StrictKillSwitch(),
 		TransitionGraceActive: a.sm.TransitionGraceActive(),
+		VPNBlockAlert:         a.sm.VPNBlockAlert(),
 	}
 	a.mu.Lock()
 	dohRes := a.dohRes
@@ -552,11 +588,19 @@ func (a *DaemonApp) ApplyRuntimeOptions(_ context.Context, opts ipc.RuntimeOptio
 	if opts.CustomDoHBootstrapIP != nil {
 		a.customDoHBootstrapIP = strings.TrimSpace(*opts.CustomDoHBootstrapIP)
 	}
+	if opts.VPNBypassDomains != nil {
+		a.vpnBypassDomains = append([]string(nil), opts.VPNBypassDomains...)
+	}
 	dohURL := a.customDoHURL
 	dotHost := a.customDoTHost
 	bootstrapIP := a.customDoHBootstrapIP
+	bypassDoms := append([]string(nil), a.vpnBypassDomains...)
 	dohRes := a.dohRes
+	dnsSrv := a.dnsSrv
 	a.mu.Unlock()
+	if dnsSrv != nil && opts.VPNBypassDomains != nil {
+		dnsSrv.SetVPNBypassDomains(bypassDoms)
+	}
 	if dohRes != nil {
 		if err := dohRes.SetCustomEncryptedUpstreams(dohURL, dotHost, bootstrapIP); err != nil {
 			return err
@@ -575,7 +619,8 @@ func (a *DaemonApp) Enable(ctx context.Context, rules []policy.Rule, blockDoH, s
 	a.ephemeralDNSIP = ""
 	rtr := a.rtr
 	a.mu.Unlock()
-	a.logs.Info("ipc", "enable: rules=%d blockDoH=%v strict=%v", len(rules), blockDoH, strictUnlisted)
+	st, _, _, _, _, _, _, _ := a.sm.Snapshot()
+	a.logs.Info("ipc", "enable: rules=%d blockDoH=%v strictUnlisted=%v strictKillSwitch=%v state=%s epoch=%d", len(rules), blockDoH, strictUnlisted, a.sm.StrictKillSwitch(), st, a.sm.PolicyEpoch())
 	a.sm.Enable(ctx)
 	if rtr != nil {
 		rtr.PopulateResetTargets(rules)
@@ -587,6 +632,12 @@ func (a *DaemonApp) Disable(ctx context.Context) (ipc.DaemonStatus, error) {
 	a.logs.Info("ipc", "disable requested")
 	a.clearDNSPoisonNotice()
 	a.sm.Disable(ctx)
+	return a.GetStatus(ctx), nil
+}
+
+func (a *DaemonApp) PauseKillSwitch(ctx context.Context, durationSeconds int) (ipc.DaemonStatus, error) {
+	a.logs.Info("ipc", "pause_kill_switch requested (%ds)", durationSeconds)
+	a.sm.PauseKillSwitch(ctx, time.Duration(durationSeconds)*time.Second)
 	return a.GetStatus(ctx), nil
 }
 

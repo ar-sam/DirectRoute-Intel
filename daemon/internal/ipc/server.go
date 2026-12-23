@@ -42,13 +42,20 @@ type UIActivityHandler interface {
 	SetUIActive(ctx context.Context, active bool)
 }
 
-// RuntimeOptions carries optional v1.2.0 runtime settings passed on enable/apply_rules.
+// RuntimeOptions carries optional v1.2.0/v1.2.1 runtime settings passed on enable/apply_rules.
 type RuntimeOptions struct {
 	StrictKillSwitch     *bool
 	CustomProxyPort      *int
 	CustomDoHURL         *string
 	CustomDoTHost        *string
 	CustomDoHBootstrapIP *string
+	VPNBypassDomains     []string
+}
+
+// KillSwitchPauseHandler is optionally implemented by Handler implementations
+// that support temporary fail-closed pauses (pause_kill_switch RPC).
+type KillSwitchPauseHandler interface {
+	PauseKillSwitch(ctx context.Context, durationSeconds int) (DaemonStatus, error)
 }
 
 // RuntimeOptionsHandler is optionally implemented by Handler implementations that
@@ -427,6 +434,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 			CustomDoHURL:         p.CustomDoHURL,
 			CustomDoTHost:        p.CustomDoTHost,
 			CustomDoHBootstrapIP: p.CustomDoHBootstrapIP,
+			VPNBypassDomains:     p.VPNBypassDomains,
 		}
 		if err := validateRuntimeOptions(opts); err != nil {
 			return errResp(req.ID, "invalid_params", err.Error())
@@ -472,6 +480,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 			CustomDoHURL:         p.CustomDoHURL,
 			CustomDoTHost:        p.CustomDoTHost,
 			CustomDoHBootstrapIP: p.CustomDoHBootstrapIP,
+			VPNBypassDomains:     p.VPNBypassDomains,
 		}
 		if err := validateRuntimeOptions(opts); err != nil {
 			return errResp(req.ID, "invalid_params", err.Error())
@@ -515,6 +524,32 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 			p.Limit = 1000
 		}
 		return Response{ID: req.ID, OK: true, Result: s.handler.GetLogs(ctx, p.Limit)}
+
+	case "pause_kill_switch":
+		p := PauseKillSwitchParams{DurationSeconds: 60}
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return errResp(req.ID, "invalid_params", err.Error())
+			}
+		}
+		if p.DurationSeconds <= 0 {
+			p.DurationSeconds = 60
+		}
+		if p.DurationSeconds > 300 {
+			p.DurationSeconds = 300
+		}
+		ph, ok := s.handler.(KillSwitchPauseHandler)
+		if !ok {
+			return errResp(req.ID, "unsupported", "pause_kill_switch is not supported")
+		}
+		pauseCtx, pauseCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer pauseCancel()
+		st, err := ph.PauseKillSwitch(pauseCtx, p.DurationSeconds)
+		if err != nil {
+			return errResp(req.ID, "pause_failed", err.Error())
+		}
+		s.BroadcastStatus(st)
+		return Response{ID: req.ID, OK: true, Result: st}
 
 	case "self_uninstall":
 		var p SelfUninstallParams

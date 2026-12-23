@@ -23,9 +23,10 @@ echo "==> [2/4] Running Go daemon unit & race tests"
     GOTOOLCHAIN=local CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=12.0 go test -p 2 -race -count=1 ./...
 )
 
-echo "==> [3/4] Running Swift UI model & migration tests"
+echo "==> [3/4] Running Swift UI model, migration & VPN config discovery tests"
 TMP_SWIFT_BIN=$(mktemp "${TMPDIR:-/tmp}/dr-swift-tests.XXXXXX")
-trap 'rm -f "$TMP_SWIFT_BIN"' EXIT
+TMP_DISCOVERY_BIN=$(mktemp "${TMPDIR:-/tmp}/dr-discovery-tests.XXXXXX")
+trap 'rm -f "$TMP_SWIFT_BIN" "$TMP_DISCOVERY_BIN"' EXIT
 SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
 xcrun --sdk macosx swiftc \
     -target x86_64-apple-macos12.0 \
@@ -40,7 +41,18 @@ xcrun --sdk macosx swiftc \
     -o "$TMP_SWIFT_BIN"
 "$TMP_SWIFT_BIN"
 
-echo "==> [4/4] Verifying DirectRoute-1.2.0.pkg (CDHash, codesign, otool -L, plutil)"
+xcrun --sdk macosx swiftc \
+    -target x86_64-apple-macos12.0 \
+    -sdk "$SDK_PATH" \
+    -O \
+    -warnings-as-errors \
+    -parse-as-library \
+    "$ROOT/source/VPNConfigDiscovery.swift" \
+    "$ROOT/tests/test_vpn_config_discovery.swift" \
+    -o "$TMP_DISCOVERY_BIN"
+"$TMP_DISCOVERY_BIN"
+
+echo "==> [4/4] Verifying DirectRoute-1.2.1.pkg (CDHash, codesign, otool -L, plutil)"
 PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/tests/test_pkg_verify.py"
 
 echo "ALL_AUTOMATED_CHECKS_PASS"

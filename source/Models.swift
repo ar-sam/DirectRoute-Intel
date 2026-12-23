@@ -316,12 +316,13 @@ struct AppSettings: Codable, Equatable, Sendable {
   var customDoTHost: String? = nil
   var customDoHBootstrapIP: String? = nil
   var keepDaemonOnQuit: Bool = false
+  var vpnBypassDomains: [String] = []
 
   private enum CodingKeys: String, CodingKey {
     case schemaVersion, profiles, selected, persian, strictUnlisted, strict
     case blockDoH, launchAtLogin, autoEnableOnLaunch, directCanaryURL, vpnCanaryURL
     case strictKillSwitch, customProxyPort, customDoHURL, customDoTHost, customDoHBootstrapIP
-    case keepDaemonOnQuit
+    case keepDaemonOnQuit, vpnBypassDomains
   }
 
   init() {}
@@ -352,6 +353,13 @@ struct AppSettings: Codable, Equatable, Sendable {
     self.customDoTHost = try? c.decodeIfPresent(String.self, forKey: .customDoTHost)
     self.customDoHBootstrapIP = try? c.decodeIfPresent(String.self, forKey: .customDoHBootstrapIP)
     self.keepDaemonOnQuit = (try? c.decodeIfPresent(Bool.self, forKey: .keepDaemonOnQuit)) ?? false
+    let decodedBypass = (try? c.decodeIfPresent([String].self, forKey: .vpnBypassDomains)) ?? []
+    var seenBypass = Set<String>()
+    self.vpnBypassDomains = decodedBypass.compactMap { raw in
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      guard !trimmed.isEmpty, seenBypass.insert(trimmed).inserted else { return nil }
+      return trimmed
+    }
 
     if self.schemaVersion < 3 {
       migrateLegacyRulesToV3()
@@ -379,6 +387,9 @@ struct AppSettings: Codable, Equatable, Sendable {
     try c.encodeIfPresent(customDoTHost, forKey: .customDoTHost)
     try c.encodeIfPresent(customDoHBootstrapIP, forKey: .customDoHBootstrapIP)
     try c.encode(keepDaemonOnQuit, forKey: .keepDaemonOnQuit)
+    if !vpnBypassDomains.isEmpty {
+      try c.encode(vpnBypassDomains, forKey: .vpnBypassDomains)
+    }
   }
 
   private mutating func migrateToV4() {

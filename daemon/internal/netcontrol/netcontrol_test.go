@@ -1420,3 +1420,145 @@ func TestStartupOrphanSweepLegacy19819(t *testing.T) {
 		}
 	}
 }
+
+func TestV121EdgeTriggeredFSMNoGraceStorm(t *testing.T) {
+	mr := &mockRouteRunner{}
+	rm := NewRouteManager(mr)
+	rm.SetManagedExemptsPath(filepath.Join(t.TempDir(), "managed_exempts.json"))
+	pf := NewPFCoordinator(&threadSafePFRunner{enabled: false})
+
+	utun4 := "utun4"
+	var mu sync.Mutex
+	curSnap := Snapshot{
+		ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindOpenVPN, Name: "OpenVPN", Interface: &utun4},
+		PhysicalIF:      "en0",
+		PhysicalIfIndex: 5,
+		PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+		VPNIfIndex:      12,
+	}
+	sm := NewStateMachine(rm, pf, nil, func(Snapshot) error { return nil }, nil)
+	sm.SetUTUNInfo("utun8", "100.126.0.0/16")
+	sm.SetStrictKillSwitch(true)
+	sm.transitionGrace = 150 * time.Millisecond
+	sm.flushDNSFn = func() {}
+	sm.discoverFn = func(string, bool, bool) Snapshot {
+		mu.Lock()
+		defer mu.Unlock()
+		return curSnap
+	}
+
+	ctx := context.Background()
+	sm.Enable(ctx)
+
+	// Drop VPN -> enters Grace ONCE.
+	mu.Lock()
+	curSnap.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}
+	curSnap.VPNIfIndex = 0
+	mu.Unlock()
+	sm.handleTransitionEvent(ctx, false, false)
+	epAfterFirstDrop := sm.TransitionEpoch()
+	peAfterFirstDrop := sm.PolicyEpoch()
+
+	// Simulate 20 repeated transition events while already in Grace/FailClosed -> delta MUST be 0!
+	for i := 0; i < 20; i++ {
+		sm.handleTransitionEvent(ctx, false, false)
+	}
+	if sm.TransitionEpoch() != epAfterFirstDrop {
+		t.Fatalf("T-02 failed: repeated VPNKindNone bumped transitionEpoch %d -> %d", epAfterFirstDrop, sm.TransitionEpoch())
+	}
+	if sm.PolicyEpoch() != peAfterFirstDrop {
+		t.Fatalf("T-02 failed: repeated VPNKindNone bumped policyEpoch %d -> %d", peAfterFirstDrop, sm.PolicyEpoch())
+	}
+}
+
+func TestV121HookB1WatchdogAndPauseAutoRearm(t *testing.T) {
+	mr := &mockRouteRunner{}
+	rm := NewRouteManager(mr)
+	rm.SetManagedExemptsPath(filepath.Join(t.TempDir(), "managed_exempts.json"))
+	pf := NewPFCoordinator(&threadSafePFRunner{enabled: false})
+
+	now := time.Now()
+	var learned []string
+	var mu sync.Mutex
+	var flushCount atomic.Int32
+	utun4 := "utun4"
+	curSnap := Snapshot{
+		ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindOpenVPN, Name: "OpenVPN", Interface: &utun4},
+		PhysicalIF:      "en0",
+		PhysicalIfIndex: 5,
+		PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+		VPNIfIndex:      12,
+	}
+
+	sm := NewStateMachine(rm, pf, nil, func(Snapshot) error { return nil }, nil)
+	sm.SetUTUNInfo("utun8", "100.126.0.0/16")
+	sm.SetStrictKillSwitch(true)
+	sm.nowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	sm.flushDNSFn = func() { flushCount.Add(1) }
+	sm.SetOnHookB1Trap(func(ip netip.Addr) string {
+		if ip == netip.MustParseAddr("100.126.0.215") {
+			learned = append(learned, "us.v2server.arthemis1994.com")
+			return "us.v2server.arthemis1994.com"
+		}
+		return ""
+	})
+	sm.discoverFn = func(string, bool, bool) Snapshot {
+		mu.Lock()
+		defer mu.Unlock()
+		return curSnap
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sm.Enable(ctx)
+
+	// Enter Grace/FailClosed
+	mu.Lock()
+	curSnap.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}
+	curSnap.VPNIfIndex = 0
+	mu.Unlock()
+	sm.handleTransitionEvent(ctx, false, false)
+
+	// Advance past 20s fail-closed threshold so Watchdog fires.
+	mu.Lock()
+	now = now.Add(25 * time.Second)
+	mu.Unlock()
+
+	epBefore := sm.TransitionEpoch()
+	sm.HandleHookB1(ctx, netip.MustParseAddr("100.126.0.215"))
+	sm.HandleHookB1(ctx, netip.MustParseAddr("100.126.0.215"))
+
+	if sm.TransitionEpoch() != epBefore {
+		t.Fatalf("Hook B1 must NOT bump transitionEpoch: %d -> %d", epBefore, sm.TransitionEpoch())
+	}
+	if len(learned) != 2 || learned[0] != "us.v2server.arthemis1994.com" {
+		t.Fatalf("expected Hook B1 to learn domain, got %v", learned)
+	}
+	alert := sm.VPNBlockAlert()
+	if alert == nil || alert.Reason != "fakeip_host_route_trap" || alert.Domain != "us.v2server.arthemis1994.com" {
+		t.Fatalf("T-06 failed: expected Watchdog fakeip_host_route_trap alert, got %+v", alert)
+	}
+
+	// Pause kill switch briefly and verify auto-rearm.
+	mu.Lock()
+	curSnap.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindOpenVPN, Name: "OpenVPN", Interface: &utun4}
+	curSnap.VPNIfIndex = 12
+	mu.Unlock()
+	sm.PauseKillSwitch(ctx, 120*time.Millisecond)
+	if st, en, _, _, _, _, _, _ := sm.Snapshot(); st != ipc.StateStandby || en {
+		t.Fatalf("expected Standby disabled during pause, got state=%s en=%v", st, en)
+	}
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, en, _, _, _, _, _, _ := sm.Snapshot(); en && st == ipc.StateArmed {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st, en, _, _, _, _, _, _ := sm.Snapshot()
+	t.Fatalf("expected pause_kill_switch auto-rearm to Armed, got state=%s en=%v", st, en)
+}

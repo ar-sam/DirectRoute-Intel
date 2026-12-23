@@ -295,3 +295,39 @@ func TestAmneziaVPNServiceInKnownDaemons(t *testing.T) {
 		t.Fatalf("expected AmneziaVPN-service to be recognized in VPN PIDs, got %v", pids)
 	}
 }
+
+func TestV121ThreeTierVPNProcessClassifierAndCache(t *testing.T) {
+	ClearVPNProcCache()
+	defer SetCustomVPNBinaryPaths(nil)
+
+	cases := []ProcessInfo{
+		{PID: 90001, Name: "neagent", Path: "/usr/libexec/neagent"},
+		{PID: 90002, Name: "OpenVPN Connect ", Path: "/Applications/OpenVPN Connect/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect Helper"},
+		{PID: 90003, Name: "custom-appex", Path: "/Applications/MyVPN.app/Contents/PlugIns/TunnelExt.appex/Contents/MacOS/TunnelExt"},
+		{PID: 90004, Name: "amneziavpn", Path: "/Applications/AmneziaVPN.app/Contents/MacOS/AmneziaVPN"},
+		{PID: 90005, Name: "charon", Path: "/usr/local/libexec/ipsec/charon"},
+		{PID: 90006, Name: "wireguard", Path: "/usr/local/bin/wireguard"},
+		{PID: 90007, Name: "tailscaled", Path: "/usr/local/bin/tailscaled"},
+		{PID: 90008, Name: "mullvad-daemon", Path: "/Applications/Mullvad VPN.app/Contents/Resources/mullvad-daemon"},
+		{PID: 90009, Name: "hiddify", Path: "/Applications/Hiddify.app/Contents/MacOS/hiddify"},
+	}
+	for _, p := range cases {
+		if !IsVPNProcessCached(p) {
+			t.Fatalf("expected %s (%s) to be classified as VPN process", p.Name, p.Path)
+		}
+		// Second call hits positive cache.
+		if !IsVPNProcessCached(p) {
+			t.Fatalf("expected cached positive result for %s", p.Name)
+		}
+	}
+
+	// Tier-3 custom VPN binary path.
+	customProc := ProcessInfo{PID: 90010, Name: "mycustomvpn", Path: "/opt/corp/bin/mycustomvpn"}
+	if IsVPNProcessCached(customProc) {
+		t.Fatal("expected unknown process to be non-VPN before SetCustomVPNBinaryPaths")
+	}
+	SetCustomVPNBinaryPaths([]string{"mycustomvpn"})
+	if !IsVPNProcessCached(customProc) {
+		t.Fatal("expected custom process to match after SetCustomVPNBinaryPaths")
+	}
+}

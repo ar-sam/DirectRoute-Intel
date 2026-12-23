@@ -92,6 +92,81 @@ struct PopoverView: View {
       .background(Color.secondary.opacity(0.08))
       .cornerRadius(10)
 
+      // Watchdog VPN Block Alert Banner (R6)
+      if store.daemonReachable, let alert = store.daemonStatus.vpnBlockAlert {
+        VStack(alignment: .leading, spacing: 7) {
+          HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.octagon.fill")
+              .font(.system(size: 12))
+              .foregroundColor(.red)
+              .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(
+                store.t(
+                  "هشدار قفل شدن اتصال VPN",
+                  "VPN Reconnect Blocked Alert"
+                )
+              )
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundColor(.red)
+              Text(vpnBlockSummary(alert))
+                .font(.system(size: 10.5))
+                .foregroundColor(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+
+          VStack(spacing: 5) {
+            if let domain = alert.domain, !domain.isEmpty {
+              Button {
+                Task { await store.exemptDomainAndRetry(domain) }
+              } label: {
+                Text(
+                  store.t(
+                    "معاف کردن این دامنه و تلاش مجدد",
+                    "Exempt Domain & Retry"
+                  )
+                )
+                .font(.system(size: 10.5, weight: .semibold))
+                .frame(maxWidth: .infinity)
+              }
+              .buttonStyle(.borderedProminent)
+              .tint(.teal)
+              .controlSize(.small)
+            }
+
+            HStack(spacing: 6) {
+              Button {
+                Task { await store.pauseKillSwitch(durationSeconds: 60) }
+              } label: {
+                Text(
+                  store.t(
+                    "توقف موقت Kill Switch (۶۰ ثانیه)",
+                    "Pause Kill Switch (60s)"
+                  )
+                )
+                .font(.system(size: 10.5, weight: .medium))
+                .frame(maxWidth: .infinity)
+              }
+              .buttonStyle(.bordered)
+              .controlSize(.small)
+
+              Button {
+                store.openDiagnostics()
+                onOpenMainWindow()
+              } label: {
+                Text(store.t("جزئیات فنی", "View Diagnostics"))
+                  .font(.system(size: 10.5))
+              }
+              .buttonStyle(.borderless)
+            }
+          }
+        }
+        .padding(9)
+        .background(Color.red.opacity(0.11))
+        .cornerRadius(8)
+      }
+
       // Transition / Encrypted DNS Degraded / Warning Banners
       if store.daemonReachable && store.daemonStatus.transitionGraceActive {
         PopoverStaticNoticeCard(
@@ -428,6 +503,16 @@ struct PopoverView: View {
     return store.t(
       "همه ترافیک طبق تنظیمات عادی سیستم و VPN شما عبور می‌کند.",
       "All traffic follows your normal macOS and VPN connection.")
+  }
+
+  private func vpnBlockSummary(_ alert: VPNBlockAlert) -> String {
+    let target = alert.domain ?? alert.dstIP ?? store.t("سرور VPN", "VPN server")
+    let proc = alert.procPath.map { ($0 as NSString).lastPathComponent } ?? store.t("پروسس VPN", "VPN process")
+    let reason = alert.reason ?? store.t("اتصال مکرراً مسدود شد", "repeatedly blocked")
+    return store.t(
+      "\(proc) هنگام اتصال به \(target) متوقف شد (\(reason)).",
+      "\(proc) was blocked connecting to \(target) (\(reason))."
+    )
   }
 }
 

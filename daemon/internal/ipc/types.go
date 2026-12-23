@@ -43,29 +43,39 @@ type ActiveVPNInfo struct {
 	HasIPv6          bool          `json:"hasIPv6"`
 }
 
+type VPNBlockAlert struct {
+	PID       int    `json:"pid"`
+	ProcPath  string `json:"procPath"`
+	Domain    string `json:"domain"`
+	DstIP     string `json:"dstIP"`
+	Reason    string `json:"reason"`
+	Timestamp string `json:"timestamp"`
+}
+
 type DaemonStatus struct {
-	State                DaemonState   `json:"state"`
-	Enabled              bool          `json:"enabled"`
-	ActiveVPN            ActiveVPNInfo `json:"activeVPN"`
-	PhysicalInterface    *string       `json:"physicalInterface,omitempty"`
-	PhysicalGateway      *string       `json:"physicalGateway,omitempty"`
-	UtunName             *string       `json:"utunName,omitempty"`
-	FakeIPRange          *string       `json:"fakeIPRange,omitempty"`
-	RuleCount            int           `json:"ruleCount"`
-	BlockDoH             bool          `json:"blockDoH"`
-	StrictUnlisted       bool          `json:"strictUnlisted"`
-	PFActive             bool          `json:"pfActive"`
-	PFAnchorInstalled    bool          `json:"pfAnchorInstalled"`
-	LittleSnitchDetected bool          `json:"littleSnitchDetected"`
-	LastError            *string       `json:"lastError,omitempty"`
-	DNSPoisonNotice      *string       `json:"dnsPoisonNotice,omitempty"`
-	PoisonedDomains      []string      `json:"poisonedDomains,omitempty"`
-	DaemonVersion         *string  `json:"daemonVersion,omitempty"`
-	UptimeSeconds         *int     `json:"uptimeSeconds,omitempty"`
-	EncryptedDNSDegraded  bool     `json:"encryptedDNSDegraded,omitempty"`
-	StrictKillSwitch      bool     `json:"strictKillSwitch,omitempty"`
-	TransitionGraceActive bool     `json:"transitionGraceActive,omitempty"`
-	DNSWarning            *string  `json:"dnsWarning,omitempty"`
+	State                 DaemonState    `json:"state"`
+	Enabled               bool           `json:"enabled"`
+	ActiveVPN             ActiveVPNInfo  `json:"activeVPN"`
+	PhysicalInterface     *string        `json:"physicalInterface,omitempty"`
+	PhysicalGateway       *string        `json:"physicalGateway,omitempty"`
+	UtunName              *string        `json:"utunName,omitempty"`
+	FakeIPRange           *string        `json:"fakeIPRange,omitempty"`
+	RuleCount             int            `json:"ruleCount"`
+	BlockDoH              bool           `json:"blockDoH"`
+	StrictUnlisted        bool           `json:"strictUnlisted"`
+	PFActive              bool           `json:"pfActive"`
+	PFAnchorInstalled     bool           `json:"pfAnchorInstalled"`
+	LittleSnitchDetected  bool           `json:"littleSnitchDetected"`
+	LastError             *string        `json:"lastError,omitempty"`
+	DNSPoisonNotice       *string        `json:"dnsPoisonNotice,omitempty"`
+	PoisonedDomains       []string       `json:"poisonedDomains,omitempty"`
+	DaemonVersion         *string        `json:"daemonVersion,omitempty"`
+	UptimeSeconds         *int           `json:"uptimeSeconds,omitempty"`
+	EncryptedDNSDegraded  bool           `json:"encryptedDNSDegraded,omitempty"`
+	StrictKillSwitch      bool           `json:"strictKillSwitch,omitempty"`
+	TransitionGraceActive bool           `json:"transitionGraceActive,omitempty"`
+	DNSWarning            *string        `json:"dnsWarning,omitempty"`
+	VPNBlockAlert         *VPNBlockAlert `json:"vpnBlockAlert,omitempty"`
 }
 
 type DaemonLogsResult struct {
@@ -86,6 +96,7 @@ type EnableParams struct {
 	CustomDoHURL         *string       `json:"customDoHURL,omitempty"`
 	CustomDoTHost        *string       `json:"customDoTHost,omitempty"`
 	CustomDoHBootstrapIP *string       `json:"customDoHBootstrapIP,omitempty"`
+	VPNBypassDomains     []string      `json:"vpnBypassDomains,omitempty"`
 }
 
 type ApplyRulesParams struct {
@@ -96,6 +107,11 @@ type ApplyRulesParams struct {
 	CustomDoHURL         *string       `json:"customDoHURL,omitempty"`
 	CustomDoTHost        *string       `json:"customDoTHost,omitempty"`
 	CustomDoHBootstrapIP *string       `json:"customDoHBootstrapIP,omitempty"`
+	VPNBypassDomains     []string      `json:"vpnBypassDomains,omitempty"`
+}
+
+type PauseKillSwitchParams struct {
+	DurationSeconds int `json:"durationSeconds"`
 }
 
 type GetLogsParams struct {

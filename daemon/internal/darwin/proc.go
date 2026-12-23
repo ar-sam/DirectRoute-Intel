@@ -42,15 +42,91 @@ var knownVPNDaemonNames = []string{
 	"openvpn connect helper",
 	"ovpnagent",
 	"ovpnhelper",
+	"amneziavpn",
 	"amneziawg-go",
 	"amneziavpn-service",
+	"wireguard",
 	"wireguard-go",
+	"tailscaled",
+	"mullvad-daemon",
+	"hiddify",
+	"charon",
 	"xray",
 	"sing-box",
 	"clash",
 	"mihomo",
 	"racoon",
+	"neagent",
 	"nesessionmanager",
+}
+
+var (
+	customVPNPathsMu sync.RWMutex
+	customVPNPaths   []string
+
+	vpnProcCacheMu sync.Mutex
+	vpnProcCache   = make(map[int]vpnProcCacheEntry)
+)
+
+type vpnProcCacheEntry struct {
+	isVPN   bool
+	expires time.Time
+}
+
+const (
+	vpnProcPosCacheTTL = 2 * time.Second
+	vpnProcNegCacheTTL = 5 * time.Second
+)
+
+// SetCustomVPNBinaryPaths configures Tier-3 user-specified VPN binary path substrings or basenames.
+func SetCustomVPNBinaryPaths(paths []string) {
+	norm := make([]string, 0, len(paths))
+	for _, p := range paths {
+		s := strings.ToLower(strings.TrimSpace(p))
+		if s != "" {
+			norm = append(norm, s)
+		}
+	}
+	customVPNPathsMu.Lock()
+	customVPNPaths = norm
+	customVPNPathsMu.Unlock()
+	vpnProcCacheMu.Lock()
+	clear(vpnProcCache)
+	vpnProcCacheMu.Unlock()
+}
+
+// ClearVPNProcCache clears the 2s positive / 5s negative PID classifier cache.
+func ClearVPNProcCache() {
+	vpnProcCacheMu.Lock()
+	clear(vpnProcCache)
+	vpnProcCacheMu.Unlock()
+}
+
+// IsVPNProcessCached checks Tier-1/2/3 VPN ownership with a 2s positive / 5s negative cache.
+func IsVPNProcessCached(p ProcessInfo) bool {
+	if p.PID <= 0 || p.PID == os.Getpid() {
+		return false
+	}
+	now := time.Now()
+	vpnProcCacheMu.Lock()
+	if ent, ok := vpnProcCache[p.PID]; ok && now.Before(ent.expires) {
+		vpnProcCacheMu.Unlock()
+		return ent.isVPN
+	}
+	vpnProcCacheMu.Unlock()
+
+	isVPN := isKnownVPNDaemonProcess(p)
+	ttl := vpnProcNegCacheTTL
+	if isVPN {
+		ttl = vpnProcPosCacheTTL
+	}
+	vpnProcCacheMu.Lock()
+	if len(vpnProcCache) > 2048 {
+		clear(vpnProcCache)
+	}
+	vpnProcCache[p.PID] = vpnProcCacheEntry{isVPN: isVPN, expires: now.Add(ttl)}
+	vpnProcCacheMu.Unlock()
+	return isVPN
 }
 
 func isOpenVPNProcess(p ProcessInfo) bool {
@@ -435,11 +511,29 @@ func isKnownVPNDaemonProcess(p ProcessInfo) bool {
 	if strings.Contains(lbase, "directroute") || strings.Contains(lbase, "direct-egress") {
 		return false
 	}
-	if isOpenVPNProcess(p) || strings.Contains(lpath, "tunnel.appex") {
+	// Prefer proc_pidpath / bundle ID to avoid 16-char comm truncation ("OpenVPN Connect Helper").
+	if isOpenVPNProcess(p) ||
+		strings.Contains(lpath, ".appex/") ||
+		strings.HasSuffix(lpath, ".appex") ||
+		strings.Contains(lpath, "tunnel.appex") ||
+		strings.Contains(lpath, "amneziavpn") ||
+		strings.Contains(lpath, "wireguard") ||
+		strings.Contains(lpath, "mullvad") ||
+		strings.Contains(lpath, "hiddify") ||
+		strings.Contains(lpath, "tailscale") ||
+		strings.Contains(lpath, "strongswan") {
 		return true
 	}
 	for _, known := range knownVPNDaemonNames {
 		if lname == known || lbase == known {
+			return true
+		}
+	}
+	customVPNPathsMu.RLock()
+	custom := customVPNPaths
+	customVPNPathsMu.RUnlock()
+	for _, c := range custom {
+		if c != "" && (strings.Contains(lpath, c) || lbase == c || lname == c) {
 			return true
 		}
 	}

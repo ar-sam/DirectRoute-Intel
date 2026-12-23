@@ -89,6 +89,45 @@ enum DaemonState: String, Codable, Sendable {
   }
 }
 
+struct VPNBlockAlert: Codable, Equatable, Sendable {
+  var pid: Int?
+  var procPath: String?
+  var domain: String?
+  var dstIP: String?
+  var reason: String?
+  var timestamp: String?
+
+  init(
+    pid: Int? = nil,
+    procPath: String? = nil,
+    domain: String? = nil,
+    dstIP: String? = nil,
+    reason: String? = nil,
+    timestamp: String? = nil
+  ) {
+    self.pid = pid
+    self.procPath = procPath
+    self.domain = domain
+    self.dstIP = dstIP
+    self.reason = reason
+    self.timestamp = timestamp
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case pid, procPath, domain, dstIP, reason, timestamp
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.pid = try? c.decodeIfPresent(Int.self, forKey: .pid)
+    self.procPath = try? c.decodeIfPresent(String.self, forKey: .procPath)
+    self.domain = try? c.decodeIfPresent(String.self, forKey: .domain)
+    self.dstIP = try? c.decodeIfPresent(String.self, forKey: .dstIP)
+    self.reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+    self.timestamp = try? c.decodeIfPresent(String.self, forKey: .timestamp)
+  }
+}
+
 struct DaemonStatus: Codable, Equatable, Sendable {
   var state: DaemonState = .standby
   var enabled: Bool = false
@@ -112,6 +151,7 @@ struct DaemonStatus: Codable, Equatable, Sendable {
   var strictKillSwitch: Bool = false
   var transitionGraceActive: Bool = false
   var dnsWarning: String?
+  var vpnBlockAlert: VPNBlockAlert?
 
   private enum CodingKeys: String, CodingKey {
     case state, enabled, activeVPN, physicalInterface, physicalGateway
@@ -120,6 +160,7 @@ struct DaemonStatus: Codable, Equatable, Sendable {
     case dnsPoisonNotice, poisonedDomains
     case daemonVersion, uptimeSeconds
     case encryptedDNSDegraded, strictKillSwitch, transitionGraceActive, dnsWarning
+    case vpnBlockAlert
   }
 
   init() {}
@@ -151,6 +192,7 @@ struct DaemonStatus: Codable, Equatable, Sendable {
     self.transitionGraceActive =
       (try? c.decodeIfPresent(Bool.self, forKey: .transitionGraceActive)) ?? false
     self.dnsWarning = try? c.decodeIfPresent(String.self, forKey: .dnsWarning)
+    self.vpnBlockAlert = try? c.decodeIfPresent(VPNBlockAlert.self, forKey: .vpnBlockAlert)
   }
 }
 
@@ -237,6 +279,7 @@ private struct EnableParams: Encodable, Sendable {
   let customDoHURL: String?
   let customDoTHost: String?
   let customDoHBootstrapIP: String?
+  let vpnBypassDomains: [String]?
 }
 
 private struct ApplyRulesParams: Encodable, Sendable {
@@ -247,6 +290,11 @@ private struct ApplyRulesParams: Encodable, Sendable {
   let customDoHURL: String?
   let customDoTHost: String?
   let customDoHBootstrapIP: String?
+  let vpnBypassDomains: [String]?
+}
+
+private struct PauseKillSwitchParams: Encodable, Sendable {
+  let durationSeconds: Int
 }
 
 private struct GetLogsParams: Encodable, Sendable {
@@ -513,9 +561,11 @@ final class DaemonClient: Sendable {
     customProxyPort: Int? = nil,
     customDoHURL: String? = nil,
     customDoTHost: String? = nil,
-    customDoHBootstrapIP: String? = nil
+    customDoHBootstrapIP: String? = nil,
+    vpnBypassDomains: [String]? = nil
   ) async throws -> DaemonStatus {
-    try await call(
+    let cleanedBypass = (vpnBypassDomains?.isEmpty == false) ? vpnBypassDomains : nil
+    return try await call(
       method: "enable",
       params: EnableParams(
         rules: rules,
@@ -525,9 +575,18 @@ final class DaemonClient: Sendable {
         customProxyPort: customProxyPort,
         customDoHURL: customDoHURL,
         customDoTHost: customDoTHost,
-        customDoHBootstrapIP: customDoHBootstrapIP
+        customDoHBootstrapIP: customDoHBootstrapIP,
+        vpnBypassDomains: cleanedBypass
       ),
       timeoutSeconds: 8)
+  }
+
+  func pauseKillSwitch(durationSeconds: Int = 60) async throws -> DaemonStatus {
+    let clamped = max(10, min(durationSeconds, 600))
+    return try await call(
+      method: "pause_kill_switch",
+      params: PauseKillSwitchParams(durationSeconds: clamped),
+      timeoutSeconds: 6)
   }
 
   func disable() async throws -> DaemonStatus {
@@ -565,9 +624,11 @@ final class DaemonClient: Sendable {
     customProxyPort: Int? = nil,
     customDoHURL: String? = nil,
     customDoTHost: String? = nil,
-    customDoHBootstrapIP: String? = nil
+    customDoHBootstrapIP: String? = nil,
+    vpnBypassDomains: [String]? = nil
   ) async throws -> DaemonStatus {
-    try await call(
+    let cleanedBypass = (vpnBypassDomains?.isEmpty == false) ? vpnBypassDomains : nil
+    return try await call(
       method: "apply_rules",
       params: ApplyRulesParams(
         rules: rules,
@@ -576,7 +637,8 @@ final class DaemonClient: Sendable {
         customProxyPort: customProxyPort,
         customDoHURL: customDoHURL,
         customDoTHost: customDoTHost,
-        customDoHBootstrapIP: customDoHBootstrapIP
+        customDoHBootstrapIP: customDoHBootstrapIP,
+        vpnBypassDomains: cleanedBypass
       ),
       timeoutSeconds: 6)
   }

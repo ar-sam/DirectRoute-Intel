@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify DirectRoute-1.2.0.pkg payload, CDHash pinning, code signatures, Apple-only dylibs, plists, and shell syntax."""
+"""Verify DirectRoute-1.2.1.pkg payload, CDHash pinning, code signatures, Apple-only dylibs, plists, and shell syntax."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PKG_PATH = ROOT / "DirectRoute-1.2.0.pkg"
+PKG_PATH = ROOT / "DirectRoute-1.2.1.pkg"
 
 
 def run_cmd(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:

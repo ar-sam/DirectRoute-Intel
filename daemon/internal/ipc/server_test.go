@@ -411,3 +411,52 @@ func TestOptionalV120IPCFieldsValidationAndDetachedDisable(t *testing.T) {
 	}
 	h.mu.Unlock()
 }
+
+type pauseMockHandler struct {
+	optionsMockHandler
+	pausedSec int
+}
+
+func (m *pauseMockHandler) PauseKillSwitch(_ context.Context, dur int) (DaemonStatus, error) {
+	m.mu.Lock()
+	m.pausedSec = dur
+	m.mu.Unlock()
+	return DaemonStatus{State: StateStandby, Enabled: false}, nil
+}
+
+func TestPauseKillSwitchAndVPNBypassDomainsIPC(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "dr-ipc-p-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "c.sock")
+
+	h := &pauseMockHandler{}
+	srv := NewServer(sock, darwin.PeerAuthConfig{AllowDevUnpinnedInTest: true}, h, nil)
+	ctx := context.Background()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	en := sendRPC(t, sock, []byte(`{"id":"b1","method":"enable","params":{"rules":[],"blockDoH":true,"strictUnlisted":false,"vpnBypassDomains":["us.v2server.arthemis1994.com"]}}`+"\n"))
+	if !en.OK {
+		t.Fatalf("expected enable with vpnBypassDomains OK, got %+v", en)
+	}
+	h.mu.Lock()
+	if len(h.lastOpts.VPNBypassDomains) != 1 || h.lastOpts.VPNBypassDomains[0] != "us.v2server.arthemis1994.com" {
+		t.Fatalf("expected vpnBypassDomains forwarded, got %v", h.lastOpts.VPNBypassDomains)
+	}
+	h.mu.Unlock()
+
+	ps := sendRPC(t, sock, []byte(`{"id":"p1","method":"pause_kill_switch","params":{"durationSeconds":60}}`+"\n"))
+	if !ps.OK {
+		t.Fatalf("expected pause_kill_switch OK, got %+v", ps)
+	}
+	h.mu.Lock()
+	if h.pausedSec != 60 {
+		t.Fatalf("expected pausedSec=60, got %d", h.pausedSec)
+	}
+	h.mu.Unlock()
+}

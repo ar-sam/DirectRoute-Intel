@@ -79,6 +79,17 @@ type RouteTarget struct {
 	BlockDoH              bool
 	FakeDNSIP             netip.Addr
 	OnProxyPeerDiscovered func(netip.Addr)
+	OnVPNBypassDrop       func(VPNBypassDropEvent)
+}
+
+// VPNBypassDropEvent is emitted to the Watchdog when Hook B2 traps a verified
+// VPN process connecting to a Fake-IP (or when a VPN socket is reset/dropped).
+type VPNBypassDropEvent struct {
+	PID    int
+	Domain string
+	DstIP  netip.Addr
+	Proto  string
+	Reason string
 }
 
 type tcpFlowKey struct {
@@ -1426,6 +1437,14 @@ func (r *Router) ingestUTUNPacket(family uint32, ipPkt []byte) {
 			return
 		}
 		proto := ipPkt[9]
+		if proto == 50 {
+			// IPsec ESP bypass (kernel/nesessionmanager/racoon): pass unconditionally via en0.
+			t := r.getTarget()
+			if t.PhyIfIndex > 0 && r.rawSendFn != nil {
+				_ = r.rawSendFn(t.PhyIfIndex, ipPkt)
+			}
+			return
+		}
 		if proto == 1 {
 			// ICMPv4 handled directly for fast ping / traceroute
 			r.handleICMPv4(ipPkt, ihl)
@@ -1601,6 +1620,37 @@ func (r *Router) dialUpstreamTCP(flowCtx context.Context, t RouteTarget, act pol
 	return nil, errors.New("no vpn egress")
 }
 
+// triggerHookB2 handles a verified VPN process attempting to connect to a Fake-IP:
+// reverse-lookup already yielded domain -> promote to LearnedVPNBypassSet (respecting
+// CDN denylist) -> trigger rate-limited DNS flush -> notify Watchdog callback.
+func (r *Router) triggerHookB2(t RouteTarget, pid int, domain string, dstIP netip.Addr, proto string) {
+	dnsSrv := r.getDNS()
+	if domain == "" && dnsSrv != nil {
+		domain, _ = dnsSrv.LookupFakeIP(dstIP)
+	}
+	promoted := false
+	if dnsSrv != nil {
+		if domain != "" {
+			promoted = dnsSrv.LearnVPNBypassDomain(domain)
+		}
+		if promoted {
+			dnsSrv.FlushDNSRateLimited()
+		}
+	}
+	if r.logs != nil {
+		r.logs.Warn("vpn", "hook-b2 trapped vpn pid=%d proto=%s fakeip=%s domain=%q promoted=%v", pid, proto, dstIP, domain, promoted)
+	}
+	if t.OnVPNBypassDrop != nil {
+		t.OnVPNBypassDrop(VPNBypassDropEvent{
+			PID:    pid,
+			Domain: domain,
+			DstIP:  dstIP,
+			Proto:  proto,
+			Reason: "vpn_fakeip_hook_b2",
+		})
+	}
+}
+
 func (r *Router) handleTCPForward(req *tcp.ForwarderRequest) {
 	id := req.ID()
 	srcIP, _ := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
@@ -1616,17 +1666,34 @@ func (r *Router) handleTCPForward(req *tcp.ForwarderRequest) {
 	}
 
 	t := r.getTarget()
+	isFakeIP, fakeDomain, orphanFake, releaseFake := r.lookupFakeDomainAndAcquire(dstIP)
+	vpnPIDs := allVPNPIDs(t)
 
-	// Optional DoH/DoT IP blocker (443/853 ONLY — never port 53, never VPNPIDs)
-	if t.BlockDoH && (dstPort == 443 || dstPort == 853) && dns.IsKnownDoHBootstrapIP(dstIP) {
-		if !r.isSocketOwnedByAnyPID(allVPNPIDs(t), syscall.IPPROTO_TCP, id.RemotePort, dstIP, dstPort) {
-			r.removeTCPFlow(flowKey)
-			req.Complete(true)
-			return
-		}
+	// Hook B2 (v1.2.1): Check VPN PID ownership BEFORE BlockDoH / ActionVPN / FailClosed
+	// and WITHOUT the !isFakeIP skip.
+	vpnOwnedChecked := false
+	vpnOwnedRaw := false
+	var vpnMatchedID darwin.ProcessIdentity
+	if len(vpnPIDs) > 0 && !dstIP.IsLoopback() {
+		vpnOwnedChecked = true
+		vpnOwnedRaw, vpnMatchedID = r.isSocketOwnedByAnyPIDWithID(vpnPIDs, syscall.IPPROTO_TCP, srcIP, id.RemotePort, dstIP, dstPort)
+	}
+	if vpnOwnedRaw && isFakeIP {
+		r.triggerHookB2(t, vpnMatchedID.PID, fakeDomain, dstIP, "tcp")
+		releaseFake()
+		r.removeTCPFlow(flowKey)
+		req.Complete(true)
+		return
 	}
 
-	isFakeIP, fakeDomain, orphanFake, releaseFake := r.lookupFakeDomainAndAcquire(dstIP)
+	// Optional DoH/DoT IP blocker (443/853 ONLY — never port 53, never VPNPIDs)
+	if !vpnOwnedRaw && t.BlockDoH && (dstPort == 443 || dstPort == 853) && dns.IsKnownDoHBootstrapIP(dstIP) {
+		releaseFake()
+		r.removeTCPFlow(flowKey)
+		req.Complete(true)
+		return
+	}
+
 	if orphanFake {
 		releaseFake()
 		r.removeTCPFlow(flowKey)
@@ -1638,13 +1705,6 @@ func (r *Router) handleTCPForward(req *tcp.ForwarderRequest) {
 	// - Port 53 local DNS responder
 	// - Non-Fake-IP sockets owned by VPN daemon PIDs
 	// - Non-Fake-IP TLS (443/8443) requiring SNI peek before policy evaluation
-	vpnPIDs := allVPNPIDs(t)
-	vpnOwnedChecked := false
-	vpnOwnedRaw := false
-	if !isFakeIP && len(vpnPIDs) > 0 && !dstIP.IsLoopback() {
-		vpnOwnedChecked = true
-		vpnOwnedRaw, _ = r.isSocketOwnedByAnyPIDWithID(vpnPIDs, syscall.IPPROTO_TCP, srcIP, id.RemotePort, dstIP, dstPort)
-	}
 	needsEarlyAccept := dstPort == 53 || vpnOwnedRaw || (!isFakeIP && (dstPort == 443 || dstPort == 8443))
 
 	if needsEarlyAccept {
@@ -1762,14 +1822,21 @@ func (r *Router) relayTCPFlowWithOwnership(flowKey tcpFlowKey, clientConn net.Co
 		return
 	}
 
-	// VPN-daemon exemption in BOTH TUN and Proxy modes BEFORE transparent DNS interception & ActionVPN
+	// VPN-daemon exemption in BOTH TUN and Proxy modes BEFORE transparent DNS interception,
+	// BlockDoH, ActionVPN, and FailClosed (Hook B2: no !isFakeIP skip).
 	vpnPIDs := allVPNPIDs(t)
-	if !isFakeIP && len(vpnPIDs) > 0 && !dstIP.IsLoopback() {
+	if len(vpnPIDs) > 0 && !dstIP.IsLoopback() {
 		isOwned := vpnOwnedPreset
+		var matchedID darwin.ProcessIdentity
 		if !vpnOwnedChecked {
-			isOwned, _ = r.isSocketOwnedByAnyPIDWithID(vpnPIDs, syscall.IPPROTO_TCP, flowKey.SrcIP, clientSrcPort, dstIP, dstPort)
+			isOwned, matchedID = r.isSocketOwnedByAnyPIDWithID(vpnPIDs, syscall.IPPROTO_TCP, flowKey.SrcIP, clientSrcPort, dstIP, dstPort)
 		}
 		if isOwned {
+			if isFakeIP {
+				r.triggerHookB2(t, matchedID.PID, fakeDomain, dstIP, "tcp")
+				r.abortTCPFlowEndpoint(flowKey)
+				return
+			}
 			if t.ProxyPID > 0 && t.VPNIfIndex == 0 && dstPort != 53 && t.OnProxyPeerDiscovered != nil && !dns.IsKnownDoHBootstrapIP(dstIP) {
 				go t.OnProxyPeerDiscovered(dstIP)
 			}
@@ -1943,8 +2010,32 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 		ent.mu.Lock()
 		vpnOwned = ent.VPNOwned
 		ent.mu.Unlock()
-	} else if !isFake && len(vpnPIDs) > 0 && !dstIP.IsLoopback() && (!t.FakeDNSIP.IsValid() || dstIP != t.FakeDNSIP) {
+	} else if len(vpnPIDs) > 0 && !dstIP.IsLoopback() && (!t.FakeDNSIP.IsValid() || dstIP != t.FakeDNSIP) {
+		// Hook B2 (v1.2.1): check VPN PID ownership BEFORE BlockDoH / ActionVPN / FailClosed
+		// and WITHOUT the !isFake skip.
 		vpnOwned, matchedID = r.isSocketOwnedByAnyPIDWithID(vpnPIDs, syscall.IPPROTO_UDP, srcIP, srcPort, dstIP, dstPort)
+	}
+
+	// Hook B2: if a verified VPN PID targets a Fake-IP over UDP, promote domain,
+	// send ICMPv4 Port Unreachable, trigger rate-limited flush, and notify Watchdog.
+	if vpnOwned && isFake {
+		dom := graceDomain
+		if dom == "" && pool != nil {
+			dom, _ = pool.Lookup(dstIP)
+		}
+		r.triggerHookB2(t, matchedID.PID, dom, dstIP, "udp")
+		if unreach := BuildICMPv4PortUnreachable(ipPkt); unreach != nil {
+			r.writeRawUTUNPacket(syscall.AF_INET, unreach)
+		}
+		return
+	}
+
+	// IPsec IKEv2 bypass (UDP 500/4500 owned by VPN/kernel/nesessionmanager/racoon).
+	if !ok && !isFake && (dstPort == 500 || dstPort == 4500) && vpnOwned {
+		if t.PhyIfIndex > 0 && r.rawSendFn != nil {
+			_ = r.rawSendFn(t.PhyIfIndex, ipPkt)
+		}
+		return
 	}
 
 	// Transparent UDP/53 DNS interception regardless of dstIP, preserving dstAP as reply source

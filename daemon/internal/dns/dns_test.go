@@ -675,13 +675,13 @@ func TestSelectNonCollidingSubnetAvoidsHapp19818(t *testing.T) {
 	if netip.MustParsePrefix("198.18.0.0/15").Overlaps(cfg.Prefix) {
 		t.Fatalf("chosen Fake-IP prefix %v overlaps Happ 198.18.0.0/15", cfg.Prefix)
 	}
-	if cfg.Prefix != netip.MustParsePrefix("100.126.0.0/16") {
-		t.Fatalf("expected default preference 100.126.0.0/16, got %v", cfg.Prefix)
+	if !netip.MustParsePrefix("100.64.0.0/10").Overlaps(cfg.Prefix) {
+		t.Fatalf("expected CGNAT candidate prefix when 198.18/15 busy, got %v", cfg.Prefix)
 	}
-	// If 100.126.0.0/16 is busy, step down to 100.125.0.0/16
-	cfg2 := SelectNonCollidingSubnet([]netip.Prefix{netip.MustParsePrefix("100.126.0.0/16")})
-	if cfg2.Prefix != netip.MustParsePrefix("100.125.0.0/16") {
-		t.Fatalf("expected step-down to 100.125.0.0/16, got %v", cfg2.Prefix)
+	// If cfg.Prefix is marked busy, the next selection must pick a different /16.
+	cfg2 := SelectNonCollidingSubnet([]netip.Prefix{cfg.Prefix})
+	if cfg2.Prefix == cfg.Prefix || cfg2.Prefix.Overlaps(cfg.Prefix) {
+		t.Fatalf("expected step-down away from busy %v, got %v", cfg.Prefix, cfg2.Prefix)
 	}
 	// If full Tailscale/CGNAT 100.64.0.0/10 is active, fall back outside 100.64.0.0/10 (198.19.0.0/16 or 198.18.0.0/16).
 	cfg3 := SelectNonCollidingSubnet([]netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")})

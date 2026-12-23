@@ -51,7 +51,7 @@ private struct SidebarView: View {
         VStack(alignment: .leading, spacing: 2) {
           Text("DirectRoute")
             .font(.system(size: 16, weight: .semibold))
-          Text("v1.2.0")
+          Text("v1.2.1")
             .font(.system(size: 11))
             .foregroundColor(.secondary)
         }
@@ -1404,6 +1404,7 @@ private struct CompatibilitySectionView: View {
   @State private var customDoHBootstrapIPInput = ""
   @State private var advancedValidationError: String?
   @State private var advancedSavedHint: String?
+  @State private var newVPNBypassInput = ""
 
   var body: some View {
     ScrollView {
@@ -1654,8 +1655,8 @@ private struct CompatibilitySectionView: View {
                 .font(.system(size: 13, weight: .medium))
               Text(
                 store.t(
-                  "پس از پایان پنجره انتقال ۵ تا ۸ ثانیه‌ای VPN، در حالت Fail-Closed باقی می‌ماند تا هیچ نشتی رخ ندهد. پروسه‌های VPN برای اتصال مجدد همچنان معاف هستند.",
-                  "Stays fail-closed after the VPN transition grace window instead of falling back to Standby. VPN processes remain exempted so you can reconnect."
+                  "پس از پایان پنجره انتقال ۵ تا ۸ ثانیه‌ای VPN، ترافیک VPN و نامشخص (unlisted) در حالت Fail-Closed مسدود می‌ماند تا نشتی رخ ندهد. قوانین مستقیم صریح شما (ActionDirect)، پروسه‌های تأییدشدهٔ VPN و دامنه‌های سرور VPN معاف هستند. در صورت قفل شدن اتصال VPN می‌توانید آن را موقتاً ۶۰ ثانیه متوقف یا دامنهٔ سرور را معاف کنید.",
+                  "Stays fail-closed for VPN and unlisted traffic after the grace window to prevent leaks. Explicit Direct rules (ActionDirect), verified VPN processes, and configured/learned VPN server domains stay exempted. If a VPN is ever blocked, use the alert banner to exempt its domain or pause Kill Switch for 60s."
                 )
               )
               .font(.system(size: 11))
@@ -1801,6 +1802,123 @@ private struct CompatibilitySectionView: View {
                 advancedSavedHint = store.t("مقادیر سفارشی پاک شدند.", "Custom overrides cleared.")
               }
               .buttonStyle(.bordered)
+            }
+          }
+        }
+        .padding(16)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(12)
+
+        // 5. v1.2.1 VPN Server Bypass Domains Card
+        VStack(alignment: .leading, spacing: 10) {
+          HStack {
+            Image(systemName: "checkmark.shield.fill")
+              .font(.system(size: 18))
+              .foregroundColor(.teal)
+            Text(
+              store.t(
+                "دامنه‌های معاف سرور VPN (ضدقفل اتصال)",
+                "VPN Server Bypass Domains (Anti-Lockout)"
+              )
+            )
+            .font(.system(size: 15, weight: .semibold))
+            Spacer()
+            Button {
+              Task { await store.rescanVPNBypassDomains() }
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: "arrow.clockwise")
+                Text(store.t("اسکن پروفایل‌ها", "Rescan Profiles"))
+              }
+              .font(.system(size: 11))
+            }
+            .buttonStyle(.bordered)
+          }
+
+          Text(
+            store.t(
+              "این دامنه‌ها حتی در حالت Fail-Closed / Strict Kill-Switch پاسخ IP واقعی می‌گیرند و فقط برای پروسه‌های تأییدشدهٔ VPN روی en0 عبور می‌کنند (مرورگرها نمی‌توانند از آن سوءاستفاده کنند).",
+              "These domains always receive Real IPs even in Fail-Closed / Strict Kill-Switch and bypass exclusively for verified VPN processes on en0 (browsers cannot abuse them)."
+            )
+          )
+          .font(.system(size: 12))
+          .foregroundColor(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+
+          HStack(spacing: 8) {
+            TextField(
+              store.t("مثال: vpn.example.com", "e.g. vpn.example.com"),
+              text: $newVPNBypassInput
+            )
+            .textFieldStyle(.roundedBorder)
+            .font(.system(size: 12, design: .monospaced))
+            .onSubmit {
+              if store.addVPNBypassDomain(newVPNBypassInput) {
+                newVPNBypassInput = ""
+              }
+            }
+
+            Button(store.t("افزودن", "Add")) {
+              if store.addVPNBypassDomain(newVPNBypassInput) {
+                newVPNBypassInput = ""
+              }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            .disabled(newVPNBypassInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          }
+
+          if let err = store.vpnBypassError {
+            Text(err)
+              .font(.system(size: 11))
+              .foregroundColor(.red)
+          }
+
+          if !store.settings.vpnBypassDomains.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+              Text(store.t("افزوده‌شده توسط کاربر:", "User-defined:"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.secondary)
+              ForEach(store.settings.vpnBypassDomains, id: \.self) { domain in
+                HStack {
+                  Text(domain)
+                    .font(.system(size: 12, design: .monospaced))
+                  Spacer()
+                  Button {
+                    store.removeVPNBypassDomain(domain)
+                  } label: {
+                    Image(systemName: "trash")
+                      .foregroundColor(.secondary)
+                  }
+                  .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color(NSColor.controlBackgroundColor))
+                .cornerRadius(6)
+              }
+            }
+          }
+
+          if !store.discoveredVPNBypassDomains.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+              Text(store.t("شناسایی‌شده خودکار از پروفایل‌های VPN:", "Auto-discovered from VPN profiles:"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.secondary)
+              ForEach(store.discoveredVPNBypassDomains, id: \.self) { domain in
+                HStack(spacing: 6) {
+                  Image(systemName: "sparkles")
+                    .font(.system(size: 10))
+                    .foregroundColor(.teal)
+                  Text(domain)
+                    .font(.system(size: 12, design: .monospaced))
+                  Spacer()
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.teal.opacity(0.08))
+                .cornerRadius(6)
+              }
             }
           }
         }
@@ -2230,6 +2348,79 @@ private struct AdvisoryBannersView: View {
 
   var body: some View {
     Group {
+      if store.daemonReachable, let alert = store.daemonStatus.vpnBlockAlert {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.octagon.fill")
+              .foregroundColor(.red)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(
+                store.t(
+                  "هشدار Watchdog: اتصال مجدد VPN مسدود شده است",
+                  "Watchdog Alert: VPN Reconnect Is Blocked"
+                )
+              )
+              .font(.system(size: 12, weight: .semibold))
+              .foregroundColor(.red)
+              let target = alert.domain ?? alert.dstIP ?? store.t("سرور VPN", "VPN server")
+              let proc = alert.procPath.map { ($0 as NSString).lastPathComponent } ?? store.t("پروسس VPN", "VPN process")
+              let reason = alert.reason ?? store.t("اتصال مکرراً مسدود شد", "repeatedly blocked")
+              Text(
+                store.t(
+                  "پروسس \(proc) هنگام اتصال به \(target) مسدود شد (\(reason)).",
+                  "Process \(proc) was blocked connecting to \(target) (\(reason))."
+                )
+              )
+              .font(.system(size: 12))
+              .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+          }
+
+          HStack(spacing: 8) {
+            if let domain = alert.domain, !domain.isEmpty {
+              Button {
+                Task { await store.exemptDomainAndRetry(domain) }
+              } label: {
+                Text(
+                  store.t(
+                    "معاف کردن این دامنه و تلاش مجدد",
+                    "Exempt Domain & Retry"
+                  )
+                )
+                .font(.system(size: 11, weight: .semibold))
+              }
+              .buttonStyle(.borderedProminent)
+              .tint(.teal)
+            }
+
+            Button {
+              Task { await store.pauseKillSwitch(durationSeconds: 60) }
+            } label: {
+              Text(
+                store.t(
+                  "توقف موقت Kill Switch (۶۰ ثانیه)",
+                  "Pause Kill Switch (60s)"
+                )
+              )
+              .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+
+            Button {
+              store.openDiagnostics()
+            } label: {
+              Text(store.t("مشاهده جزئیات فنی", "View Diagnostics"))
+                .font(.system(size: 11))
+            }
+            .buttonStyle(.borderless)
+          }
+        }
+        .padding(12)
+        .background(Color.red.opacity(0.11))
+        .cornerRadius(10)
+      }
+
       if store.daemonReachable && store.daemonStatus.transitionGraceActive {
         InfoBanner(
           color: .orange,

@@ -30,6 +30,7 @@ struct SwiftModelsTestRunner {
     try testV060SettingsMigration()
     try testV4SettingsAndDNSMode()
     try testDaemonStatusV120Fields()
+    try testV121BypassAndBlockAlert()
     testLocalization()
 
     if failures > 0 {
@@ -402,6 +403,51 @@ struct SwiftModelsTestRunner {
     checkEqual(newStatus.strictKillSwitch, true, "strictKillSwitch decoded")
     checkEqual(newStatus.transitionGraceActive, true, "transitionGraceActive decoded")
     checkEqual(newStatus.dnsWarning, "Encrypted DNS degraded", "dnsWarning decoded")
+  }
+
+  private static func testV121BypassAndBlockAlert() throws {
+    // AppSettings schema v4 compatibility with vpnBypassDomains
+    let settingsJSON = """
+    {
+      "schemaVersion": 4,
+      "strictKillSwitch": true,
+      "vpnBypassDomains": ["  VPN.Example.com ", "vpn.example.com", "", "us.v2server.arthemis1994.com"]
+    }
+    """.data(using: .utf8)!
+    let decodedSettings = try JSONDecoder().decode(AppSettings.self, from: settingsJSON)
+    checkEqual(
+      decodedSettings.vpnBypassDomains,
+      ["vpn.example.com", "us.v2server.arthemis1994.com"],
+      "vpnBypassDomains normalized and deduplicated"
+    )
+    let reencoded = try JSONEncoder().encode(decodedSettings)
+    let redecoded = try JSONDecoder().decode(AppSettings.self, from: reencoded)
+    checkEqual(redecoded.vpnBypassDomains.count, 2, "vpnBypassDomains round-trip preserved")
+
+    // DaemonStatus vpnBlockAlert optional decoding
+    let noAlert = try JSONDecoder().decode(DaemonStatus.self, from: #"{"state":"armed"}"#.data(using: .utf8)!)
+    checkEqual(noAlert.vpnBlockAlert, nil, "omitted vpnBlockAlert defaults nil")
+
+    let alertJSON = """
+    {
+      "state": "armed",
+      "daemonVersion": "1.2.1",
+      "vpnBlockAlert": {
+        "pid": 4321,
+        "procPath": "/Library/Application Support/OpenVPN Connect/ovpnagent",
+        "domain": "us.v2server.arthemis1994.com",
+        "dstIP": "100.126.0.215",
+        "reason": "hook_b1_fakeip_route",
+        "timestamp": "2026-12-23T08:30:00Z"
+      }
+    }
+    """.data(using: .utf8)!
+    let withAlert = try JSONDecoder().decode(DaemonStatus.self, from: alertJSON)
+    checkEqual(withAlert.daemonVersion, "1.2.1", "daemonVersion 1.2.1 decoded")
+    checkEqual(withAlert.vpnBlockAlert?.pid, 4321, "vpnBlockAlert pid decoded")
+    checkEqual(withAlert.vpnBlockAlert?.domain, "us.v2server.arthemis1994.com", "vpnBlockAlert domain decoded")
+    checkEqual(withAlert.vpnBlockAlert?.dstIP, "100.126.0.215", "vpnBlockAlert dstIP decoded")
+    checkEqual(withAlert.vpnBlockAlert?.reason, "hook_b1_fakeip_route", "vpnBlockAlert reason decoded")
   }
 
   private static func testLocalization() {

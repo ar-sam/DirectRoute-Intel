@@ -27,6 +27,14 @@ const (
 	defaultProxyActiveInterval  = 4 * time.Second
 	defaultPIDSweepInterval     = 60 * time.Second
 	defaultTransitionGrace      = 6 * time.Second
+	watchdogFailClosedMinDur    = 20 * time.Second
+	watchdogDropWindow          = 15 * time.Second
+	watchdogTrapWindow          = 15 * time.Second
+	watchdogFlapWindow          = 30 * time.Second
+	watchdogDropThreshold       = 3
+	watchdogTrapThreshold       = 2
+	watchdogFlapThreshold       = 3
+	wakeWaitPhysicalMax         = 15 * time.Second
 )
 
 var retryBackoffSchedule = []time.Duration{
@@ -67,6 +75,7 @@ type StateMachine struct {
 	onArm              func(Snapshot) error
 	onDisarm           func()
 	onTransitionChange func(transitioning bool, snap Snapshot)
+	onHookB1Trap       func(fakeIP netip.Addr) string // returns learned domain
 	onStatusChange     func()
 	onPolicyEpochBump  func(reason string)
 	policyEpoch        atomic.Uint64
@@ -76,9 +85,24 @@ type StateMachine struct {
 	customProxyPort       int
 	transitionGraceActive bool
 	transitionGrace       time.Duration
+	graceDeadline         time.Time
+	failClosedSince       time.Time
+	pausedUntil           time.Time
+	pauseTimer            *time.Timer
 	retryAttempt          int
 	flushDNSFn            func()
 	transitionTimer       *time.Timer
+
+	watchdogMu    sync.Mutex
+	wdDrops       []time.Time
+	wdTraps       []time.Time
+	wdFlaps       []time.Time
+	wdLastPID     int
+	wdLastProc    string
+	wdLastDomain  string
+	wdLastDstIP   string
+	wdAlert       *ipc.VPNBlockAlert
+	wdFlushedOnce bool
 
 	discoverFn    func(ownUTUN string, pfActive bool, amnAnchor bool) Snapshot
 	discoverOptFn func(ownUTUN string, pfActive bool, amnAnchor bool, opts DiscoverOptions) Snapshot
@@ -175,6 +199,218 @@ func (sm *StateMachine) SetOnTransitionChange(fn func(transitioning bool, snap S
 	sm.mu.Lock()
 	sm.onTransitionChange = fn
 	sm.mu.Unlock()
+}
+
+// SetOnHookB1Trap registers the callback invoked when AF_ROUTE catches a bogus /32
+// route inside the Fake-IP prefix. It returns the reverse-looked-up domain (if any).
+func (sm *StateMachine) SetOnHookB1Trap(fn func(fakeIP netip.Addr) string) {
+	sm.mu.Lock()
+	sm.onHookB1Trap = fn
+	sm.mu.Unlock()
+}
+
+// ClearVPNBlockAlert clears any active Watchdog alert.
+func (sm *StateMachine) ClearVPNBlockAlert() {
+	sm.watchdogMu.Lock()
+	changed := sm.wdAlert != nil
+	sm.wdAlert = nil
+	sm.wdDrops = nil
+	sm.wdTraps = nil
+	sm.wdFlaps = nil
+	sm.wdFlushedOnce = false
+	sm.watchdogMu.Unlock()
+	if changed {
+		sm.notifyStatusChange()
+	}
+}
+
+// VPNBlockAlert returns a copy of the active Watchdog alert if any.
+func (sm *StateMachine) VPNBlockAlert() *ipc.VPNBlockAlert {
+	sm.watchdogMu.Lock()
+	defer sm.watchdogMu.Unlock()
+	if sm.wdAlert == nil {
+		return nil
+	}
+	cp := *sm.wdAlert
+	return &cp
+}
+
+func pruneEvents(ts []time.Time, cutoff time.Time) []time.Time {
+	keep := ts[:0]
+	for _, t := range ts {
+		if !t.Before(cutoff) {
+			keep = append(keep, t)
+		}
+	}
+	return keep
+}
+
+// RecordVPNDrop records a Hook B2 VPN RST/drop event for Watchdog telemetry.
+func (sm *StateMachine) RecordVPNDrop(pid int, procPath, domain, dstIP string) {
+	now := sm.now()
+	sm.watchdogMu.Lock()
+	sm.wdDrops = append(pruneEvents(sm.wdDrops, now.Add(-watchdogDropWindow)), now)
+	if pid > 0 {
+		sm.wdLastPID = pid
+	}
+	if procPath != "" {
+		sm.wdLastProc = procPath
+	}
+	if domain != "" {
+		sm.wdLastDomain = domain
+	}
+	if dstIP != "" {
+		sm.wdLastDstIP = dstIP
+	}
+	sm.watchdogMu.Unlock()
+	sm.evaluateWatchdog(now)
+}
+
+// RecordHookB1Trap records a Hook B1 /32 trap event for Watchdog telemetry.
+func (sm *StateMachine) RecordHookB1Trap(domain, dstIP string) {
+	now := sm.now()
+	sm.watchdogMu.Lock()
+	sm.wdTraps = append(pruneEvents(sm.wdTraps, now.Add(-watchdogTrapWindow)), now)
+	if domain != "" {
+		sm.wdLastDomain = domain
+	}
+	if dstIP != "" {
+		sm.wdLastDstIP = dstIP
+	}
+	sm.watchdogMu.Unlock()
+	sm.evaluateWatchdog(now)
+}
+
+// RecordUTUNFlap records a utun interface flap event for Watchdog telemetry.
+func (sm *StateMachine) RecordUTUNFlap() {
+	now := sm.now()
+	sm.watchdogMu.Lock()
+	sm.wdFlaps = append(pruneEvents(sm.wdFlaps, now.Add(-watchdogFlapWindow)), now)
+	sm.watchdogMu.Unlock()
+	sm.evaluateWatchdog(now)
+}
+
+func (sm *StateMachine) evaluateWatchdog(now time.Time) {
+	sm.mu.RLock()
+	graceActive := sm.transitionGraceActive
+	fcSince := sm.failClosedSince
+	enabled := sm.enabled
+	sm.mu.RUnlock()
+	if !enabled || (!graceActive && fcSince.IsZero()) {
+		return
+	}
+	if !fcSince.IsZero() && now.Sub(fcSince) < watchdogFailClosedMinDur {
+		return
+	}
+
+	sm.watchdogMu.Lock()
+	sm.wdDrops = pruneEvents(sm.wdDrops, now.Add(-watchdogDropWindow))
+	sm.wdTraps = pruneEvents(sm.wdTraps, now.Add(-watchdogTrapWindow))
+	sm.wdFlaps = pruneEvents(sm.wdFlaps, now.Add(-watchdogFlapWindow))
+	var reason string
+	switch {
+	case len(sm.wdDrops) >= watchdogDropThreshold:
+		reason = "vpn_rst_or_drop_loop"
+	case len(sm.wdTraps) >= watchdogTrapThreshold:
+		reason = "fakeip_host_route_trap"
+	case len(sm.wdFlaps) >= watchdogFlapThreshold:
+		reason = "utun_flap_loop"
+	default:
+		sm.watchdogMu.Unlock()
+		return
+	}
+	needFlush := !sm.wdFlushedOnce
+	sm.wdFlushedOnce = true
+	alert := &ipc.VPNBlockAlert{
+		PID:       sm.wdLastPID,
+		ProcPath:  sm.wdLastProc,
+		Domain:    sm.wdLastDomain,
+		DstIP:     sm.wdLastDstIP,
+		Reason:    reason,
+		Timestamp: now.UTC().Format(time.RFC3339),
+	}
+	sm.wdAlert = alert
+	sm.watchdogMu.Unlock()
+
+	if needFlush && sm.flushDNSFn != nil {
+		sm.flushDNSFn()
+	}
+	if sm.logs != nil {
+		sm.logs.Warn("watchdog", "VPN block alert (%s): pid=%d proc=%s domain=%s dst=%s", alert.Reason, alert.PID, alert.ProcPath, alert.Domain, alert.DstIP)
+	}
+	sm.notifyStatusChange()
+}
+
+// HandleHookB1 executes Hook B1 atomically without entering the transition FSM:
+//  1. Reverse-lookup Fake-IP & promote domain (via callback)
+//  2. Delete bogus /32 host route
+//  3. Flush mDNSResponder (rate-limited via callback / flushDNSFn)
+//  4. Record Watchdog trap telemetry
+func (sm *StateMachine) HandleHookB1(ctx context.Context, fakeIP netip.Addr) {
+	sm.mu.RLock()
+	cb := sm.onHookB1Trap
+	sm.mu.RUnlock()
+
+	domain := ""
+	if cb != nil {
+		domain = cb(fakeIP)
+	}
+	_ = sm.routes.DeleteHostRoute(ctx, fakeIP)
+	if sm.logs != nil {
+		sm.logs.Info("hook_b1", "removed bogus /32 %s (domain=%q)", fakeIP, domain)
+	}
+	sm.RecordHookB1Trap(domain, fakeIP.String())
+}
+
+// PauseKillSwitch temporarily enters Standby for duration and auto-rearms afterwards.
+func (sm *StateMachine) PauseKillSwitch(ctx context.Context, duration time.Duration) {
+	if duration <= 0 {
+		duration = 60 * time.Second
+	}
+	sm.reconcileMu.Lock()
+	myEpoch := sm.transitionEpoch.Add(1)
+	sm.mu.Lock()
+	sm.cancelTransitionTimerLocked()
+	if sm.pauseTimer != nil {
+		sm.pauseTimer.Stop()
+		sm.pauseTimer = nil
+	}
+	sm.transitionGraceActive = false
+	sm.failClosedSince = time.Time{}
+	sm.graceDeadline = time.Time{}
+	sm.pausedUntil = sm.now().Add(duration)
+	sm.enabled = false
+	sm.state = ipc.StateStandby
+	cb := sm.onTransitionChange
+	snap := sm.snap
+	sm.pauseTimer = time.AfterFunc(duration, func() {
+		sm.mu.Lock()
+		if sm.transitionEpoch.Load() != myEpoch {
+			sm.mu.Unlock()
+			return
+		}
+		sm.pausedUntil = time.Time{}
+		sm.pauseTimer = nil
+		sm.mu.Unlock()
+		if sm.logs != nil {
+			sm.logs.Info("netcontrol", "pause_kill_switch expired (%s) -> auto-rearming", duration)
+		}
+		sm.Enable(ctx)
+	})
+	sm.mu.Unlock()
+
+	if cb != nil {
+		cb(false, snap)
+	}
+	sm.orderedStandbyTeardownLocked(ctx, myEpoch, true)
+	sm.reconcileMu.Unlock()
+
+	sm.bumpPolicyEpoch("pause_kill_switch")
+	sm.signalModeChange()
+	sm.notifyStatusChange()
+	if sm.logs != nil {
+		sm.logs.Info("netcontrol", "Kill switch paused for %s (auto-rearm scheduled)", duration)
+	}
 }
 
 // SetStrictKillSwitch toggles D1 strictKillSwitch mode (stay fail-closed past grace window).
@@ -495,6 +731,10 @@ func (sm *StateMachine) StopWatcher() {
 	fd := sm.routeSockFD
 	pw := sm.procWatcher
 	sm.cancelTransitionTimerLocked()
+	if sm.pauseTimer != nil {
+		sm.pauseTimer.Stop()
+		sm.pauseTimer = nil
+	}
 	sm.stopWatch = nil
 	sm.watchStopped = nil
 	sm.routeSockFD = -1
@@ -579,11 +819,28 @@ func (sm *StateMachine) watchLoop(ctx context.Context, stopCh chan struct{}, don
 				if rerr != nil {
 					return
 				}
-				if n > 0 {
-					select {
-					case routeEvCh <- struct{}{}:
-					default:
+				if n <= 0 {
+					continue
+				}
+				raw := buf[:n]
+				sm.mu.RLock()
+				fakeStr := sm.fakeIPRange
+				sm.mu.RUnlock()
+				if fakeStr != "" {
+					if fp, perr := netip.ParsePrefix(fakeStr); perr == nil {
+						if bogusIP, hit := ParseAFRouteHostAdd(raw, fp); hit {
+							go sm.HandleHookB1(ctx, bogusIP)
+							continue
+						}
 					}
+				}
+				// Filter /32 host routes out of VPN transition triggers (avoids ovpnagent add/del storms).
+				if IsAFRouteHostOnlyMessage(raw) {
+					continue
+				}
+				select {
+				case routeEvCh <- struct{}{}:
+				default:
 				}
 			}
 		}()
@@ -1159,35 +1416,49 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 	vpnSwitched := prevKind != ipc.VPNKindNone && (snap.ActiveVPN.Kind != prevKind || !equalStrPtr(prevVPN, snap.ActiveVPN.Interface))
 
 	if vpnDropped || vpnSwitched {
+		// Edge-triggered FSM (v1.2.1):
+		// Enter Grace ONLY on the Armed -> dropped edge (or Armed -> switched edge).
+		// If already in Grace or FailClosed and VPN is still None: ignore completely
+		// (0 transitionEpoch bump, 0 timer reset, 0 rtr.UpdateTarget, 0 repeated log).
+		if vpnDropped && curState != ipc.StateArmed && sm.TransitionGraceActive() {
+			return false, false
+		}
+
 		sm.ResetEPERMBackoff()
-		wasArmedOrGrace := curState == ipc.StateArmed || sm.TransitionGraceActive()
-		if wasArmedOrGrace {
+		wasArmed := curState == ipc.StateArmed
+		wasGrace := sm.TransitionGraceActive()
+		if wasArmed || (vpnSwitched && wasGrace) {
 			// Two-phase grace window (D1): keep utun, dnsSrv, and /2 quadrants up in fail-closed mode.
-			// Do NOT FlushAll or ClearEphemeralDNS during transition; exempt VPN daemon PIDs so incoming
-			// VPNs can resolve & connect.
+			// Fixed monotonic graceDeadline per drop episode.
 			myEpoch := sm.transitionEpoch.Add(1)
+			now := sm.now()
 			sm.mu.Lock()
 			sm.state = ipc.StateReconciling
 			sm.transitionGraceActive = true
+			if sm.failClosedSince.IsZero() {
+				sm.failClosedSince = now
+			}
 			if vpnDropped {
-				sm.waitingSince = sm.now()
+				sm.waitingSince = now
 			}
 			sm.snap = snap
 			sm.pfActive = pfActive
 			sm.amnAnchor = amnAnchor
 			sm.pfInstalled = pfInstalled
 			grace := sm.transitionGrace
+			if grace <= 0 {
+				grace = defaultTransitionGrace
+			}
+			sm.graceDeadline = now.Add(grace)
 			cb := sm.onTransitionChange
 			sm.cancelTransitionTimerLocked()
 			if vpnDropped {
-				if grace <= 0 {
-					grace = defaultTransitionGrace
-				}
 				sm.transitionTimer = time.AfterFunc(grace, func() {
 					sm.handleTransitionGraceExpired(ctx, myEpoch)
 				})
 			}
 			sm.mu.Unlock()
+			sm.RecordUTUNFlap()
 			if cb != nil {
 				cb(true, snap)
 			}
@@ -1205,6 +1476,8 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 		sm.mu.Lock()
 		sm.cancelTransitionTimerLocked()
 		sm.transitionGraceActive = false
+		sm.failClosedSince = time.Time{}
+		sm.graceDeadline = time.Time{}
 		if vpnDropped {
 			sm.state = ipc.StateStandby
 			sm.waitingSince = sm.now()
@@ -1333,6 +1606,11 @@ func (sm *StateMachine) Enable(ctx context.Context) {
 	sm.lastError = ""
 	sm.resetRetryBackoffLocked()
 	sm.cancelTransitionTimerLocked()
+	if sm.pauseTimer != nil {
+		sm.pauseTimer.Stop()
+		sm.pauseTimer = nil
+	}
+	sm.pausedUntil = time.Time{}
 	sm.mu.Unlock()
 	sm.ResetEPERMBackoff()
 	sm.reconcileLocked(ctx)
@@ -1350,10 +1628,16 @@ func (sm *StateMachine) Disable(ctx context.Context) {
 	sm.enabled = false
 	sm.state = ipc.StateStandby
 	sm.waitingSince = time.Time{}
+	sm.failClosedSince = time.Time{}
+	sm.graceDeadline = time.Time{}
 	sm.lastError = ""
 	sm.transitionGraceActive = false
 	sm.resetRetryBackoffLocked()
 	sm.cancelTransitionTimerLocked()
+	if sm.pauseTimer != nil {
+		sm.pauseTimer.Stop()
+		sm.pauseTimer = nil
+	}
 	cb := sm.onTransitionChange
 	snap := sm.snap
 	sm.mu.Unlock()
@@ -1384,6 +1668,7 @@ func (sm *StateMachine) OnPowerEvent(ctx context.Context, ev darwin.PowerEvent) 
 	case darwin.PowerWillSleep:
 		sm.mu.Lock()
 		sm.quiesced = true
+		sm.cancelTransitionTimerLocked()
 		if sm.enabled {
 			sm.state = ipc.StateQuiesced
 		}
@@ -1398,16 +1683,34 @@ func (sm *StateMachine) OnPowerEvent(ctx context.Context, ev darwin.PowerEvent) 
 		sm.signalModeChange()
 		sm.notifyStatusChange()
 		if sm.logs != nil {
-			sm.logs.Info("power", "system sleeping -> quiesced")
+			sm.logs.Info("power", "system sleeping -> quiesced (grace frozen)")
 		}
 	case darwin.PowerDidWake:
 		sm.mu.Lock()
 		sm.quiesced = false
 		sm.waitingSince = sm.now()
+		sm.cancelTransitionTimerLocked()
 		sm.mu.Unlock()
 		sm.ResetEPERMBackoff()
+		// Wait briefly for en0 gateway to come back up (max 15s) before starting a fresh Grace + DNS flush.
+		deadline := sm.now().Add(wakeWaitPhysicalMax)
+		for sm.now().Before(deadline) {
+			s := sm.discoverOpts(sm.utunName, false, false, DiscoverOptions{SkipProxyScan: true, SkipPIDScan: true})
+			if s.PhysicalIF != "" && s.PhysicalGateway.IsValid() {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				sm.reconcileMu.Unlock()
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		if sm.flushDNSFn != nil {
+			sm.flushDNSFn()
+		}
 		if sm.logs != nil {
-			sm.logs.Info("power", "system woke -> reconciling")
+			sm.logs.Info("power", "system woke -> reconciling with fresh DNS flush")
 		}
 		sm.reconcileLocked(ctx)
 		sm.reconcileMu.Unlock()
@@ -1618,9 +1921,12 @@ func (sm *StateMachine) applyReconcileLocked(ctx context.Context, pfActive, amnA
 	sm.pfInstalled = pfInstalled
 	sm.state = ipc.StateArmed
 	sm.waitingSince = time.Time{}
+	sm.failClosedSince = time.Time{}
+	sm.graceDeadline = time.Time{}
 	sm.lastError = ""
 	sm.resetRetryBackoffLocked()
 	sm.mu.Unlock()
+	sm.ClearVPNBlockAlert()
 
 	// On Standby -> Armed (not fast VPN->VPN switch within grace window), flush system DNS cache.
 	if prevState == ipc.StateStandby && !wasGrace && sm.flushDNSFn != nil {

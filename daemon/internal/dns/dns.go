@@ -1576,12 +1576,18 @@ type Server struct {
 	logs     *logbuf.Buffer
 
 	hasPhysicalIPv6 atomic.Bool
+	restrictedState atomic.Bool // true during Grace / FailClosed (adaptive Fake-IP TTL = 1s)
 
-	mu        sync.Mutex
-	forwardFn ForwardFunc
-	udpConn   net.PacketConn
-	tcpLn     net.Listener
-	wg        sync.WaitGroup
+	mu               sync.Mutex
+	forwardFn        ForwardFunc
+	vpnBypassDomains map[string]struct{}
+	learnedVPNBypass *LearnedVPNBypassSet
+	lastDNSFlush     time.Time
+	flushDNSFn       func()
+	nowFn            func() time.Time
+	udpConn          net.PacketConn
+	tcpLn            net.Listener
+	wg               sync.WaitGroup
 }
 
 func NewServer(pol *policy.Engine, pool *FakeIPPool, upstream UpstreamResolver, logs *logbuf.Buffer) *Server {
@@ -1589,10 +1595,11 @@ func NewServer(pol *policy.Engine, pool *FakeIPPool, upstream UpstreamResolver, 
 		pr.SetPolicy(pol)
 	}
 	return &Server{
-		policy:   pol,
-		pool:     pool,
-		upstream: upstream,
-		logs:     logs,
+		policy:           pol,
+		pool:             pool,
+		upstream:         upstream,
+		logs:             logs,
+		learnedVPNBypass: NewLearnedVPNBypassSet(learnedVPNBypassMaxEntries, learnedVPNBypassTTL),
 	}
 }
 
@@ -1713,6 +1720,33 @@ func (s *Server) HandleQuery(ctx context.Context, rawQuery []byte) ([]byte, erro
 	}
 
 	qname := strings.TrimSuffix(strings.ToLower(q.Name.String()), ".")
+
+	// Layer 1 (v1.2.1): Any domain in VPNBypassDomainSet U LearnedVPNBypassSet returns
+	// Real IP across ALL states (Armed, Grace, FailClosed), including A, AAAA (if
+	// physical IPv6 exists), and HTTPS/SVCB untouched, with TTL <= 60s.
+	if s.IsVPNBypassDomain(qname) && !policy.IsProtectedLocalHost(qname) {
+		if q.Type == dnsmessage.TypeAAAA && !s.hasPhysicalIPv6.Load() {
+			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
+		}
+		if s.upstream != nil {
+			var resp []byte
+			var rerr error
+			if pr, ok := s.upstream.(*PhysicalDoHResolver); ok {
+				resp, rerr = pr.ResolveVPNBypassRealIP(ctx, rawQuery)
+			} else {
+				resp, rerr = s.upstream.ResolveDirect(ctx, rawQuery)
+				if rerr == nil && len(resp) > 0 {
+					resp = capWireResponseTTL(resp, VPNBypassRealIPMaxTTLSec)
+				}
+			}
+			if rerr == nil && len(resp) > 0 {
+				return resp, nil
+			}
+			return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+		}
+		return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+	}
+
 	act := s.policy.Evaluate(qname, netip.Addr{})
 
 	switch act {
@@ -1735,7 +1769,7 @@ func (s *Server) HandleQuery(ctx context.Context, rawQuery []byte) ([]byte, erro
 			if err != nil {
 				return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
 			}
-			return buildAResponse(hdr, q, fip, fakeIPTTLSec)
+			return buildAResponse(hdr, q, fip, s.FakeIPTTLSec())
 		case dnsmessage.TypeAAAA, TypeHTTPS:
 			// Return NODATA for AAAA and HTTPS (Type 65) so clients use Fake-IPv4 and cannot negotiate ECH or leak AAAA
 			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)

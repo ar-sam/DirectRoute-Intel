@@ -14,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/route"
 )
 
 const DefaultManagedExemptsPath = "/var/run/co.directroute/managed_exempts.json"
@@ -563,6 +565,93 @@ func isCaptureV6(cidr string) bool {
 		}
 	}
 	return false
+}
+
+// DeleteHostRoute deletes a single bogus /32 host route (used by Hook B1).
+func (rm *RouteManager) DeleteHostRoute(ctx context.Context, ip netip.Addr) error {
+	ip = ip.Unmap()
+	if !ip.IsValid() || !ip.Is4() {
+		return nil
+	}
+	return rm.runner.RunRoute(ctx, "-n", "delete", "-host", ip.String())
+}
+
+// ParseAFRouteHostAdd parses a raw AF_ROUTE message and returns the destination IPv4
+// address if it is an RTM_ADD for a /32 host route inside fakePrefix (excluding .0.1 and .0.2).
+func ParseAFRouteHostAdd(msg []byte, fakePrefix netip.Prefix) (netip.Addr, bool) {
+	if len(msg) == 0 || !fakePrefix.IsValid() || !fakePrefix.Addr().Is4() {
+		return netip.Addr{}, false
+	}
+	parsed, err := route.ParseRIB(route.RIBTypeRoute, msg)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	base := fakePrefix.Masked().Addr().As4()
+	gw := netip.AddrFrom4([4]byte{base[0], base[1], base[2], 1})
+	peer := netip.AddrFrom4([4]byte{base[0], base[1], base[2], 2})
+	for _, m := range parsed {
+		rm, ok := m.(*route.RouteMessage)
+		if !ok || rm.Type != syscall.RTM_ADD || len(rm.Addrs) <= syscall.RTAX_DST {
+			continue
+		}
+		dst4, ok := rm.Addrs[syscall.RTAX_DST].(*route.Inet4Addr)
+		if !ok {
+			continue
+		}
+		bits := 32
+		if len(rm.Addrs) > syscall.RTAX_NETMASK {
+			if mask, ok := rm.Addrs[syscall.RTAX_NETMASK].(*route.Inet4Addr); ok {
+				bits = ipv4MaskBits(mask.IP)
+			}
+		}
+		if bits != 32 {
+			continue
+		}
+		ip := netip.AddrFrom4(dst4.IP)
+		if !fakePrefix.Contains(ip) || ip == gw || ip == peer {
+			continue
+		}
+		return ip, true
+	}
+	return netip.Addr{}, false
+}
+
+// IsAFRouteHostOnlyMessage returns true if every parsed route message in msg is a /32 host route.
+// Used by watchLoop to prevent /32 add/del storms from re-triggering the VPN transition FSM.
+func IsAFRouteHostOnlyMessage(msg []byte) bool {
+	if len(msg) == 0 {
+		return false
+	}
+	parsed, err := route.ParseRIB(route.RIBTypeRoute, msg)
+	if err != nil || len(parsed) == 0 {
+		return false
+	}
+	sawRoute := false
+	for _, m := range parsed {
+		rm, ok := m.(*route.RouteMessage)
+		if !ok {
+			continue
+		}
+		sawRoute = true
+		if len(rm.Addrs) <= syscall.RTAX_DST {
+			return false
+		}
+		dst4, ok := rm.Addrs[syscall.RTAX_DST].(*route.Inet4Addr)
+		if !ok {
+			return false
+		}
+		bits := 32
+		if len(rm.Addrs) > syscall.RTAX_NETMASK && rm.Addrs[syscall.RTAX_NETMASK] != nil {
+			if mask, ok := rm.Addrs[syscall.RTAX_NETMASK].(*route.Inet4Addr); ok {
+				bits = ipv4MaskBits(mask.IP)
+			}
+		}
+		_ = dst4
+		if bits != 32 {
+			return false
+		}
+	}
+	return sawRoute
 }
 
 func isCandidateFakePrefix(p netip.Prefix) bool {
