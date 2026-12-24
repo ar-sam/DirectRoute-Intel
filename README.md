@@ -1,6 +1,8 @@
 # DirectRoute 1.3.1 for Intel macOS 12+
 
-[فارسی](README-fa.md) · [Technical Audit (FA)](AUDIT-fa.md) · [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases/latest)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
+[فارسی](README-fa.md) · [Technical Audit (FA)](AUDIT-fa.md) · [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases/latest) · [License](LICENSE)
 
 DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling utility built so selected websites, services, and applications (such as Iranian banking portals, government services, and local platforms) bypass your VPN directly over your physical connection, while all other TCP, UDP, DNS, QUIC, and WebRTC traffic remains protected inside your active VPN.
 
@@ -99,3 +101,9 @@ DirectRoute requires administrator privileges **once during installation** via `
 
 > [!IMPORTANT]
 > **Verification boundary:** Automated shell lint, Go `-p 2 -race` tests across all 9 testable packages (including `EnsureIfScopeRoutesWithIP` same-name `utun` recreate, `logWarnLocked` rollback, `TunnelHealth` single-flight `probeInFlight`, `DeadVPNIP`, packet-tunnel `.appex` classifier, autonomous transport-only VPN endpoint discovery, excluded-app DNS precedence on UDP/53 & TCP/53, `SIGHUP`/PID file safety, concurrent RPC handoff, `Hook B1`/`B2`, edge-triggered FSM, Watchdog/`pause_kill_switch`, `OP_CANCEL`, orthogonal epochs, and Split Direct DNS), Swift `SwiftModelsTests` & `VPNConfigDiscoveryTests`, full `swiftc -typecheck -warnings-as-errors`, `newsyslog -nvrf`, and `DirectRoute-1.3.1.pkg` `CDHash` (`7bbdfb94972715a2e0c18849ce8c7f2d5344d0ee`)/signature/`otool -L`/`plutil`/`newsyslog.d` checks pass in `./tests/run_all.sh`. Full packet-capture (`sudo`/`tcpdump`) tests in `tests/verify_live_leaks.sh` require interactive root execution on the target host alongside active VPN connections.
+
+## License
+
+Copyright 2026 arsam (`ar-sam`).
+
+DirectRoute is licensed under the [Apache License, Version 2.0](LICENSE). Third-party open-source attributions are listed in [NOTICE](NOTICE).

@@ -1,0 +1,28 @@
+DirectRoute for Intel macOS
+Copyright 2026 arsam (ar-sam)
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full license text.
+
+This product includes or links against the following third-party open-source
+software components:
+
+- gVisor (gvisor.dev/gvisor v0.0.0-20250930211224-75fb3ae6e704)
+  License: Apache License, Version 2.0
+  Source: https://github.com/google/gvisor
+
+- golang.org/x/net (v0.44.0)
+  License: BSD 3-Clause License
+  Source: https://cs.opensource.google/go/x/net
+
+- golang.org/x/sys (v0.36.0)
+  License: BSD 3-Clause License
+  Source: https://cs.opensource.google/go/x/sys
+
+- golang.org/x/time (v0.12.0)
+  License: BSD 3-Clause License
+  Source: https://cs.opensource.google/go/x/time
+
+- github.com/google/btree (v1.1.2)
+  License: Apache License, Version 2.0
+  Source: https://github.com/google/btree

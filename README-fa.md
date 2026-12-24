@@ -1,6 +1,8 @@
 # DirectRoute نسخهٔ ۱٫۳٫۱ برای مک اینتل (macOS 12+)
 
-[English](README.md) · [گزارش بررسی فنی](AUDIT-fa.md) · [صفحهٔ انتشار](https://github.com/ar-sam/DirectRoute-Intel/releases/latest)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
+[English](README.md) · [گزارش بررسی فنی](AUDIT-fa.md) · [صفحهٔ انتشار](https://github.com/ar-sam/DirectRoute-Intel/releases/latest) · [مجوز](LICENSE)
 
 DirectRoute یک سامانهٔ بومی تفکیک ترافیک (Split-Tunneling) برای مک اینتل (`x86_64`، macOS 12.0 به بالا) است تا وب‌سایت‌ها، سرویس‌ها و اپلیکیشن‌های انتخابی شما (مانند بانک‌ها، درگاه‌های پرداخت، سامانه‌های دولتی و سایت‌های داخلی) بدون نیاز به قطع VPN، به‌صورت خام از اینترنت اصلی عبور کنند و سایر ترافیک TCP، ‏UDP، ‏DNS، ‏QUIC و WebRTC به‌صورت امن داخل VPN فعال باقی بماند.
 
@@ -69,3 +71,9 @@ sudo ./tests/verify_live_leaks.sh --modes "happ-tun happ-proxy openvpn amnezia"
 
 > [!IMPORTANT]
 > **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint، `go test -p 2 -race` روی هر ۹ پکیج Go شامل تست بازسازی `-ifscope` هم‌نام `utun`، رفع ددلاک `logWarnLocked`، قفل `probeInFlight` در `TunnelHealth`، `DeadVPNIP`، طبقه‌بندی `packet-tunnel` در `.appex`، کشف امن endpointهای VPN، اولویت DNS اپ‌های مستثنی روی UDP/53 و TCP/53، `SIGHUP`/PID file و هم‌زمانی RPC، آزمون‌های Swift `SwiftModelsTests` و `VPNConfigDiscoveryTests`، `swiftc -typecheck -warnings-as-errors`، `newsyslog -nvrf` و تأیید `CDHash` بستهٔ `DirectRoute-1.3.1.pkg` با مقدار `7bbdfb94972715a2e0c18849ce8c7f2d5344d0ee`) در `./tests/run_all.sh` موفق بوده‌اند. آزمون زندهٔ `tcpdump` در `tests/verify_live_leaks.sh` نیازمند اجرای دستی با `sudo` است.
+
+## مجوز (License)
+
+Copyright 2026 arsam (`ar-sam`).
+
+DirectRoute تحت مجوز [Apache License, Version 2.0](LICENSE) منتشر شده است. فهرست کتابخانه‌ها و اجزای متن‌باز شخص ثالث در فایل [NOTICE](NOTICE) درج شده است.
