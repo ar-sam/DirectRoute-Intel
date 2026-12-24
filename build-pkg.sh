@@ -4,7 +4,7 @@ export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 cd "$(/usr/bin/dirname "$0")"
 ROOT="$PWD"
 
-VERSION="1.2.1"
+VERSION="1.3.1"
 PKG_ID="co.directroute.v3.pkg"
 OUT="$ROOT/DirectRoute-$VERSION.pkg"
 
@@ -15,9 +15,10 @@ PAYLOAD="$WORK/payload"
 APP="$PAYLOAD/Applications/DirectRoute.app"
 HELPERS="$PAYLOAD/Library/PrivilegedHelperTools"
 DAEMONS="$PAYLOAD/Library/LaunchDaemons"
+NEWSYSLOGD="$PAYLOAD/etc/newsyslog.d"
 SCRIPTS="$WORK/scripts"
 
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$HELPERS" "$DAEMONS" "$SCRIPTS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$HELPERS" "$DAEMONS" "$NEWSYSLOGD" "$SCRIPTS"
 
 verify_apple_libs_only() {
     local target="$1"
@@ -93,16 +94,19 @@ codesign --verify --deep --strict "$HELPERS/co.directroute.daemon"
 verify_apple_libs_only "$HELPERS/direct-egress"
 verify_apple_libs_only "$HELPERS/co.directroute.daemon"
 
-# LaunchDaemon plist & installer scripts.
+# LaunchDaemon plist, newsyslog config & installer scripts.
 cp "$ROOT/packaging/co.directroute.daemon.plist" "$DAEMONS/co.directroute.daemon.plist"
 chmod 0644 "$DAEMONS/co.directroute.daemon.plist"
 plutil -lint "$DAEMONS/co.directroute.daemon.plist" >/dev/null
+
+cp "$ROOT/packaging/co.directroute.newsyslog.conf" "$NEWSYSLOGD/co.directroute.conf"
+chmod 0644 "$NEWSYSLOGD/co.directroute.conf"
 
 cp "$ROOT/packaging/preinstall" "$SCRIPTS/preinstall"
 cp "$ROOT/packaging/postinstall" "$SCRIPTS/postinstall"
 chmod 0755 "$SCRIPTS/preinstall" "$SCRIPTS/postinstall"
 
-# Package DirectRoute-1.2.1.pkg.
+# Package DirectRoute-1.3.1.pkg.
 pkgbuild --analyze --root "$PAYLOAD" "$WORK/components.plist"
 plutil -replace 0.BundleIsRelocatable -bool NO "$WORK/components.plist"
 plutil -replace 0.BundleOverwriteAction -string upgrade "$WORK/components.plist"

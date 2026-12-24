@@ -31,6 +31,7 @@ struct SwiftModelsTestRunner {
     try testV4SettingsAndDNSMode()
     try testDaemonStatusV120Fields()
     try testV121BypassAndBlockAlert()
+    try testV130ExcludedAppsAndMigration()
     testLocalization()
 
     if failures > 0 {
@@ -220,7 +221,7 @@ struct SwiftModelsTestRunner {
 
     let reencodedData = try JSONEncoder().encode(decoded)
     let rawObj = try JSONSerialization.jsonObject(with: reencodedData) as? [String: Any]
-    checkEqual(rawObj?["schemaVersion"] as? Int, 4, "re-encoded schemaVersion is 4")
+    checkEqual(rawObj?["schemaVersion"] as? Int, 5, "re-encoded schemaVersion is 5")
     checkEqual(rawObj?["strictUnlisted"] as? Bool, true, "re-encoded strictUnlisted preserved")
     checkEqual(rawObj?["launchAtLogin"] as? Bool, false, "re-encoded launchAtLogin preserved")
     checkEqual(rawObj?["autoEnableOnLaunch"] as? Bool, false, "re-encoded autoEnableOnLaunch preserved")
@@ -359,7 +360,7 @@ struct SwiftModelsTestRunner {
     }
     """.data(using: .utf8)!
     let v4Decoded = try JSONDecoder().decode(AppSettings.self, from: v4JSON)
-    checkEqual(v4Decoded.schemaVersion, 4, "v4 schemaVersion preserved")
+    checkEqual(v4Decoded.schemaVersion, 4, "v4 schemaVersion decoded before re-encode")
     checkEqual(v4Decoded.customProxyPort, 10808, "v4 valid customProxyPort preserved")
     checkEqual(v4Decoded.customDoHURL, "https://1.1.1.1/dns-query", "v4 valid customDoHURL preserved")
     checkEqual(v4Decoded.customDoTHost, "cloudflare-dns.com", "v4 customDoTHost preserved")
@@ -448,6 +449,150 @@ struct SwiftModelsTestRunner {
     checkEqual(withAlert.vpnBlockAlert?.domain, "us.v2server.arthemis1994.com", "vpnBlockAlert domain decoded")
     checkEqual(withAlert.vpnBlockAlert?.dstIP, "100.126.0.215", "vpnBlockAlert dstIP decoded")
     checkEqual(withAlert.vpnBlockAlert?.reason, "hook_b1_fakeip_route", "vpnBlockAlert reason decoded")
+  }
+
+  private static func testV130ExcludedAppsAndMigration() throws {
+    // v4 -> v5 migration: existing profiles get empty excludedApps by default
+    let v4JSON = """
+    {
+      "schemaVersion": 4,
+      "profiles": [
+        {
+          "name": "Default",
+          "rules": [
+            { "target": "shaparak.ir", "action": "direct", "kind": "domain" }
+          ]
+        }
+      ]
+    }
+    """.data(using: .utf8)!
+    let v4Migrated = try JSONDecoder().decode(AppSettings.self, from: v4JSON)
+    checkEqual(v4Migrated.profiles[0].excludedApps, [], "v4->v5 defaults excludedApps to empty array")
+    let reencoded = try JSONEncoder().encode(v4Migrated)
+    let raw = try JSONSerialization.jsonObject(with: reencoded) as? [String: Any]
+    checkEqual(raw?["schemaVersion"] as? Int, 5, "v4->v5 re-encodes schemaVersion as 5")
+
+    // ExcludedAppDTO round-trip encoding/decoding
+    let dto = ExcludedAppDTO(
+      id: "app-chrome-1",
+      enabled: true,
+      displayName: "Google Chrome",
+      bundleID: "com.google.Chrome",
+      bundlePath: "/Applications/Google Chrome.app",
+      matchScope: .bundleTree,
+      teamID: "EQHXZ8M8AV",
+      dnsMode: .encrypted,
+      includeSubprocesses: true
+    )
+    let dtoData = try JSONEncoder().encode(dto)
+    let dtoDecoded = try JSONDecoder().decode(ExcludedAppDTO.self, from: dtoData)
+    checkEqual(dtoDecoded, dto, "ExcludedAppDTO round-trip")
+
+    // v5 migration enforces 32-app cap & strips /tmp paths and duplicates
+    var oversizedApps: [ExcludedAppDTO] = [
+      ExcludedAppDTO(
+        id: "bad-tmp",
+        displayName: "TmpApp",
+        bundleID: "com.test.tmp",
+        bundlePath: "/tmp/TmpApp.app"
+      ),
+      ExcludedAppDTO(
+        id: "bad-rel",
+        displayName: "RelApp",
+        bundleID: "com.test.rel",
+        bundlePath: "Applications/RelApp.app"
+      ),
+    ]
+    for i in 0..<40 {
+      oversizedApps.append(
+        ExcludedAppDTO(
+          id: "app-\(i)",
+          displayName: "App \(i)",
+          bundleID: "com.test.app\(i)",
+          bundlePath: "/Applications/App\(i).app"
+        )
+      )
+    }
+    var cappedSettings = AppSettings()
+    cappedSettings.profiles[0].excludedApps = oversizedApps
+    let cappedData = try JSONEncoder().encode(cappedSettings)
+    var cappedRaw = try JSONSerialization.jsonObject(with: cappedData) as! [String: Any]
+    cappedRaw["schemaVersion"] = 4
+    let downgradedData = try JSONSerialization.data(withJSONObject: cappedRaw)
+    let sanitized = try JSONDecoder().decode(AppSettings.self, from: downgradedData)
+    checkEqual(sanitized.profiles[0].excludedApps.count, 32, "v5 migration enforces 32-app cap")
+    check(
+      !sanitized.profiles[0].excludedApps.contains(where: { $0.id == "bad-tmp" }),
+      "v5 migration drops /tmp path"
+    )
+    check(
+      !sanitized.profiles[0].excludedApps.contains(where: { $0.id == "bad-rel" }),
+      "v5 migration drops relative path"
+    )
+
+    // ExcludedAppRuntimeStatus exact Go JSON keys
+    let statusJSON = """
+    {
+      "state": "armed",
+      "daemonVersion": "1.3.0",
+      "excludedAppStatuses": [
+        {
+          "appID": "app-chrome-1",
+          "state": "running",
+          "activePIDs": [101, 202, 303],
+          "directFlows": 14,
+          "mruHits": 98,
+          "mruMisses": 2,
+          "lastError": ""
+        },
+        {
+          "appID": "app-missing",
+          "state": "missing",
+          "activePIDs": [],
+          "directFlows": 0,
+          "mruHits": 0,
+          "mruMisses": 0,
+          "lastError": "bundle not found"
+        }
+      ]
+    }
+    """.data(using: .utf8)!
+    let statusDecoded = try JSONDecoder().decode(DaemonStatus.self, from: statusJSON)
+    checkEqual(statusDecoded.excludedAppStatuses?.count, 2, "excludedAppStatuses decoded")
+    let first = statusDecoded.excludedAppStatuses?[0]
+    checkEqual(first?.appID, "app-chrome-1", "appID decoded")
+    checkEqual(first?.state, .running, "state running decoded")
+    checkEqual(first?.activePIDs, [101, 202, 303], "activePIDs decoded")
+    checkEqual(first?.directFlows, 14, "directFlows decoded")
+    checkEqual(first?.mruHits, 98, "mruHits decoded")
+    checkEqual(first?.mruMisses, 2, "mruMisses decoded")
+    checkEqual(first?.lastError, nil, "empty lastError normalized to nil")
+    let second = statusDecoded.excludedAppStatuses?[1]
+    checkEqual(second?.state, .missing, "state missing decoded")
+    checkEqual(second?.lastError, "bundle not found", "non-empty lastError preserved")
+
+    // AppDiscovery validation rejects /tmp and Safari.app
+    check(AppDiscovery.isForbiddenTempPath("/tmp/Fake.app"), "reject /tmp path")
+    check(AppDiscovery.isForbiddenTempPath("/private/var/tmp/Fake.app"), "reject /private/var/tmp path")
+    check(!AppDiscovery.isForbiddenTempPath("/Applications/Google Chrome.app"), "allow /Applications path")
+    check(
+      AppDiscovery.isSafari(bundleID: "com.apple.Safari", path: "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"),
+      "detect Safari by bundleID"
+    )
+    check(
+      AppDiscovery.isSafari(bundleID: "", path: "/Applications/Safari.app"),
+      "detect Safari by path suffix"
+    )
+    checkEqual(
+      AppDiscovery.canonicalizeAndValidate(path: "/tmp/SomeApp.app"),
+      .failure(.tempDirectory),
+      "canonicalizeAndValidate rejects /tmp"
+    )
+    checkEqual(
+      AppDiscovery.canonicalizeAndValidate(path: "relative/App.app"),
+      .failure(.relativePath),
+      "canonicalizeAndValidate rejects relative path"
+    )
   }
 
   private static func testLocalization() {

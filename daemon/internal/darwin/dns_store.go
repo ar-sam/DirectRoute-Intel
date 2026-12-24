@@ -115,6 +115,55 @@ func GetPrimaryInterface() string {
 	return strings.TrimSpace(C.GoString((*C.char)(unsafe.Pointer(&buf[0]))))
 }
 
+// GetPrimaryService returns State:/Network/Global/IPv4 PrimaryService if present.
+func GetPrimaryService() string {
+	buf := make([]byte, 256)
+	if C.dr_get_primary_service((*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf))) <= 0 {
+		return ""
+	}
+	return strings.TrimSpace(C.GoString((*C.char)(unsafe.Pointer(&buf[0]))))
+}
+
+// GetOpenVPNSetupDNSServers returns DNS servers from Setup:/Network/Service/*/DNS
+// dictionaries annotated by OpenVPN Connect with OpenVPNConnectOrig* keys.
+func GetOpenVPNSetupDNSServers(excludeIPs ...netip.Addr) []netip.Addr {
+	buf := make([]byte, 4096)
+	n := C.dr_dns_get_openvpn_setup_servers((*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	if n <= 0 {
+		return nil
+	}
+	return parseDNSAddressList(C.GoString((*C.char)(unsafe.Pointer(&buf[0]))), excludeIPs...)
+}
+
+// GetGlobalDNSServers returns State:/Network/Global/DNS ServerAddresses and its __CONFIGURATION_ID__.
+func GetGlobalDNSServers(excludeIPs ...netip.Addr) (servers []netip.Addr, configID string) {
+	buf := make([]byte, 4096)
+	cfgBuf := make([]byte, 512)
+	n := C.dr_dns_get_global_servers(
+		(*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)),
+		(*C.char)(unsafe.Pointer(&cfgBuf[0])), C.size_t(len(cfgBuf)),
+	)
+	cfgID := strings.TrimSpace(C.GoString((*C.char)(unsafe.Pointer(&cfgBuf[0]))))
+	if n <= 0 {
+		return nil, cfgID
+	}
+	return parseDNSAddressList(C.GoString((*C.char)(unsafe.Pointer(&buf[0]))), excludeIPs...), cfgID
+}
+
+// GetInterfaceRXBytes returns the kernel if_data.ifi_ibytes counter for ifName.
+func GetInterfaceRXBytes(ifName string) (uint64, bool) {
+	if ifName == "" {
+		return 0, false
+	}
+	cIf := C.CString(ifName)
+	defer C.free(unsafe.Pointer(cIf))
+	var bytes C.uint64_t
+	if C.dr_if_rx_bytes(cIf, &bytes) != 0 {
+		return 0, false
+	}
+	return uint64(bytes), true
+}
+
 // GetServiceIPv4Interfaces returns interface names referenced by active State:/Network/Service/*/IPv4 keys.
 func GetServiceIPv4Interfaces() []string {
 	buf := make([]byte, 4096)

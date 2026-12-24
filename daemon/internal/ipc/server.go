@@ -42,7 +42,7 @@ type UIActivityHandler interface {
 	SetUIActive(ctx context.Context, active bool)
 }
 
-// RuntimeOptions carries optional v1.2.0/v1.2.1 runtime settings passed on enable/apply_rules.
+// RuntimeOptions carries optional v1.2.0/v1.2.1/v1.3.0 runtime settings passed on enable/apply_rules.
 type RuntimeOptions struct {
 	StrictKillSwitch     *bool
 	CustomProxyPort      *int
@@ -50,6 +50,13 @@ type RuntimeOptions struct {
 	CustomDoTHost        *string
 	CustomDoHBootstrapIP *string
 	VPNBypassDomains     []string
+	ExcludedApps         []ExcludedAppDTO
+}
+
+// AppLifecycleHintHandler is optionally implemented by Handler implementations
+// that process per-app launch/exit hints from NSWorkspace (app_lifecycle_hint RPC).
+type AppLifecycleHintHandler interface {
+	HandleAppLifecycleHint(pid int, bundlePath string, launched bool)
 }
 
 // KillSwitchPauseHandler is optionally implemented by Handler implementations
@@ -435,6 +442,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 			CustomDoTHost:        p.CustomDoTHost,
 			CustomDoHBootstrapIP: p.CustomDoHBootstrapIP,
 			VPNBypassDomains:     p.VPNBypassDomains,
+			ExcludedApps:         p.ExcludedApps,
 		}
 		if err := validateRuntimeOptions(opts); err != nil {
 			return errResp(req.ID, "invalid_params", err.Error())
@@ -481,6 +489,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 			CustomDoTHost:        p.CustomDoTHost,
 			CustomDoHBootstrapIP: p.CustomDoHBootstrapIP,
 			VPNBypassDomains:     p.VPNBypassDomains,
+			ExcludedApps:         p.ExcludedApps,
 		}
 		if err := validateRuntimeOptions(opts); err != nil {
 			return errResp(req.ID, "invalid_params", err.Error())
@@ -550,6 +559,18 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 		}
 		s.BroadcastStatus(st)
 		return Response{ID: req.ID, OK: true, Result: st}
+
+	case "app_lifecycle_hint":
+		var p AppLifecycleHintParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return errResp(req.ID, "invalid_params", err.Error())
+			}
+		}
+		if ah, ok := s.handler.(AppLifecycleHintHandler); ok {
+			ah.HandleAppLifecycleHint(p.PID, p.BundlePath, p.Launched)
+		}
+		return Response{ID: req.ID, OK: true, Result: map[string]bool{"ok": true}}
 
 	case "self_uninstall":
 		var p SelfUninstallParams

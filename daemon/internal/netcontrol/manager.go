@@ -84,6 +84,7 @@ type StateMachine struct {
 	strictKillSwitch      bool
 	customProxyPort       int
 	transitionGraceActive bool
+	vpnDegraded           bool
 	transitionGrace       time.Duration
 	graceDeadline         time.Time
 	failClosedSince       time.Time
@@ -92,6 +93,11 @@ type StateMachine struct {
 	retryAttempt          int
 	flushDNSFn            func()
 	transitionTimer       *time.Timer
+	health                *TunnelHealth
+	healthWakeCh          chan struct{}
+	selfHealFn            func(ctx context.Context, snap Snapshot)
+	onFailClosedEntry     func()
+	failClosedCheckCount  int
 
 	watchdogMu    sync.Mutex
 	wdDrops       []time.Time
@@ -163,6 +169,8 @@ func NewStateMachine(routes *RouteManager, pf *PFCoordinator, logs *logbuf.Buffe
 		pidSweepInt:      defaultPIDSweepInterval,
 		transitionGrace:  defaultTransitionGrace,
 		flushDNSFn:       darwin.FlushSystemDNSCache,
+		health:           NewTunnelHealth(),
+		healthWakeCh:     make(chan struct{}, 4),
 	}
 	if pf != nil {
 		pf.SetOnStatusChange(sm.handlePFStatusChange)
@@ -207,6 +215,67 @@ func (sm *StateMachine) SetOnHookB1Trap(fn func(fakeIP netip.Addr) string) {
 	sm.mu.Lock()
 	sm.onHookB1Trap = fn
 	sm.mu.Unlock()
+}
+
+// SetOnFailClosedEntry registers an optional callback run when entering fail-closed/grace
+// (used to refresh autonomous VPN bypass discovery).
+func (sm *StateMachine) SetOnFailClosedEntry(fn func()) {
+	sm.mu.Lock()
+	sm.onFailClosedEntry = fn
+	sm.mu.Unlock()
+}
+
+// VPNDegraded reports whether the active tunnel health probe has marked the tunnel degraded.
+func (sm *StateMachine) VPNDegraded() bool {
+	sm.mu.RLock()
+	v := sm.vpnDegraded
+	sm.mu.RUnlock()
+	return v
+}
+
+// RecordVPNDialError feeds a passive VPN dial/DNS failure into the tunnel health probe.
+func (sm *StateMachine) RecordVPNDialError(err error) {
+	if sm.health == nil {
+		return
+	}
+	if sm.health.RecordPassiveError(err) {
+		select {
+		case sm.healthWakeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// RecordVPNRXSuccess notifies tunnel health that real VPN traffic received data.
+func (sm *StateMachine) RecordVPNRXSuccess() {
+	if sm.health == nil {
+		return
+	}
+	if sm.health.RecordRXSuccess() {
+		sm.clearDegradedAndNotify()
+	}
+}
+
+func (sm *StateMachine) clearDegradedAndNotify() {
+	sm.mu.Lock()
+	was := sm.vpnDegraded
+	sm.vpnDegraded = false
+	grace := sm.transitionGraceActive
+	cb := sm.onTransitionChange
+	snap := sm.snap
+	sm.mu.Unlock()
+	if was {
+		if sm.flushDNSFn != nil {
+			sm.flushDNSFn()
+		}
+		if cb != nil {
+			cb(grace, snap)
+		}
+		if sm.logs != nil {
+			sm.logs.Info("health", "VPN tunnel recovered from degraded state")
+		}
+		sm.notifyStatusChange()
+	}
 }
 
 // ClearVPNBlockAlert clears any active Watchdog alert.
@@ -618,11 +687,11 @@ func (sm *StateMachine) AmnAnchorActive() bool {
 }
 
 // NotifyPIDExit notifies the state machine that a tracked VPN PID exited/exec'd/forked
-// (fed by darwin.ProcWatcher EVFILT_PROC). It bumps policyEpoch immediately and schedules
-// a debounced reconciliation.
+// (fed by darwin.ProcWatcher EVFILT_PROC). Intentionally does NOT bump policyEpoch (avoids
+// wiping all UDP NAT entries on unrelated helper exits) — instead schedules a debounced
+// Discover() check to verify actual interface liveness.
 func (sm *StateMachine) NotifyPIDExit(pid int) {
 	sm.ResetEPERMBackoff()
-	sm.bumpPolicyEpoch("pid_exit")
 	select {
 	case sm.pidExitCh <- pid:
 	default:
@@ -944,10 +1013,16 @@ func (sm *StateMachine) watchLoop(ctx context.Context, stopCh chan struct{}, don
 		tunRecheckC     <-chan time.Time
 		pfSweepTimer    *time.Timer
 		pfSweepC        <-chan time.Time
-		proxyScanTimer  *time.Timer
-		proxyScanC      <-chan time.Time
-		pidSweepTimer   *time.Timer
-		pidSweepC       <-chan time.Time
+		proxyScanTimer   *time.Timer
+		proxyScanC       <-chan time.Time
+		pidSweepTimer    *time.Timer
+		pidSweepC        <-chan time.Time
+		fcRecheckTimer   *time.Timer
+		fcRecheckC       <-chan time.Time
+		deferredRouteTimer *time.Timer
+		deferredRouteC   <-chan time.Time
+		healthTimer      *time.Timer
+		healthC          <-chan time.Time
 
 		lastMode     = modeStandby
 		lastPFSweep  time.Duration
@@ -967,6 +1042,9 @@ func (sm *StateMachine) watchLoop(ctx context.Context, stopCh chan struct{}, don
 		stopTimer(&pfSweepTimer)
 		stopTimer(&proxyScanTimer)
 		stopTimer(&pidSweepTimer)
+		stopTimer(&fcRecheckTimer)
+		stopTimer(&deferredRouteTimer)
+		stopTimer(&healthTimer)
 	}()
 
 	scheduleSettle := func() {
@@ -1051,9 +1129,35 @@ func (sm *StateMachine) watchLoop(ctx context.Context, stopCh chan struct{}, don
 			if pidSweepTimer == nil {
 				pidSweepC = resetTimer(&pidSweepTimer, pidSweepDur)
 			}
+			if healthTimer == nil {
+				healthC = resetTimer(&healthTimer, healthCheckTick)
+			}
 		} else {
 			stopTimer(&pidSweepTimer)
 			pidSweepC = nil
+			stopTimer(&healthTimer)
+			healthC = nil
+		}
+
+		// Fail-closed / Waiting periodic safety re-check (2s -> 5s, zero pfctl fork) so
+		// missed/coalesced AF_ROUTE or SCDynamicStore events never trap the host overnight.
+		sm.mu.RLock()
+		en := sm.enabled
+		quiesced := sm.quiesced
+		graceOn := sm.transitionGraceActive
+		fcCnt := sm.failClosedCheckCount
+		sm.mu.RUnlock()
+		if en && !quiesced && (graceOn || mode == modeWaitingForVPN) {
+			if fcRecheckTimer == nil {
+				d := 2 * time.Second
+				if fcCnt >= 3 {
+					d = 5 * time.Second
+				}
+				fcRecheckC = resetTimer(&fcRecheckTimer, d)
+			}
+		} else {
+			stopTimer(&fcRecheckTimer)
+			fcRecheckC = nil
 		}
 	}
 
@@ -1124,12 +1228,17 @@ func (sm *StateMachine) watchLoop(ctx context.Context, stopCh chan struct{}, don
 			recentlySelf := false
 			if isPIDExit {
 				recentlySelf = false
+			} else if sm.TransitionGraceActive() {
+				// Never suppress AF_ROUTE/SC events while in Grace or FailClosed!
+				recentlySelf = false
 			} else if hasSC && !sm.recentlySelfDNS(1500*time.Millisecond) {
 				// Genuine non-self SCDynamicStore event (e.g. VPN node switch) must not be
 				// masked by a concurrent AF_ROUTE self-mutation echo in the same debounce window.
 				recentlySelf = false
-			} else if isRoute {
-				recentlySelf = sm.routes.RecentlyMutated(500 * time.Millisecond)
+			} else if isRoute && sm.routes.RecentlyMutated(500*time.Millisecond) {
+				// Coalesce instead of dropping so real VPN crashes 100ms after arming are never lost.
+				recentlySelf = true
+				deferredRouteC = resetTimer(&deferredRouteTimer, 600*time.Millisecond)
 			} else if fromSC {
 				recentlySelf = sm.recentlySelfDNS(1500 * time.Millisecond)
 			}
@@ -1137,6 +1246,39 @@ func (sm *StateMachine) watchLoop(ctx context.Context, stopCh chan struct{}, don
 			needSettle, _ := sm.handleTransitionEvent(ctx, fromSC, recentlySelf)
 			if needSettle {
 				scheduleSettle()
+			}
+			syncModeTimers()
+		case <-deferredRouteC:
+			stopTimer(&deferredRouteTimer)
+			deferredRouteC = nil
+			if mode, _, _, _ := sm.pollState(); mode != modeStandby {
+				needSettle, _ := sm.handleTransitionEvent(ctx, false, false)
+				if needSettle {
+					scheduleSettle()
+				}
+			}
+			syncModeTimers()
+		case <-fcRecheckC:
+			stopTimer(&fcRecheckTimer)
+			fcRecheckC = nil
+			sm.mu.Lock()
+			sm.failClosedCheckCount++
+			sm.mu.Unlock()
+			if mode, _, _, _ := sm.pollState(); mode != modeStandby {
+				sm.reconcileLightFailClosed(ctx)
+			}
+			syncModeTimers()
+		case <-healthC:
+			stopTimer(&healthTimer)
+			healthC = nil
+			if mode, _, _, _ := sm.pollState(); mode == modeActiveTUN && settleTimer == nil {
+				go sm.runHealthProbeStep(ctx)
+			}
+			syncModeTimers()
+		case <-sm.healthWakeCh:
+			drainChan(sm.healthWakeCh)
+			if mode, _, _, _ := sm.pollState(); mode == modeActiveTUN && settleTimer == nil {
+				go sm.runHealthProbeStep(ctx)
 			}
 			syncModeTimers()
 		case <-settleC:
@@ -1413,9 +1555,19 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 	snap := sm.discoverOpts(utun, pfActive, amnAnchor, DiscoverOptions{SkipProxyScan: false})
 
 	vpnDropped := snap.ActiveVPN.Kind == ipc.VPNKindNone
-	vpnSwitched := prevKind != ipc.VPNKindNone && (snap.ActiveVPN.Kind != prevKind || !equalStrPtr(prevVPN, snap.ActiveVPN.Interface))
+	// Define a real data-plane VPN switch by egress identity — NOT cosmetic ActiveVPN.Kind flips
+	// on the exact same (Interface, VPNIfIndex, VPNIP, ProxyPort).
+	vpnSwitched := prevKind != ipc.VPNKindNone && !vpnDropped && (
+		!equalStrPtr(prevVPN, snap.ActiveVPN.Interface) ||
+			prevSnap.VPNIfIndex != snap.VPNIfIndex ||
+			prevSnap.VPNIP != snap.VPNIP ||
+			!equalIntPtr(prevSnap.ActiveVPN.ProxyPort, snap.ActiveVPN.ProxyPort))
 
 	if vpnDropped || vpnSwitched {
+		darwin.InvalidateUTUNOwnerCache("")
+		if vpnDropped && sm.health != nil {
+			sm.health.Reset()
+		}
 		// Edge-triggered FSM (v1.2.1):
 		// Enter Grace ONLY on the Armed -> dropped edge (or Armed -> switched edge).
 		// If already in Grace or FailClosed and VPN is still None: ignore completely
@@ -1435,6 +1587,8 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 			sm.mu.Lock()
 			sm.state = ipc.StateReconciling
 			sm.transitionGraceActive = true
+			sm.vpnDegraded = false
+			sm.failClosedCheckCount = 0
 			if sm.failClosedSince.IsZero() {
 				sm.failClosedSince = now
 			}
@@ -1451,6 +1605,7 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 			}
 			sm.graceDeadline = now.Add(grace)
 			cb := sm.onTransitionChange
+			fcCB := sm.onFailClosedEntry
 			sm.cancelTransitionTimerLocked()
 			if vpnDropped {
 				sm.transitionTimer = time.AfterFunc(grace, func() {
@@ -1459,6 +1614,9 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 			}
 			sm.mu.Unlock()
 			sm.RecordUTUNFlap()
+			if fcCB != nil {
+				go fcCB()
+			}
 			if cb != nil {
 				cb(true, snap)
 			}
@@ -1466,7 +1624,8 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 			sm.bumpPolicyEpoch("vpn_transition_grace")
 			sm.notifyStatusChange()
 			if sm.logs != nil {
-				sm.logs.Info("netcontrol", "VPN transition grace active (dropped=%v switched=%v epoch=%d)", vpnDropped, vpnSwitched, myEpoch)
+				sm.logs.Info("netcontrol", "VPN transition grace active (dropped=%v switched=%v prevIf=%v/%d nextIf=%v/%d epoch=%d)",
+					vpnDropped, vpnSwitched, strPtrVal(prevVPN), prevSnap.VPNIfIndex, strPtrVal(snap.ActiveVPN.Interface), snap.VPNIfIndex, myEpoch)
 			}
 			return !vpnDropped, false
 		}
@@ -1632,25 +1791,41 @@ func (sm *StateMachine) Disable(ctx context.Context) {
 	sm.graceDeadline = time.Time{}
 	sm.lastError = ""
 	sm.transitionGraceActive = false
+	sm.vpnDegraded = false
+	sm.failClosedCheckCount = 0
 	sm.resetRetryBackoffLocked()
 	sm.cancelTransitionTimerLocked()
 	if sm.pauseTimer != nil {
 		sm.pauseTimer.Stop()
 		sm.pauseTimer = nil
 	}
+	sm.snap = Snapshot{}
 	cb := sm.onTransitionChange
-	snap := sm.snap
 	sm.mu.Unlock()
 
-	if cb != nil {
-		cb(false, snap)
+	if sm.health != nil {
+		sm.health.Reset()
 	}
-	sm.routes.FlushAll(ctx)
-	sm.pf.Cleanup(ctx)
+	darwin.InvalidateUTUNOwnerCache("")
+
+	// Strict zero-lockout teardown order (bounded < 3.5s total so Swift 5s disarm never times out):
+	// 1. Clear ephemeral DNS + flush mDNSResponder BEFORE stopping dnsSrv (avoids ECONNREFUSED negative cache).
+	// 2. Notify zeroed Snapshot{} so router drops targets & stops dialing.
+	// 3. Flush capture routes, DirectRoute-owned -ifscope routes, and bring utun8 down.
+	// 4. PF cleanup & onDisarm (closes rtr/utunFile & stops dnsSrv).
 	_ = darwin.ClearEphemeralDNS()
 	if sm.flushDNSFn != nil {
 		sm.flushDNSFn()
 	}
+	if cb != nil {
+		cb(false, Snapshot{ActiveVPN: ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}})
+	}
+	fctx, fcancel := context.WithTimeout(ctx, 2*time.Second)
+	sm.routes.FlushAll(fctx)
+	fcancel()
+	pctx, pcancel := context.WithTimeout(ctx, 1*time.Second)
+	sm.pf.Cleanup(pctx)
+	pcancel()
 	if sm.onDisarm != nil {
 		sm.onDisarm()
 	}
@@ -1689,9 +1864,18 @@ func (sm *StateMachine) OnPowerEvent(ctx context.Context, ev darwin.PowerEvent) 
 		sm.mu.Lock()
 		sm.quiesced = false
 		sm.waitingSince = sm.now()
+		sm.failClosedCheckCount = 0
 		sm.cancelTransitionTimerLocked()
+		fcCB := sm.onFailClosedEntry
 		sm.mu.Unlock()
+		if sm.health != nil {
+			sm.health.SetWakeGrace(healthPostWakeGrace)
+		}
+		darwin.InvalidateUTUNOwnerCache("")
 		sm.ResetEPERMBackoff()
+		if fcCB != nil {
+			go fcCB()
+		}
 		// Wait briefly for en0 gateway to come back up (max 15s) before starting a fresh Grace + DNS flush.
 		deadline := sm.now().Add(wakeWaitPhysicalMax)
 		for sm.now().Before(deadline) {
@@ -1861,21 +2045,34 @@ func (sm *StateMachine) applyReconcileLocked(ctx context.Context, pfActive, amnA
 
 	// Cancel any pending grace-window Standby teardown before re-arming.
 	myEpoch := sm.transitionEpoch.Add(1)
-	sm.mu.Lock()
-	wasGrace := sm.transitionGraceActive
-	sm.cancelTransitionTimerLocked()
-	sm.transitionGraceActive = false
-	transCB := sm.onTransitionChange
-	sm.mu.Unlock()
-	if transCB != nil && wasGrace {
-		transCB(false, snap)
-	}
-
 	vpnIF := ""
 	if snap.ActiveVPN.Interface != nil {
 		vpnIF = *snap.ActiveVPN.Interface
 	}
-	if err := sm.routes.EnsureIfScopeRoutes(ctx, snap.PhysicalIF, snap.PhysicalGateway, vpnIF); err != nil {
+	prevVPNIF := ""
+	if prevSnap.ActiveVPN.Interface != nil {
+		prevVPNIF = *prevSnap.ActiveVPN.Interface
+	}
+	tunnelIdentityChanged := prevVPNIF != vpnIF || prevSnap.VPNIfIndex != snap.VPNIfIndex
+
+	sm.mu.Lock()
+	wasGrace := sm.transitionGraceActive
+	wasDegraded := sm.vpnDegraded
+	sm.cancelTransitionTimerLocked()
+	sm.transitionGraceActive = false
+	// Keep vpnDegraded latched across same-tunnel Reconcile() calls so TunnelHealth never split-brains.
+	clearDegraded := tunnelIdentityChanged
+	if clearDegraded {
+		sm.vpnDegraded = false
+	}
+	sm.failClosedCheckCount = 0
+	transCB := sm.onTransitionChange
+	sm.mu.Unlock()
+	if transCB != nil && (wasGrace || (wasDegraded && clearDegraded)) {
+		transCB(false, snap)
+	}
+
+	if err := sm.routes.EnsureIfScopeRoutesWithIP(ctx, snap.PhysicalIF, snap.PhysicalGateway, vpnIF, snap.VPNIP); err != nil {
 		sm.enterRetryingLocked(ctx, err)
 		return
 	}
@@ -1928,8 +2125,12 @@ func (sm *StateMachine) applyReconcileLocked(ctx context.Context, pfActive, amnA
 	sm.mu.Unlock()
 	sm.ClearVPNBlockAlert()
 
-	// On Standby -> Armed (not fast VPN->VPN switch within grace window), flush system DNS cache.
-	if prevState == ipc.StateStandby && !wasGrace && sm.flushDNSFn != nil {
+	if sm.health != nil {
+		sm.health.UpdateTunnel(vpnIF, snap.VPNIfIndex, snap.VPNDNS)
+	}
+
+	// On Standby/Grace/recovered-Degraded -> Armed, flush system DNS cache so Chrome & Antigravity recover promptly.
+	if (prevState != ipc.StateArmed || wasGrace || (wasDegraded && clearDegraded)) && sm.flushDNSFn != nil {
 		sm.flushDNSFn()
 	}
 
@@ -1943,9 +2144,79 @@ func (sm *StateMachine) applyReconcileLocked(ctx context.Context, pfActive, amnA
 		sm.notifyStatusChange()
 	}
 
-	if prevState == ipc.StateArmed && targetsChanged && sm.logs != nil {
-		sm.logs.Info("netcontrol", "refreshed VPN targets (vpnpids=%v vpndns=%v phydns=%v)", snap.VPNPIDs, snap.VPNDNS, snap.PhysicalDNS)
+	if sm.logs != nil {
+		if prevState != ipc.StateArmed || wasGrace || wasDegraded {
+			sm.logs.Info("netcontrol", "armed (prev=%s wasGrace=%v wasDegraded=%v vpn=%s/%s idx=%d ip=%v vpndns=%v phy=%s/%d gw=%v phydns=%v epoch=%d)",
+				prevState, wasGrace, wasDegraded, snap.ActiveVPN.Kind, vpnIF, snap.VPNIfIndex, snap.VPNIP, snap.VPNDNS, snap.PhysicalIF, snap.PhysicalIfIndex, snap.PhysicalGateway, snap.PhysicalDNS, myEpoch)
+		} else if targetsChanged {
+			sm.logs.Info("netcontrol", "refreshed VPN targets (vpn=%s/%s idx=%d ip=%v vpnpids=%v vpndns=%v phydns=%v)",
+				snap.ActiveVPN.Kind, vpnIF, snap.VPNIfIndex, snap.VPNIP, snap.VPNPIDs, snap.VPNDNS, snap.PhysicalDNS)
+		}
 	}
+}
+
+func (sm *StateMachine) reconcileLightFailClosed(ctx context.Context) {
+	sm.reconcileMu.Lock()
+	defer sm.reconcileMu.Unlock()
+	sm.mu.RLock()
+	enabled := sm.enabled
+	quiesced := sm.quiesced
+	utun := sm.utunName
+	pfActive, amnAnchor, pfInstalled := sm.pfActive, sm.amnAnchor, sm.pfInstalled
+	prevState := sm.state
+	prevSnap := sm.snap
+	sm.mu.RUnlock()
+	if !enabled || quiesced {
+		return
+	}
+	snap := sm.discoverOpts(utun, pfActive, amnAnchor, DiscoverOptions{SkipProxyScan: false})
+	if snap.ActiveVPN.Kind != ipc.VPNKindNone && snap.PhysicalIF != "" && snap.PhysicalGateway.IsValid() {
+		pfActive, amnAnchor, pfInstalled = sm.pf.Refresh(ctx)
+		snap.ActiveVPN.KillSwitchActive = pfActive && amnAnchor
+		sm.applyReconcileLocked(ctx, pfActive, amnAnchor, pfInstalled, snap, prevState, prevSnap)
+	}
+}
+
+func (sm *StateMachine) runHealthProbeStep(ctx context.Context) {
+	if sm.health == nil {
+		return
+	}
+	ok, vpnIF, vpnIfIdx, vpnDNS := sm.health.ShouldProbe(sm.now())
+	if !ok {
+		return
+	}
+	alive := sm.health.probeFn(ctx, vpnIfIdx, vpnDNS)
+	action := sm.health.RecordProbeResult(vpnIF, vpnIfIdx, alive)
+	switch action {
+	case HealthActionSelfHeal:
+		if sm.logs != nil {
+			sm.logs.Warn("health", "VPN tunnel %s (idx=%d) failed 3 probes; running self-heal", vpnIF, vpnIfIdx)
+		}
+		darwin.InvalidateUTUNOwnerCache(vpnIF)
+		sm.Reconcile(ctx)
+	case HealthActionMarkDegraded:
+		sm.mu.Lock()
+		sm.vpnDegraded = true
+		cb := sm.onTransitionChange
+		snap := sm.snap
+		sm.mu.Unlock()
+		if cb != nil {
+			cb(true, snap)
+		}
+		if sm.logs != nil {
+			sm.logs.Warn("health", "VPN tunnel %s (idx=%d) remains dead after self-heal -> degraded/fail-closed", vpnIF, vpnIfIdx)
+		}
+		sm.notifyStatusChange()
+	case HealthActionRecovered:
+		sm.clearDegradedAndNotify()
+	}
+}
+
+func strPtrVal(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }
 
 func (sm *StateMachine) Snapshot() (ipc.DaemonState, bool, Snapshot, string, string, string, bool, bool) {

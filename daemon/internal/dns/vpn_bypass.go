@@ -219,8 +219,9 @@ func defaultFlushSystemDNS() {
 
 // VPNBypassDomainSet management on Server:
 
-// SetVPNBypassDomains replaces the user/discovered VPN bypass domain set.
-// Multi-tenant CDN domains are rejected for safety.
+// SetVPNBypassDomains replaces the user/UI-supplied VPN bypass domain set.
+// Multi-tenant CDN domains are rejected for safety. Autonomous daemon-discovered
+// domains are stored separately so UI updates never wipe them.
 func (s *Server) SetVPNBypassDomains(domains []string) {
 	m := make(map[string]struct{}, len(domains))
 	for _, raw := range domains {
@@ -235,6 +236,45 @@ func (s *Server) SetVPNBypassDomains(domains []string) {
 	s.mu.Unlock()
 }
 
+// SetAutonomousVPNBypassEndpoints replaces the daemon-discovered VPN server domains and IPs.
+func (s *Server) SetAutonomousVPNBypassEndpoints(eps DiscoveredVPNEndpoints) {
+	doms := make(map[string]struct{}, len(eps.Domains))
+	for _, raw := range eps.Domains {
+		dom := normalizeDomain(raw)
+		if dom == "" || IsMultiTenantCDNDomain(dom) {
+			continue
+		}
+		doms[dom] = struct{}{}
+	}
+	ips := make(map[netip.Addr]struct{}, len(eps.IPs))
+	for _, ip := range eps.IPs {
+		ip = ip.Unmap()
+		if ip.Is4() && !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsUnspecified() && !IsKnownDoHBootstrapIP(ip) {
+			ips[ip] = struct{}{}
+		}
+	}
+	s.mu.Lock()
+	s.autonomousVPNBypassDomains = doms
+	s.autonomousVPNBypassIPs = ips
+	s.mu.Unlock()
+}
+
+// IsVPNBypassIP reports whether ip matches an autonomously discovered VPN server endpoint IP.
+func (s *Server) IsVPNBypassIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	s.mu.Lock()
+	ips := s.autonomousVPNBypassIPs
+	s.mu.Unlock()
+	if ips == nil {
+		return false
+	}
+	_, ok := ips[ip]
+	return ok
+}
+
 // LearnVPNBypassDomain promotes domain into the bounded LRU LearnedVPNBypassSet.
 // Returns true if accepted (not empty and not on the multi-tenant CDN denylist).
 func (s *Server) LearnVPNBypassDomain(domain string) bool {
@@ -242,8 +282,8 @@ func (s *Server) LearnVPNBypassDomain(domain string) bool {
 	return s.learnedVPNBypass.Add(domain)
 }
 
-// IsVPNBypassDomain returns true if host matches VPNBypassDomainSet or LearnedVPNBypassSet
-// (exact match or subdomain of an explicit bypass domain).
+// IsVPNBypassDomain returns true if host matches VPNBypassDomainSet, autonomousVPNBypassDomains,
+// or LearnedVPNBypassSet (exact match or subdomain of an explicit bypass domain).
 func (s *Server) IsVPNBypassDomain(host string) bool {
 	dom := normalizeDomain(host)
 	if dom == "" {
@@ -251,25 +291,29 @@ func (s *Server) IsVPNBypassDomain(host string) bool {
 	}
 	s.mu.Lock()
 	bypass := s.vpnBypassDomains
+	auto := s.autonomousVPNBypassDomains
 	learned := s.learnedVPNBypass
 	s.mu.Unlock()
 
-	if bypass != nil {
-		if _, ok := bypass[dom]; ok {
+	matchMap := func(m map[string]struct{}) bool {
+		if m == nil {
+			return false
+		}
+		if _, ok := m[dom]; ok {
 			return true
 		}
-		for b := range bypass {
+		for b := range m {
 			if strings.HasSuffix(dom, "."+b) {
 				return true
 			}
 		}
+		return false
 	}
-	if learned != nil {
-		if learned.Contains(dom) {
-			return true
-		}
-		// Check suffix match against learned entries? Only exact host promotion avoids
-		// over-broad bypasses when learning dynamically.
+	if matchMap(bypass) || matchMap(auto) {
+		return true
+	}
+	if learned != nil && learned.Contains(dom) {
+		return true
 	}
 	return false
 }

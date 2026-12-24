@@ -276,6 +276,27 @@ struct PopoverView: View {
         .cornerRadius(7)
       }
 
+      if !store.activeProfile.excludedApps.isEmpty {
+        HStack(spacing: 6) {
+          Image(systemName: "app.badge.checkmark")
+            .font(.system(size: 11))
+            .foregroundColor(.teal)
+          Text(
+            store.t(
+              "\(store.activeProfile.excludedApps.count) اپ استثناشده · \(store.runningExcludedAppCount) در حال اجرا",
+              "\(store.activeProfile.excludedApps.count) excluded apps · \(store.runningExcludedAppCount) running"
+            )
+          )
+          .font(.system(size: 11, weight: .medium))
+          .foregroundColor(.primary)
+          Spacer()
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(Color.teal.opacity(0.09))
+        .cornerRadius(7)
+      }
+
       // Quick + Add Domain
       VStack(alignment: .leading, spacing: 6) {
         HStack(spacing: 6) {

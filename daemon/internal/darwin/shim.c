@@ -4,13 +4,16 @@
 
 #include <arpa/inet.h>
 #include <bsm/libbsm.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <libproc.h>
 #include <net/if.h>
 #include <net/if_utun.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,9 +22,11 @@
 #include <sys/kern_control.h>
 #include <sys/proc_info.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sys_domain.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <limits.h>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOMessage.h>
@@ -829,6 +834,368 @@ int32_t dr_pid_owns_socket(int32_t pid, uint64_t start_tvsec,
   return matched;
 }
 
+int32_t dr_match_socket_batch(const dr_pid_candidate_t *cands,
+                              int32_t cand_count, uint8_t family,
+                              uint8_t proto, uint16_t lport,
+                              const uint8_t *raddr, uint16_t rport,
+                              int32_t *out_matched_idx) {
+  if (out_matched_idx == NULL || cand_count < 0) {
+    return -1;
+  }
+  *out_matched_idx = -1;
+  if (cand_count == 0) {
+    return 0;
+  }
+  if (cands == NULL) {
+    return -1;
+  }
+  if (family != AF_INET && family != AF_INET6) {
+    return -1;
+  }
+  if (proto != IPPROTO_TCP && proto != IPPROTO_UDP &&
+      proto != IPPROTO_ICMP && proto != IPPROTO_ICMPV6) {
+    return -1;
+  }
+
+  bool is_icmp = (proto == IPPROTO_ICMP || proto == IPPROTO_ICMPV6);
+  bool has_raddr = false;
+  bool req_is_v4 = false;
+  uint8_t req_v4[4] = {0, 0, 0, 0};
+  uint8_t req_v6[16];
+  memset(req_v6, 0, sizeof(req_v6));
+
+  if (raddr != NULL && (is_icmp || rport != 0)) {
+    if (family == AF_INET) {
+      memcpy(req_v4, raddr, 4);
+      if (!dr_is_all_zero(req_v4, 4)) {
+        has_raddr = true;
+        req_is_v4 = true;
+      }
+    } else {
+      memcpy(req_v6, raddr, 16);
+      if (dr_is_v4_mapped_v6(req_v6)) {
+        memcpy(req_v4, req_v6 + 12, 4);
+        if (!dr_is_all_zero(req_v4, 4)) {
+          has_raddr = true;
+          req_is_v4 = true;
+        }
+      } else if (!dr_is_all_zero(req_v6, 16)) {
+        has_raddr = true;
+      }
+    }
+  }
+
+  bool allow_udp_unconn =
+      (proto == IPPROTO_UDP && lport != 5353 && lport != 1900);
+  int32_t unconn_match_idx = -1;
+
+  int fd_cap = 256;
+  struct proc_fdinfo *fds =
+      (struct proc_fdinfo *)malloc((size_t)fd_cap * sizeof(struct proc_fdinfo));
+  if (fds == NULL) {
+    return -1;
+  }
+
+  for (int32_t i = 0; i < cand_count; i++) {
+    int32_t pid = cands[i].pid;
+    uint64_t start_tvsec = cands[i].start_tvsec;
+    uint64_t start_tvusec = cands[i].start_tvusec;
+    if (pid <= 0 || (start_tvsec == 0 && start_tvusec == 0)) {
+      continue;
+    }
+
+    struct proc_bsdinfo binfo;
+    memset(&binfo, 0, sizeof(binfo));
+    int bret = proc_pidinfo((pid_t)pid, PROC_PIDTBSDINFO, 0, &binfo,
+                            (int)sizeof(binfo));
+    if (bret != (int)sizeof(binfo)) {
+      continue;
+    }
+    if ((uint64_t)binfo.pbi_start_tvsec != start_tvsec ||
+        (uint64_t)binfo.pbi_start_tvusec != start_tvusec) {
+      continue;
+    }
+
+    int fd_bytes = proc_pidinfo((pid_t)pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (fd_bytes <= 0) {
+      continue;
+    }
+    int need_cap = fd_bytes / (int)sizeof(struct proc_fdinfo) + 16;
+    if (need_cap > 16384) {
+      need_cap = 16384;
+    }
+    if (need_cap > fd_cap) {
+      struct proc_fdinfo *nfds = (struct proc_fdinfo *)realloc(
+          fds, (size_t)need_cap * sizeof(struct proc_fdinfo));
+      if (nfds == NULL) {
+        continue;
+      }
+      fds = nfds;
+      fd_cap = need_cap;
+    }
+    int got_bytes = proc_pidinfo((pid_t)pid, PROC_PIDLISTFDS, 0, fds,
+                                 fd_cap * (int)sizeof(struct proc_fdinfo));
+    if (got_bytes <= 0) {
+      continue;
+    }
+    int nfds = got_bytes / (int)sizeof(struct proc_fdinfo);
+
+    for (int j = 0; j < nfds; j++) {
+      if (fds[j].proc_fdtype != PROX_FDTYPE_SOCKET) {
+        continue;
+      }
+      struct socket_fdinfo si;
+      memset(&si, 0, sizeof(si));
+      int sret = proc_pidfdinfo((pid_t)pid, fds[j].proc_fd,
+                                PROC_PIDFDSOCKETINFO, &si, (int)sizeof(si));
+      if (sret != (int)sizeof(si)) {
+        continue;
+      }
+      if (si.psi.soi_kind != SOCKINFO_TCP && si.psi.soi_kind != SOCKINFO_IN) {
+        continue;
+      }
+
+      const struct in_sockinfo *ini = NULL;
+      uint8_t sproto = 0;
+      if (si.psi.soi_kind == SOCKINFO_TCP) {
+        if (proto != IPPROTO_TCP) {
+          continue;
+        }
+        if (si.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN) {
+          continue;
+        }
+        ini = &si.psi.soi_proto.pri_tcp.tcpsi_ini;
+        sproto = IPPROTO_TCP;
+      } else {
+        ini = &si.psi.soi_proto.pri_in;
+        sproto = (uint8_t)si.psi.soi_protocol;
+        if (is_icmp) {
+          if (sproto != IPPROTO_ICMP && sproto != IPPROTO_ICMPV6) {
+            continue;
+          }
+          if (proto == IPPROTO_ICMP && sproto != IPPROTO_ICMP &&
+              !(family == AF_INET6 && sproto == IPPROTO_ICMPV6)) {
+            continue;
+          }
+          if (proto == IPPROTO_ICMPV6 && sproto != IPPROTO_ICMPV6) {
+            continue;
+          }
+        } else if (sproto != proto) {
+          continue;
+        }
+      }
+
+      uint16_t sock_lport = ntohs((uint16_t)ini->insi_lport);
+      if (is_icmp) {
+        if (lport != 0 && sock_lport != 0 && sock_lport != lport) {
+          continue;
+        }
+        free(fds);
+        *out_matched_idx = i;
+        return 1;
+      }
+
+      if (sock_lport != lport) {
+        continue;
+      }
+
+      if (!has_raddr) {
+        free(fds);
+        *out_matched_idx = i;
+        return 1;
+      }
+
+      uint16_t sock_fport = ntohs((uint16_t)ini->insi_fport);
+      bool sock_is_v4 = false;
+      bool sock_unspec = false;
+      uint8_t sock_v4[4] = {0, 0, 0, 0};
+      uint8_t sock_v6[16];
+      memset(sock_v6, 0, sizeof(sock_v6));
+
+      if (ini->insi_vflag & INI_IPV4) {
+        memcpy(sock_v4, &ini->insi_faddr.ina_46.i46a_addr4, 4);
+        sock_is_v4 = true;
+        sock_unspec = dr_is_all_zero(sock_v4, 4);
+      } else if (ini->insi_vflag & INI_IPV6) {
+        memcpy(sock_v6, &ini->insi_faddr.ina_6, 16);
+        if (dr_is_v4_mapped_v6(sock_v6)) {
+          memcpy(sock_v4, sock_v6 + 12, 4);
+          sock_is_v4 = true;
+          sock_unspec = dr_is_all_zero(sock_v4, 4);
+        } else {
+          sock_unspec = dr_is_all_zero(sock_v6, 16);
+        }
+      } else {
+        continue;
+      }
+
+      if (proto == IPPROTO_UDP && sock_fport == 0 && sock_unspec) {
+        if (allow_udp_unconn && unconn_match_idx < 0) {
+          unconn_match_idx = i;
+        }
+        continue;
+      }
+
+      if (sock_fport != rport) {
+        continue;
+      }
+      if (sock_unspec) {
+        free(fds);
+        *out_matched_idx = i;
+        return 1;
+      }
+      if (req_is_v4 && sock_is_v4 && memcmp(req_v4, sock_v4, 4) == 0) {
+        free(fds);
+        *out_matched_idx = i;
+        return 1;
+      }
+      if (!req_is_v4 && !sock_is_v4 && memcmp(req_v6, sock_v6, 16) == 0) {
+        free(fds);
+        *out_matched_idx = i;
+        return 1;
+      }
+    }
+  }
+
+  free(fds);
+  if (unconn_match_idx >= 0) {
+    *out_matched_idx = unconn_match_idx;
+    return 1;
+  }
+  return 0;
+}
+
+int32_t dr_list_all_pids(int32_t *out_pids, int32_t max_out,
+                         int32_t *out_count) {
+  if (out_pids == NULL || max_out <= 0 || out_count == NULL) {
+    return -1;
+  }
+  *out_count = 0;
+  int ret = proc_listallpids(out_pids, max_out * (int)sizeof(pid_t));
+  if (ret <= 0) {
+    return -1;
+  }
+  if (ret > max_out) {
+    ret = max_out;
+  }
+  *out_count = ret;
+  return 0;
+}
+
+int32_t dr_get_pid_path(int32_t pid, char *out_buf, size_t out_len) {
+  if (pid <= 0 || out_buf == NULL || out_len == 0) {
+    return -1;
+  }
+  out_buf[0] = '\0';
+  char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
+  memset(pathbuf, 0, sizeof(pathbuf));
+  int ret = proc_pidpath((pid_t)pid, pathbuf, sizeof(pathbuf));
+  if (ret <= 0) {
+    return -1;
+  }
+  strlcpy(out_buf, pathbuf, out_len);
+  return 0;
+}
+
+int32_t dr_has_socket_fd(int32_t pid) {
+  if (pid <= 0) {
+    return 0;
+  }
+  int fd_bytes = proc_pidinfo((pid_t)pid, PROC_PIDLISTFDS, 0, NULL, 0);
+  if (fd_bytes <= 0) {
+    return 0;
+  }
+  int fd_cap = fd_bytes / (int)sizeof(struct proc_fdinfo) + 16;
+  if (fd_cap < 16) {
+    fd_cap = 16;
+  }
+  if (fd_cap > 4096) {
+    fd_cap = 4096;
+  }
+  struct proc_fdinfo *fds =
+      (struct proc_fdinfo *)malloc((size_t)fd_cap * sizeof(struct proc_fdinfo));
+  if (fds == NULL) {
+    return 0;
+  }
+  int got_bytes = proc_pidinfo((pid_t)pid, PROC_PIDLISTFDS, 0, fds,
+                               fd_cap * (int)sizeof(struct proc_fdinfo));
+  int32_t found = 0;
+  if (got_bytes > 0) {
+    int nfds = got_bytes / (int)sizeof(struct proc_fdinfo);
+    for (int i = 0; i < nfds; i++) {
+      if (fds[i].proc_fdtype == PROX_FDTYPE_SOCKET) {
+        found = 1;
+        break;
+      }
+    }
+  }
+  free(fds);
+  return found;
+}
+
+int32_t dr_realpath_nofollow(const char *path, char *out, size_t out_len) {
+  if (path == NULL || path[0] == '\0' || path[0] != '/' || out == NULL ||
+      out_len == 0) {
+    return DR_PATH_ERR_INVALID;
+  }
+  out[0] = '\0';
+
+  struct stat lst;
+  if (lstat(path, &lst) != 0) {
+    if (errno == ENOENT || errno == ENOTDIR) {
+      return DR_PATH_ERR_MISSING;
+    }
+    if (errno == ELOOP) {
+      return DR_PATH_ERR_SYMLINK;
+    }
+    return DR_PATH_ERR_RESOLVE;
+  }
+  if (S_ISLNK(lst.st_mode)) {
+    return DR_PATH_ERR_SYMLINK;
+  }
+  if (!S_ISREG(lst.st_mode) && !S_ISDIR(lst.st_mode)) {
+    return DR_PATH_ERR_INVALID;
+  }
+
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno == ELOOP) {
+      return DR_PATH_ERR_SYMLINK;
+    }
+    if (errno == ENOENT || errno == ENOTDIR) {
+      return DR_PATH_ERR_MISSING;
+    }
+    return DR_PATH_ERR_RESOLVE;
+  }
+
+  struct stat fst;
+  int sret = fstat(fd, &fst);
+  if (sret != 0) {
+    close(fd);
+    return DR_PATH_ERR_RESOLVE;
+  }
+  if (!S_ISREG(fst.st_mode) && !S_ISDIR(fst.st_mode)) {
+    close(fd);
+    return DR_PATH_ERR_INVALID;
+  }
+  if ((fst.st_mode & S_IWOTH) != 0) {
+    close(fd);
+    return DR_PATH_ERR_WRITABLE;
+  }
+
+  char resolved[PATH_MAX];
+  if (fcntl(fd, F_GETPATH, resolved) != 0) {
+    close(fd);
+    return DR_PATH_ERR_RESOLVE;
+  }
+  close(fd);
+  if (strlen(resolved) + 1 > out_len) {
+    return DR_PATH_ERR_RESOLVE;
+  }
+  strlcpy(out, resolved, out_len);
+  return DR_PATH_OK;
+}
+
 /* --- Ephemeral SCDynamicStore DNS --- */
 
 static pthread_mutex_t g_dns_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1235,6 +1602,371 @@ int32_t dr_get_primary_interface(char *out_buf, size_t out_len) {
   }
   CFRelease(store);
   return ok;
+}
+
+int32_t dr_get_primary_service(char *out_buf, size_t out_len) {
+  if (out_buf == NULL || out_len == 0) {
+    return -1;
+  }
+  out_buf[0] = '\0';
+  SCDynamicStoreRef store = SCDynamicStoreCreate(
+      kCFAllocatorDefault, CFSTR("co.directroute.primarysvc"), NULL, NULL);
+  if (store == NULL) {
+    return -1;
+  }
+  CFPropertyListRef val =
+      SCDynamicStoreCopyValue(store, CFSTR("State:/Network/Global/IPv4"));
+  int32_t ok = 0;
+  if (val != NULL && CFGetTypeID(val) == CFDictionaryGetTypeID()) {
+    CFStringRef svcStr = (CFStringRef)CFDictionaryGetValue(
+        (CFDictionaryRef)val, kSCDynamicStorePropNetPrimaryService);
+    if (svcStr != NULL && CFGetTypeID(svcStr) == CFStringGetTypeID()) {
+      if (CFStringGetCString(svcStr, out_buf, (CFIndex)out_len,
+                             kCFStringEncodingUTF8) &&
+          out_buf[0] != '\0') {
+        ok = 1;
+      }
+    }
+  }
+  if (val != NULL) {
+    CFRelease(val);
+  }
+  CFRelease(store);
+  return ok;
+}
+
+static bool dict_has_openvpn_orig_key(CFDictionaryRef dict) {
+  if (dict == NULL || CFGetTypeID(dict) != CFDictionaryGetTypeID()) {
+    return false;
+  }
+  CFIndex n = CFDictionaryGetCount(dict);
+  if (n <= 0 || n > 64) {
+    return false;
+  }
+  const void *keys[64];
+  CFDictionaryGetKeysAndValues(dict, keys, NULL);
+  for (CFIndex i = 0; i < n; i++) {
+    CFStringRef k = (CFStringRef)keys[i];
+    if (k == NULL || CFGetTypeID(k) != CFStringGetTypeID()) {
+      continue;
+    }
+    if (CFStringHasPrefix(k, CFSTR("OpenVPNConnectOrig"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+int32_t dr_dns_get_openvpn_setup_servers(char *out_buf, size_t out_len) {
+  if (out_buf == NULL || out_len == 0) {
+    return -1;
+  }
+  out_buf[0] = '\0';
+  SCDynamicStoreRef store = SCDynamicStoreCreate(
+      kCFAllocatorDefault, CFSTR("co.directroute.ovpndns"), NULL, NULL);
+  if (store == NULL) {
+    return -1;
+  }
+  CFArrayRef keys = SCDynamicStoreCopyKeyList(
+      store, CFSTR("Setup:/Network/Service/[^/]+/DNS"));
+  if (keys == NULL) {
+    CFRelease(store);
+    return 0;
+  }
+  int32_t count = 0;
+  size_t used = 0;
+  CFIndex nkeys = CFArrayGetCount(keys);
+  for (CFIndex i = 0; i < nkeys; i++) {
+    CFStringRef dnsKey = (CFStringRef)CFArrayGetValueAtIndex(keys, i);
+    if (dnsKey == NULL || CFGetTypeID(dnsKey) != CFStringGetTypeID()) {
+      continue;
+    }
+    CFPropertyListRef dnsVal = SCDynamicStoreCopyValue(store, dnsKey);
+    if (dnsVal == NULL) {
+      continue;
+    }
+    if (CFGetTypeID(dnsVal) == CFDictionaryGetTypeID() &&
+        dict_has_openvpn_orig_key((CFDictionaryRef)dnsVal)) {
+      append_dns_addrs_from_dict((CFDictionaryRef)dnsVal, out_buf, out_len,
+                                 &used, &count);
+    }
+    CFRelease(dnsVal);
+  }
+  CFRelease(keys);
+  CFRelease(store);
+  return count;
+}
+
+int32_t dr_dns_get_global_servers(char *out_buf, size_t out_len,
+                                  char *out_cfg_id, size_t out_cfg_len) {
+  if (out_buf == NULL || out_len == 0) {
+    return -1;
+  }
+  out_buf[0] = '\0';
+  if (out_cfg_id != NULL && out_cfg_len > 0) {
+    out_cfg_id[0] = '\0';
+  }
+  SCDynamicStoreRef store = SCDynamicStoreCreate(
+      kCFAllocatorDefault, CFSTR("co.directroute.globaldns"), NULL, NULL);
+  if (store == NULL) {
+    return -1;
+  }
+  CFPropertyListRef val =
+      SCDynamicStoreCopyValue(store, CFSTR("State:/Network/Global/DNS"));
+  int32_t count = 0;
+  size_t used = 0;
+  if (val != NULL && CFGetTypeID(val) == CFDictionaryGetTypeID()) {
+    CFDictionaryRef d = (CFDictionaryRef)val;
+    if (out_cfg_id != NULL && out_cfg_len > 0) {
+      CFStringRef cfg =
+          (CFStringRef)CFDictionaryGetValue(d, CFSTR("__CONFIGURATION_ID__"));
+      if (cfg != NULL && CFGetTypeID(cfg) == CFStringGetTypeID()) {
+        (void)CFStringGetCString(cfg, out_cfg_id, (CFIndex)out_cfg_len,
+                                 kCFStringEncodingUTF8);
+      }
+    }
+    append_dns_addrs_from_dict(d, out_buf, out_len, &used, &count);
+  }
+  if (val != NULL) {
+    CFRelease(val);
+  }
+  CFRelease(store);
+  return count;
+}
+
+int32_t dr_if_rx_bytes(const char *ifname, uint64_t *out_bytes) {
+  if (ifname == NULL || ifname[0] == '\0' || out_bytes == NULL) {
+    return -1;
+  }
+  *out_bytes = 0;
+  struct ifaddrs *ifap = NULL;
+  if (getifaddrs(&ifap) != 0 || ifap == NULL) {
+    return -1;
+  }
+  int32_t found = -1;
+  for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+    if (ifa->ifa_name == NULL || ifa->ifa_addr == NULL) {
+      continue;
+    }
+    if (ifa->ifa_addr->sa_family != AF_LINK) {
+      continue;
+    }
+    if (strcmp(ifa->ifa_name, ifname) == 0 && ifa->ifa_data != NULL) {
+      const struct if_data *ifd = (const struct if_data *)ifa->ifa_data;
+      *out_bytes = (uint64_t)ifd->ifi_ibytes;
+      found = 0;
+      break;
+    }
+  }
+  freeifaddrs(ifap);
+  return found;
+}
+
+int32_t dr_get_console_user_home(uid_t *out_uid, char *out_home,
+                                 size_t out_len) {
+  if (out_uid == NULL || out_home == NULL || out_len == 0) {
+    return -1;
+  }
+  *out_uid = 0;
+  out_home[0] = '\0';
+  uid_t uid = 0;
+  if (dr_get_console_uid(&uid) != 1 || uid == 0) {
+    return 0;
+  }
+  struct passwd pw;
+  struct passwd *result = NULL;
+  char pwbuf[4096];
+  if (getpwuid_r(uid, &pw, pwbuf, sizeof(pwbuf), &result) != 0 ||
+      result == NULL || pw.pw_dir == NULL) {
+    return -1;
+  }
+  if (strncmp(pw.pw_dir, "/Users/", 7) != 0 ||
+      strstr(pw.pw_dir, "..") != NULL) {
+    return -1;
+  }
+  struct stat st;
+  if (lstat(pw.pw_dir, &st) != 0) {
+    return -1;
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != uid || (st.st_mode & S_IWOTH) != 0) {
+    return -1;
+  }
+  if (strlen(pw.pw_dir) + 1 > out_len) {
+    return -1;
+  }
+  strlcpy(out_home, pw.pw_dir, out_len);
+  *out_uid = uid;
+  return 1;
+}
+
+static int dr_open_safe_user_dir_fd(uid_t expected_uid, const char *base_dir,
+                                    const char *rel_dir) {
+  if (expected_uid == 0 || base_dir == NULL || base_dir[0] != '/' ||
+      strncmp(base_dir, "/Users/", 7) != 0) {
+    return -1;
+  }
+  int dir_fd = open(base_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir_fd < 0) {
+    return -1;
+  }
+  struct stat st;
+  if (fstat(dir_fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+      st.st_uid != expected_uid || (st.st_mode & S_IWOTH) != 0) {
+    close(dir_fd);
+    return -1;
+  }
+  if (rel_dir == NULL || rel_dir[0] == '\0') {
+    return dir_fd;
+  }
+  const char *p = rel_dir;
+  while (*p != '\0') {
+    while (*p == '/') {
+      p++;
+    }
+    if (*p == '\0') {
+      break;
+    }
+    const char *slash = strchr(p, '/');
+    size_t len = (slash != NULL) ? (size_t)(slash - p) : strlen(p);
+    if (len == 0 || len >= NAME_MAX) {
+      close(dir_fd);
+      return -1;
+    }
+    if ((len == 1 && p[0] == '.') || (len == 2 && p[0] == '.' && p[1] == '.')) {
+      close(dir_fd);
+      return -1;
+    }
+    char seg[NAME_MAX + 1];
+    memcpy(seg, p, len);
+    seg[len] = '\0';
+
+    int next_fd =
+        openat(dir_fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(dir_fd);
+    if (next_fd < 0) {
+      return -1;
+    }
+    if (fstat(next_fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != expected_uid || (st.st_mode & S_IWOTH) != 0) {
+      close(next_fd);
+      return -1;
+    }
+    dir_fd = next_fd;
+    p = (slash != NULL) ? (slash + 1) : (p + len);
+  }
+  return dir_fd;
+}
+
+int32_t dr_safe_list_user_dir(uid_t expected_uid, const char *base_dir,
+                              const char *rel_dir, char *out_buf,
+                              size_t out_len) {
+  if (out_buf == NULL || out_len == 0) {
+    return -1;
+  }
+  out_buf[0] = '\0';
+  int dir_fd = dr_open_safe_user_dir_fd(expected_uid, base_dir, rel_dir);
+  if (dir_fd < 0) {
+    return -1;
+  }
+  DIR *dp = fdopendir(dir_fd);
+  if (dp == NULL) {
+    close(dir_fd);
+    return -1;
+  }
+  int32_t count = 0;
+  size_t used = 0;
+  struct dirent *de = NULL;
+  while ((de = readdir(dp)) != NULL && count < 64) {
+    const char *name = de->d_name;
+    if (name[0] == '.' || name[0] == '\0') {
+      continue;
+    }
+    if (de->d_type != DT_REG && de->d_type != DT_UNKNOWN) {
+      continue;
+    }
+    if (!append_cstr_line(out_buf, out_len, &used, name)) {
+      break;
+    }
+    count++;
+  }
+  closedir(dp);
+  return count;
+}
+
+int32_t dr_safe_read_user_file(uid_t expected_uid, const char *base_dir,
+                               const char *rel_path, char *out_buf,
+                               size_t max_bytes, size_t *out_len) {
+  if (out_buf == NULL || out_len == NULL || max_bytes == 0 ||
+      rel_path == NULL || rel_path[0] == '\0' || rel_path[0] == '/') {
+    return -1;
+  }
+  *out_len = 0;
+  const char *last_slash = strrchr(rel_path, '/');
+  char dir_part[PATH_MAX];
+  const char *leaf = rel_path;
+  if (last_slash != NULL) {
+    size_t dlen = (size_t)(last_slash - rel_path);
+    if (dlen >= sizeof(dir_part)) {
+      return -1;
+    }
+    memcpy(dir_part, rel_path, dlen);
+    dir_part[dlen] = '\0';
+    leaf = last_slash + 1;
+  } else {
+    dir_part[0] = '\0';
+  }
+  if (leaf[0] == '\0' || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+    return -1;
+  }
+
+  int dir_fd = dr_open_safe_user_dir_fd(expected_uid, base_dir, dir_part);
+  if (dir_fd < 0) {
+    return -1;
+  }
+  int fd =
+      openat(dir_fd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  close(dir_fd);
+  if (fd < 0) {
+    return -1;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    close(fd);
+    return -1;
+  }
+  if (!S_ISREG(st.st_mode) || st.st_uid != expected_uid ||
+      (st.st_mode & S_IWOTH) != 0 || st.st_nlink != 1 || st.st_size <= 0 ||
+      (size_t)st.st_size > max_bytes) {
+    close(fd);
+    return -1;
+  }
+
+  size_t total = 0;
+  while (total < max_bytes) {
+    ssize_t n = read(fd, out_buf + total, max_bytes - total);
+    if (n > 0) {
+      total += (size_t)n;
+    } else if (n == 0) {
+      break;
+    } else if (errno == EINTR) {
+      continue;
+    } else {
+      close(fd);
+      return -1;
+    }
+  }
+  /* Reject if file grew past max_bytes while reading */
+  if (total == max_bytes) {
+    char extra;
+    ssize_t n = read(fd, &extra, 1);
+    if (n > 0) {
+      close(fd);
+      return -1;
+    }
+  }
+  close(fd);
+  *out_len = total;
+  return 0;
 }
 
 int32_t dr_get_service_ipv4_ifaces(char *out_buf, size_t out_len) {

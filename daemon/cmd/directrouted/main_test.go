@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"syscall"
 	"testing"
 
 	"co.directroute/daemon/internal/darwin"
+	"co.directroute/daemon/internal/ipc"
 	"co.directroute/daemon/internal/policy"
 )
 
@@ -25,12 +29,14 @@ func TestDaemonAppHotReloadAndSelfUninstall(t *testing.T) {
 	plist := filepath.Join(tmp, "co.directroute.daemon.plist")
 	bin := filepath.Join(tmp, "co.directroute.daemon")
 	eg := filepath.Join(tmp, "direct-egress")
+	nsConf := filepath.Join(tmp, "co.directroute.conf")
 	appDir := filepath.Join(tmp, "DirectRoute.app")
 	supDir := filepath.Join(tmp, "DirectRoute3")
 
 	_ = os.WriteFile(plist, []byte("plist"), 0o644)
 	_ = os.WriteFile(bin, []byte("bin"), 0o755)
 	_ = os.WriteFile(eg, []byte("eg"), 0o755)
+	_ = os.WriteFile(nsConf, []byte("newsyslog"), 0o644)
 	_ = os.MkdirAll(appDir, 0o755)
 	_ = os.MkdirAll(supDir, 0o755)
 
@@ -38,6 +44,7 @@ func TestDaemonAppHotReloadAndSelfUninstall(t *testing.T) {
 		LaunchDaemonPlist: plist,
 		DaemonBinary:      bin,
 		EgressBinary:      eg,
+		NewsyslogConf:     nsConf,
 		AppBundle:         appDir,
 		SystemSupportDir:  supDir,
 	})
@@ -64,7 +71,7 @@ func TestDaemonAppHotReloadAndSelfUninstall(t *testing.T) {
 	if err != nil || !res.Uninstalled {
 		t.Fatalf("SelfUninstall failed: res=%+v err=%v", res, err)
 	}
-	for _, p := range []string{plist, bin, eg, appDir, supDir} {
+	for _, p := range []string{plist, bin, eg, nsConf, appDir, supDir} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Fatalf("expected %s to be removed by SelfUninstall", p)
 		}
@@ -78,8 +85,8 @@ func TestRunCleanupMode(t *testing.T) {
 }
 
 func TestVersionAndDNSPoisonStatusNotice(t *testing.T) {
-	if daemonVersion != "1.2.1" {
-		t.Fatalf("expected daemonVersion 1.2.1, got %s", daemonVersion)
+	if daemonVersion != "1.3.1" {
+		t.Fatalf("expected daemonVersion 1.3.1, got %s", daemonVersion)
 	}
 	app, err := NewDaemonApp("", UninstallPaths{})
 	if err != nil {
@@ -109,4 +116,125 @@ func TestVersionAndDNSPoisonStatusNotice(t *testing.T) {
 
 	app.SetUIActive(ctx, true)
 	app.SetUIActive(ctx, false)
+}
+
+func TestPIDFileAndStderrReopenSafety(t *testing.T) {
+	tmp := t.TempDir()
+	pidPath := filepath.Join(tmp, "directrouted.pid")
+	if err := writePIDFile(pidPath, 4242); err != nil {
+		t.Fatalf("writePIDFile: %v", err)
+	}
+	data, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatalf("ReadFile pid: %v", err)
+	}
+	if string(data) != "4242\n" {
+		t.Fatalf("unexpected pid content: %q", string(data))
+	}
+	// Wrong PID must not delete someone else's PID file.
+	removePIDFile(pidPath, 9999)
+	if _, err := os.Stat(pidPath); err != nil {
+		t.Fatalf("expected pid file to remain when PID mismatches: %v", err)
+	}
+	removePIDFile(pidPath, 4242)
+	if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
+		t.Fatalf("expected pid file to be removed when PID matches")
+	}
+
+	// Refuse symlinked PID file.
+	symTarget := filepath.Join(tmp, "target")
+	symPID := filepath.Join(tmp, "sym.pid")
+	if err := os.Symlink(symTarget, symPID); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := writePIDFile(symPID, 1234); err == nil {
+		t.Fatal("expected writePIDFile to reject symlink")
+	}
+
+	// Test reopenStderrLog writes to rotated file and refuses symlinks.
+	savedFD, err := syscall.Dup(2)
+	if err != nil {
+		t.Fatalf("Dup(2): %v", err)
+	}
+	defer func() {
+		_ = syscall.Dup2(savedFD, 2)
+		_ = syscall.Close(savedFD)
+	}()
+
+	logFile := filepath.Join(tmp, "daemon.err.log")
+	if err := reopenStderrLog(logFile); err != nil {
+		t.Fatalf("reopenStderrLog: %v", err)
+	}
+	_, _ = os.Stderr.WriteString("hello-stderr\n")
+	got, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("ReadFile logFile: %v", err)
+	}
+	if string(got) != "hello-stderr\n" {
+		t.Fatalf("expected reopened stderr content, got %q", string(got))
+	}
+
+	symLog := filepath.Join(tmp, "sym.err.log")
+	if err := os.Symlink(filepath.Join(tmp, "real-log"), symLog); err != nil {
+		t.Fatalf("Symlink log: %v", err)
+	}
+	if err := reopenStderrLog(symLog); err == nil {
+		t.Fatal("expected reopenStderrLog to reject symlink via O_NOFOLLOW")
+	}
+}
+
+func TestConcurrentExcludedAppsRPCHandoff(t *testing.T) {
+	app, err := NewDaemonApp("", UninstallPaths{})
+	if err != nil {
+		t.Fatalf("NewDaemonApp: %v", err)
+	}
+	defer app.Close(context.Background())
+
+	ctx := context.Background()
+	rules := []policy.Rule{
+		{ID: "1", Target: "shaparak.ir", Action: policy.ActionDirect, Kind: policy.KindExact, Enabled: true, Group: "Bank"},
+	}
+
+	const workers = 12
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			opts := ipc.RuntimeOptions{
+				ExcludedApps: []ipc.ExcludedAppDTO{
+					{
+						ID:         fmt.Sprintf("app-%d", i),
+						Enabled:    true,
+						BundlePath: "/Applications/TextEdit.app",
+					},
+				},
+			}
+			if err := app.ApplyRuntimeOptions(ctx, opts); err != nil {
+				t.Errorf("ApplyRuntimeOptions %d: %v", i, err)
+				return
+			}
+			if _, err := app.ApplyRules(ctx, rules, true); err != nil {
+				t.Errorf("ApplyRules %d: %v", i, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	app.mu.Lock()
+	pendingSeq := app.pendingExcludedSeq
+	appliedSeq := app.appliedExcludedSeq
+	excludedCount := len(app.excludedApps)
+	app.mu.Unlock()
+
+	if pendingSeq != workers {
+		t.Fatalf("expected pendingExcludedSeq=%d, got %d", workers, pendingSeq)
+	}
+	if appliedSeq != pendingSeq {
+		t.Fatalf("expected appliedExcludedSeq=%d, got %d (handoff dropped!)", pendingSeq, appliedSeq)
+	}
+	if excludedCount != 1 {
+		t.Fatalf("expected final excludedApps len=1, got %d", excludedCount)
+	}
 }

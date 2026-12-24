@@ -460,3 +460,79 @@ func TestPauseKillSwitchAndVPNBypassDomainsIPC(t *testing.T) {
 	}
 	h.mu.Unlock()
 }
+
+type appHintMockHandler struct {
+	optionsMockHandler
+	mu         sync.Mutex
+	lastPID    int
+	lastBundle string
+	lastLaunch bool
+	called     int
+}
+
+func (m *appHintMockHandler) HandleAppLifecycleHint(pid int, bundlePath string, launched bool) {
+	m.mu.Lock()
+	m.lastPID = pid
+	m.lastBundle = bundlePath
+	m.lastLaunch = launched
+	m.called++
+	m.mu.Unlock()
+}
+
+func TestExcludedAppsAndLifecycleHintIPC(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "dr-ipc-app-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "c.sock")
+
+	h := &appHintMockHandler{}
+	srv := NewServer(sock, darwin.PeerAuthConfig{AllowDevUnpinnedInTest: true}, h, nil)
+	ctx := context.Background()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	en := sendRPC(t, sock, []byte(`{"id":"a1","method":"enable","params":{"rules":[],"blockDoH":true,"strictUnlisted":false,"excludedApps":[{"id":"app-1","enabled":true,"displayName":"Slack","bundleID":"com.tinyspeck.slackmacgap","bundlePath":"/Applications/Slack.app","matchScope":"bundle","teamID":"BQR82RBBHL","dnsMode":"encrypted","includeSubprocesses":true}]}}`+"\n"))
+	if !en.OK {
+		t.Fatalf("expected enable with excludedApps OK, got %+v", en)
+	}
+	h.optionsMockHandler.mu.Lock()
+	if len(h.lastOpts.ExcludedApps) != 1 || h.lastOpts.ExcludedApps[0].ID != "app-1" || h.lastOpts.ExcludedApps[0].DNSMode != "encrypted" {
+		t.Fatalf("expected excludedApps forwarded, got %+v", h.lastOpts.ExcludedApps)
+	}
+	h.optionsMockHandler.mu.Unlock()
+
+	hint := sendRPC(t, sock, []byte(`{"id":"h1","method":"app_lifecycle_hint","params":{"pid":4321,"bundlePath":"/Applications/Slack.app","launched":true}}`+"\n"))
+	if !hint.OK {
+		t.Fatalf("expected app_lifecycle_hint OK, got %+v", hint)
+	}
+	h.mu.Lock()
+	if h.called != 1 || h.lastPID != 4321 || h.lastBundle != "/Applications/Slack.app" || !h.lastLaunch {
+		t.Fatalf("unexpected hint args: called=%d pid=%d bundle=%q launched=%v", h.called, h.lastPID, h.lastBundle, h.lastLaunch)
+	}
+	h.mu.Unlock()
+
+	// Empty array clears explicitly (non-nil slice), omitted field stays nil.
+	clr := sendRPC(t, sock, []byte(`{"id":"a2","method":"apply_rules","params":{"rules":[],"blockDoH":true,"excludedApps":[]}}`+"\n"))
+	if !clr.OK {
+		t.Fatalf("expected apply_rules with empty excludedApps OK, got %+v", clr)
+	}
+	h.optionsMockHandler.mu.Lock()
+	if h.lastOpts.ExcludedApps == nil || len(h.lastOpts.ExcludedApps) != 0 {
+		t.Fatalf("expected non-nil empty slice for excludedApps, got %#v", h.lastOpts.ExcludedApps)
+	}
+	h.optionsMockHandler.mu.Unlock()
+
+	omit := sendRPC(t, sock, []byte(`{"id":"a3","method":"apply_rules","params":{"rules":[],"blockDoH":true}}`+"\n"))
+	if !omit.OK {
+		t.Fatalf("expected apply_rules without excludedApps OK, got %+v", omit)
+	}
+	h.optionsMockHandler.mu.Lock()
+	if h.lastOpts.ExcludedApps != nil {
+		t.Fatalf("expected nil ExcludedApps when omitted by older client, got %#v", h.lastOpts.ExcludedApps)
+	}
+	h.optionsMockHandler.mu.Unlock()
+}

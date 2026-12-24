@@ -76,6 +76,7 @@ printf 'remove State:/Network/Service/co.directroute.dns/DNS\n' | scutil >/dev/n
 rm -f "/Library/LaunchDaemons/co.directroute.daemon.plist"
 rm -f "/Library/PrivilegedHelperTools/co.directroute.daemon"
 rm -f "/Library/PrivilegedHelperTools/direct-egress"
+rm -f "/etc/newsyslog.d/co.directroute.conf"
 rm -rf "/var/run/co.directroute"
 rm -rf "/var/log/co.directroute"
 rm -rf "/Applications/DirectRoute.app"

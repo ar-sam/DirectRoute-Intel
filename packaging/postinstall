@@ -87,6 +87,11 @@ chmod 0755 "/Library/PrivilegedHelperTools/direct-egress"
 chown root:wheel "/Library/LaunchDaemons/co.directroute.daemon.plist"
 chmod 0644 "/Library/LaunchDaemons/co.directroute.daemon.plist"
 
+if [[ -f "/etc/newsyslog.d/co.directroute.conf" && ! -L "/etc/newsyslog.d/co.directroute.conf" ]]; then
+    chown root:wheel "/etc/newsyslog.d/co.directroute.conf"
+    chmod 0644 "/etc/newsyslog.d/co.directroute.conf"
+fi
+
 xattr -d com.apple.quarantine "/Applications/DirectRoute.app" >/dev/null 2>&1 || true
 
 # Wait for any prior daemon instance or launchd teardown to complete before bootstrapping.

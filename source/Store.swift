@@ -11,6 +11,13 @@ enum MainSection: String, CaseIterable, Identifiable {
   var id: String { rawValue }
 }
 
+enum DestinationsTab: String, CaseIterable, Identifiable {
+  case domains
+  case applications
+
+  var id: String { rawValue }
+}
+
 @MainActor
 final class Store: ObservableObject {
   @Published var settings = AppSettings()
@@ -30,12 +37,15 @@ final class Store: ObservableObject {
   @Published var migrationNotice: String?
 
   @Published var selectedSection: MainSection = .overview
+  @Published var destinationsTab: DestinationsTab = .domains
   @Published var ruleSearchText = ""
   @Published var selectedRuleGroup = "ALL"
   @Published var showPresets = true
   @Published var logLevelFilter = "ALL"
   @Published var quickAddInput = ""
   @Published var quickAddError: String?
+  @Published var excludedAppDiscovery: [DiscoveredApp] = []
+  @Published var excludedAppError: String?
   @Published var busy = false
   @Published var hiddenDock = UserDefaults.standard.bool(forKey: "hideDock")
   @Published var isUIVisible = false
@@ -64,6 +74,8 @@ final class Store: ObservableObject {
   private var popoverOpen = false
   private var lastReportedUIActive = false
   private var wakeObserver: NSObjectProtocol?
+  private var launchObserver: NSObjectProtocol?
+  private var terminateObserver: NSObjectProtocol?
   private var dismissedDNSWarningKeys: Set<String> = []
   private var lastMatchedDNSWarningKey: String?
   private var lastDNSWarningRawMessage: String?
@@ -94,6 +106,12 @@ final class Store: ObservableObject {
     if let wakeObserver {
       NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
     }
+    if let launchObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(launchObserver)
+    }
+    if let terminateObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(terminateObserver)
+    }
   }
 
   // MARK: - Computed Helpers
@@ -117,6 +135,20 @@ final class Store: ObservableObject {
     activeProfile.rules.count
   }
 
+  var enabledExcludedAppCount: Int {
+    activeProfile.excludedApps.filter(\.enabled).count
+  }
+
+  var runningExcludedAppCount: Int {
+    guard daemonReachable, let statuses = daemonStatus.excludedAppStatuses else { return 0 }
+    let enabledIDs = Set(activeProfile.excludedApps.filter(\.enabled).map(\.id))
+    return statuses.filter { $0.state == .running && enabledIDs.contains($0.appID) }.count
+  }
+
+  func excludedAppStatus(for id: String) -> ExcludedAppRuntimeStatus? {
+    daemonStatus.excludedAppStatuses?.first(where: { $0.appID == id })
+  }
+
   var isArmed: Bool {
     daemonReachable && (daemonStatus.enabled || daemonStatus.state == .armed)
   }
@@ -128,6 +160,7 @@ final class Store: ObservableObject {
   var isTransitioningOrRetrying: Bool {
     daemonReachable
       && (daemonStatus.transitionGraceActive
+        || daemonStatus.vpnDegraded
         || daemonStatus.state == .reconciling
         || daemonStatus.state == .retrying)
   }
@@ -172,6 +205,11 @@ final class Store: ObservableObject {
     if let banner = statusBannerMessage {
       return Self.isDNSPoisoningMessage(banner) ? nil : banner
     }
+    if daemonReachable && daemonStatus.vpnDegraded {
+      return t(
+        "تونل VPN ظاهراً متصل است ولی ترافیک عبور نمی‌کند (حالت ایمن فعال). دیمن در حال بررسی خودکار بازیابی است؛ در صورت نیاز می‌توانید موقتاً غیرفعال کنید.",
+        "VPN tunnel appears connected but is not passing traffic (fail-closed active). DirectRoute is probing for automatic recovery; you can disarm temporarily if needed.")
+    }
     if let err = daemonErrorMessage {
       return Self.isDNSPoisoningMessage(err) ? nil : err
     }
@@ -198,13 +236,13 @@ final class Store: ObservableObject {
       let decoded = try JSONDecoder().decode(AppSettings.self, from: data)
       self.settings = decoded
 
-      if rawSchema == nil || rawSchema! < 4 {
-        // Persist migrated v4 settings (v1/v2/v3 -> v4)
+      if rawSchema == nil || rawSchema! < AppSettings.currentSchemaVersion {
+        // Persist migrated v5 settings (v1/v2/v3/v4 -> v5)
         saveSettings()
         if rawSchema == nil || rawSchema! < 3 {
           migrationNotice = t(
             "تنظیمات و قوانین شما با موفقیت به نسخه جدید (تطبیق خودکار دامنه و زیردامنه‌ها و تنظیمات DNS) به‌روزرسانی شد.",
-            "Your rules and settings were cleanly upgraded to v1.2.0 (Domain + Subdomain matching and DNS controls).")
+            "Your rules and settings were cleanly upgraded to v1.3.0 (Domain + Subdomain matching, DNS controls, and Per-App exclusions).")
         }
       }
     } catch {
@@ -251,6 +289,40 @@ final class Store: ObservableObject {
           self.reconnectDelayNs = 500_000_000
           self.startEventStream()
         }
+      }
+    }
+
+    launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didLaunchApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+        let bundlePath = app.bundleURL?.path
+      else { return }
+      let pid = Int(app.processIdentifier)
+      Task { @MainActor [weak self] in
+        guard let self, self.daemonReachable,
+          Self.matchesEnabledExcludedApp(bundlePath: bundlePath, excludedApps: self.activeProfile.excludedApps)
+        else { return }
+        await self.daemonClient.sendAppLifecycleHint(pid: pid, bundlePath: bundlePath, launched: true)
+      }
+    }
+
+    terminateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didTerminateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+        let bundlePath = app.bundleURL?.path
+      else { return }
+      let pid = Int(app.processIdentifier)
+      Task { @MainActor [weak self] in
+        guard let self, self.daemonReachable,
+          Self.matchesEnabledExcludedApp(bundlePath: bundlePath, excludedApps: self.activeProfile.excludedApps)
+        else { return }
+        await self.daemonClient.sendAppLifecycleHint(pid: pid, bundlePath: bundlePath, launched: false)
       }
     }
 
@@ -406,7 +478,7 @@ final class Store: ObservableObject {
       && (wasOffline || vpnAppeared)
       && !isArmed
       && !busy
-      && !activeProfile.rules.filter(\.enabled).isEmpty
+      && (!activeProfile.rules.filter(\.enabled).isEmpty || enabledExcludedAppCount > 0)
     {
       Task { await self.enableSplitting() }
     }
@@ -457,10 +529,11 @@ final class Store: ObservableObject {
     }
 
     let enabledRules = activeProfile.rules.filter(\.enabled)
-    guard !enabledRules.isEmpty else {
+    let enabledApps = activeProfile.excludedApps.filter(\.enabled)
+    guard !enabledRules.isEmpty || !enabledApps.isEmpty else {
       statusBannerMessage = t(
-        "لطفاً ابتدا حداقل یک مقصد اضافه یا فعال کنید.",
-        "Please add or enable at least one destination first.")
+        "لطفاً ابتدا حداقل یک مقصد یا اپلیکیشن اضافه یا فعال کنید.",
+        "Please add or enable at least one destination or excluded app first.")
       return
     }
 
@@ -474,7 +547,8 @@ final class Store: ObservableObject {
         customDoHURL: settings.customDoHURL,
         customDoTHost: settings.customDoTHost,
         customDoHBootstrapIP: settings.customDoHBootstrapIP,
-        vpnBypassDomains: effectiveVPNBypassDomains
+        vpnBypassDomains: effectiveVPNBypassDomains,
+        excludedApps: activeProfile.excludedApps
       )
       self.daemonStatus = status
       self.daemonReachable = true
@@ -544,7 +618,7 @@ final class Store: ObservableObject {
   }
 
   func disableSplittingForQuit() async {
-    await daemonClient.disarmForQuit(timeoutSeconds: 1.5)
+    await daemonClient.disarmForQuit(timeoutSeconds: 5.0)
   }
 
   func applyRulesIfArmed() async {
@@ -561,7 +635,8 @@ final class Store: ObservableObject {
         customDoHURL: settings.customDoHURL,
         customDoTHost: settings.customDoTHost,
         customDoHBootstrapIP: settings.customDoHBootstrapIP,
-        vpnBypassDomains: effectiveVPNBypassDomains
+        vpnBypassDomains: effectiveVPNBypassDomains,
+        excludedApps: activeProfile.excludedApps
       )
       self.daemonStatus = status
       self.daemonReachable = true
@@ -658,6 +733,140 @@ final class Store: ObservableObject {
     activeProfile = updated
     saveSettings()
     Task { await applyRulesIfArmed() }
+  }
+
+  // MARK: - Per-App Exclusion CRUD
+
+  func refreshDiscoveredApps() {
+    Task {
+      let apps = await Task.detached(priority: .utility) {
+        AppDiscovery.discoverApps()
+      }.value
+      self.excludedAppDiscovery = apps
+    }
+  }
+
+  @discardableResult
+  func addExcludedApp(_ app: DiscoveredApp) -> Bool {
+    if app.isBlockedSafari {
+      excludedAppError = L10n.safariBlockedReason(fa: fa)
+      return false
+    }
+    if app.isProtectedSystem {
+      excludedAppError = L10n.appPathError(.protectedSystem, fa: fa)
+      return false
+    }
+    guard case .success(let canonical) = AppDiscovery.canonicalizeAndValidate(path: app.canonicalPath) else {
+      excludedAppError = L10n.appPathError(.tempDirectory, fa: fa)
+      return false
+    }
+    var updated = activeProfile
+    guard updated.excludedApps.count < ExcludedAppDTO.maxPerProfile else {
+      excludedAppError = t(
+        "حداکثر ۳۲ اپلیکیشن در هر پروفایل قابل استثنا شدن است.",
+        "Maximum 32 excluded apps per profile."
+      )
+      return false
+    }
+    if updated.excludedApps.contains(where: { $0.bundlePath.lowercased() == canonical.lowercased() }) {
+      excludedAppError = t(
+        "این اپلیکیشن از قبل در فهرست استثناها وجود دارد.",
+        "This app is already in your excluded apps list."
+      )
+      return false
+    }
+    let dto = ExcludedAppDTO(
+      enabled: true,
+      displayName: app.displayName,
+      bundleID: app.bundleID,
+      bundlePath: canonical,
+      matchScope: .bundleTree,
+      teamID: app.teamID,
+      dnsMode: .auto,
+      includeSubprocesses: true
+    )
+    updated.excludedApps.append(dto)
+    activeProfile = updated
+    excludedAppError = nil
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+    return true
+  }
+
+  @discardableResult
+  func addExcludedApp(url: URL) -> Bool {
+    switch AppDiscovery.canonicalizeAndValidate(url: url) {
+    case .failure(let err):
+      excludedAppError = L10n.appPathError(err, fa: fa)
+      return false
+    case .success(let canonical):
+      let canonicalURL = URL(fileURLWithPath: canonical, isDirectory: true)
+      guard let app = AppDiscovery.inspectBundle(at: canonicalURL, isRunning: false, allowSafari: true) else {
+        excludedAppError = L10n.appPathError(.notAnAppBundle, fa: fa)
+        return false
+      }
+      return addExcludedApp(app)
+    }
+  }
+
+  func updateExcludedApp(_ dto: ExcludedAppDTO) {
+    var updated = activeProfile
+    guard let idx = updated.excludedApps.firstIndex(where: { $0.id == dto.id }) else { return }
+    updated.excludedApps[idx] = dto
+    activeProfile = updated
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  func removeExcludedApp(id: String) {
+    var updated = activeProfile
+    updated.excludedApps.removeAll { $0.id == id }
+    activeProfile = updated
+    saveSettings()
+    Task { await applyRulesIfArmed() }
+  }
+
+  @discardableResult
+  func relinkExcludedApp(id: String, newURL: URL) -> Bool {
+    switch AppDiscovery.canonicalizeAndValidate(url: newURL) {
+    case .failure(let err):
+      excludedAppError = L10n.appPathError(err, fa: fa)
+      return false
+    case .success(let canonical):
+      let canonicalURL = URL(fileURLWithPath: canonical, isDirectory: true)
+      guard let app = AppDiscovery.inspectBundle(at: canonicalURL, isRunning: false, allowSafari: true) else {
+        excludedAppError = L10n.appPathError(.notAnAppBundle, fa: fa)
+        return false
+      }
+      if app.isBlockedSafari {
+        excludedAppError = L10n.safariBlockedReason(fa: fa)
+        return false
+      }
+      if app.isProtectedSystem {
+        excludedAppError = L10n.appPathError(.protectedSystem, fa: fa)
+        return false
+      }
+      var updated = activeProfile
+      guard let idx = updated.excludedApps.firstIndex(where: { $0.id == id }) else { return false }
+      if updated.excludedApps.contains(where: {
+        $0.id != id && $0.bundlePath.lowercased() == app.canonicalPath.lowercased()
+      }) {
+        excludedAppError = t(
+          "این اپلیکیشن از قبل در فهرست استثناها وجود دارد.",
+          "This app is already in your excluded apps list."
+        )
+        return false
+      }
+      updated.excludedApps[idx].displayName = app.displayName
+      updated.excludedApps[idx].bundleID = app.bundleID
+      updated.excludedApps[idx].bundlePath = app.canonicalPath
+      updated.excludedApps[idx].teamID = app.teamID
+      activeProfile = updated
+      excludedAppError = nil
+      saveSettings()
+      Task { await applyRulesIfArmed() }
+      return true
+    }
   }
 
   func setLanguage(persian: Bool) {
@@ -1170,6 +1379,39 @@ final class Store: ObservableObject {
     let candidate = String(tokens[idx + 1])
       .trimmingCharacters(in: CharacterSet(charactersIn: ".,:;\"'()[]"))
     return candidate.contains(".") ? candidate : nil
+  }
+
+  static func canonicalizeBundlePathForMatch(_ rawPath: String) -> String {
+    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+    var path: String
+    if let resolvedPtr = realpath(trimmed, &buf) {
+      path = String(cString: resolvedPtr)
+    } else {
+      path = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+    }
+    while path.count > 1 && path.hasSuffix("/") {
+      path.removeLast()
+    }
+    return path.lowercased()
+  }
+
+  static func matchesEnabledExcludedApp(bundlePath: String, excludedApps: [ExcludedAppDTO]) -> Bool {
+    guard excludedApps.contains(where: \.enabled) else { return false }
+    let candidate = canonicalizeBundlePathForMatch(bundlePath)
+    guard !candidate.isEmpty else { return false }
+    for entry in excludedApps where entry.enabled {
+      let entryPath = canonicalizeBundlePathForMatch(entry.bundlePath)
+      guard !entryPath.isEmpty else { continue }
+      if candidate == entryPath {
+        return true
+      }
+      if entry.includeSubprocesses && candidate.hasPrefix(entryPath + "/") {
+        return true
+      }
+    }
+    return false
   }
 
   static func hasOpenBrowser() -> Bool {

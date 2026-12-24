@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify DirectRoute-1.2.1.pkg payload, CDHash pinning, code signatures, Apple-only dylibs, plists, and shell syntax."""
+"""Verify DirectRoute-1.3.1.pkg payload, CDHash pinning, code signatures, Apple-only dylibs, plists, and shell syntax."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PKG_PATH = ROOT / "DirectRoute-1.2.1.pkg"
+PKG_PATH = ROOT / "DirectRoute-1.3.1.pkg"
 
 
 def run_cmd(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -57,6 +57,7 @@ class TestPackageVerification(unittest.TestCase):
             daemon_bin = payload / "Library" / "PrivilegedHelperTools" / "co.directroute.daemon"
             egress_bin = payload / "Library" / "PrivilegedHelperTools" / "direct-egress"
             daemon_plist = payload / "Library" / "LaunchDaemons" / "co.directroute.daemon.plist"
+            newsyslog_conf = payload / "etc" / "newsyslog.d" / "co.directroute.conf"
             preinstall = scripts / "preinstall"
             postinstall = scripts / "postinstall"
 
@@ -67,10 +68,20 @@ class TestPackageVerification(unittest.TestCase):
                 daemon_bin,
                 egress_bin,
                 daemon_plist,
+                newsyslog_conf,
                 preinstall,
                 postinstall,
             ):
                 self.assertTrue(p.exists(), f"Missing expected package entry: {p}")
+
+            self.assertEqual(
+                newsyslog_conf.stat().st_mode & 0o777,
+                0o644,
+                f"Expected mode 0644 on {newsyslog_conf}",
+            )
+            newsyslog_text = newsyslog_conf.read_text(encoding="utf-8")
+            self.assertIn("/var/log/co.directroute/daemon.err.log", newsyslog_text)
+            self.assertIn("/var/run/co.directroute/directrouted.pid", newsyslog_text)
 
             # 1. Verify codesign --verify --deep --strict on app & privileged helpers
             for target in (app_bundle, daemon_bin, egress_bin):

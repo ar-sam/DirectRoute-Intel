@@ -128,6 +128,67 @@ struct VPNBlockAlert: Codable, Equatable, Sendable {
   }
 }
 
+enum ExcludedAppState: String, Codable, Sendable {
+  case running
+  case stopped
+  case missing
+  case rejected
+
+  init(from decoder: Decoder) throws {
+    let raw = try decoder.singleValueContainer().decode(String.self).lowercased()
+    switch raw {
+    case "running": self = .running
+    case "missing": self = .missing
+    case "rejected": self = .rejected
+    default: self = .stopped
+    }
+  }
+}
+
+struct ExcludedAppRuntimeStatus: Codable, Equatable, Sendable {
+  var appID: String
+  var state: ExcludedAppState = .stopped
+  var activePIDs: [Int] = []
+  var directFlows: Int = 0
+  var mruHits: UInt64 = 0
+  var mruMisses: UInt64 = 0
+  var lastError: String?
+
+  private enum CodingKeys: String, CodingKey {
+    case appID, state, activePIDs, directFlows, mruHits, mruMisses, lastError
+  }
+
+  init(
+    appID: String,
+    state: ExcludedAppState = .stopped,
+    activePIDs: [Int] = [],
+    directFlows: Int = 0,
+    mruHits: UInt64 = 0,
+    mruMisses: UInt64 = 0,
+    lastError: String? = nil
+  ) {
+    self.appID = appID
+    self.state = state
+    self.activePIDs = activePIDs
+    self.directFlows = directFlows
+    self.mruHits = mruHits
+    self.mruMisses = mruMisses
+    self.lastError = lastError
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.appID = (try? c.decode(String.self, forKey: .appID)) ?? ""
+    self.state = (try? c.decodeIfPresent(ExcludedAppState.self, forKey: .state)) ?? .stopped
+    self.activePIDs = (try? c.decodeIfPresent([Int].self, forKey: .activePIDs)) ?? []
+    self.directFlows = (try? c.decodeIfPresent(Int.self, forKey: .directFlows)) ?? 0
+    self.mruHits = (try? c.decodeIfPresent(UInt64.self, forKey: .mruHits)) ?? 0
+    self.mruMisses = (try? c.decodeIfPresent(UInt64.self, forKey: .mruMisses)) ?? 0
+    let err = try? c.decodeIfPresent(String.self, forKey: .lastError)
+    self.lastError = (err?.isEmpty == true) ? nil : err
+  }
+}
+
 struct DaemonStatus: Codable, Equatable, Sendable {
   var state: DaemonState = .standby
   var enabled: Bool = false
@@ -150,8 +211,10 @@ struct DaemonStatus: Codable, Equatable, Sendable {
   var encryptedDNSDegraded: Bool = false
   var strictKillSwitch: Bool = false
   var transitionGraceActive: Bool = false
+  var vpnDegraded: Bool = false
   var dnsWarning: String?
   var vpnBlockAlert: VPNBlockAlert?
+  var excludedAppStatuses: [ExcludedAppRuntimeStatus]?
 
   private enum CodingKeys: String, CodingKey {
     case state, enabled, activeVPN, physicalInterface, physicalGateway
@@ -159,8 +222,8 @@ struct DaemonStatus: Codable, Equatable, Sendable {
     case pfActive, pfAnchorInstalled, littleSnitchDetected, lastError
     case dnsPoisonNotice, poisonedDomains
     case daemonVersion, uptimeSeconds
-    case encryptedDNSDegraded, strictKillSwitch, transitionGraceActive, dnsWarning
-    case vpnBlockAlert
+    case encryptedDNSDegraded, strictKillSwitch, transitionGraceActive, vpnDegraded, dnsWarning
+    case vpnBlockAlert, excludedAppStatuses
   }
 
   init() {}
@@ -191,8 +254,12 @@ struct DaemonStatus: Codable, Equatable, Sendable {
       (try? c.decodeIfPresent(Bool.self, forKey: .strictKillSwitch)) ?? false
     self.transitionGraceActive =
       (try? c.decodeIfPresent(Bool.self, forKey: .transitionGraceActive)) ?? false
+    self.vpnDegraded =
+      (try? c.decodeIfPresent(Bool.self, forKey: .vpnDegraded)) ?? false
     self.dnsWarning = try? c.decodeIfPresent(String.self, forKey: .dnsWarning)
     self.vpnBlockAlert = try? c.decodeIfPresent(VPNBlockAlert.self, forKey: .vpnBlockAlert)
+    self.excludedAppStatuses =
+      try? c.decodeIfPresent([ExcludedAppRuntimeStatus].self, forKey: .excludedAppStatuses)
   }
 }
 
@@ -280,6 +347,7 @@ private struct EnableParams: Encodable, Sendable {
   let customDoTHost: String?
   let customDoHBootstrapIP: String?
   let vpnBypassDomains: [String]?
+  let excludedApps: [ExcludedAppDTO]?
 }
 
 private struct ApplyRulesParams: Encodable, Sendable {
@@ -291,6 +359,13 @@ private struct ApplyRulesParams: Encodable, Sendable {
   let customDoTHost: String?
   let customDoHBootstrapIP: String?
   let vpnBypassDomains: [String]?
+  let excludedApps: [ExcludedAppDTO]?
+}
+
+private struct AppLifecycleHintParams: Encodable, Sendable {
+  let pid: Int
+  let bundlePath: String
+  let launched: Bool
 }
 
 private struct PauseKillSwitchParams: Encodable, Sendable {
@@ -562,7 +637,8 @@ final class DaemonClient: Sendable {
     customDoHURL: String? = nil,
     customDoTHost: String? = nil,
     customDoHBootstrapIP: String? = nil,
-    vpnBypassDomains: [String]? = nil
+    vpnBypassDomains: [String]? = nil,
+    excludedApps: [ExcludedAppDTO]? = nil
   ) async throws -> DaemonStatus {
     let cleanedBypass = (vpnBypassDomains?.isEmpty == false) ? vpnBypassDomains : nil
     return try await call(
@@ -576,7 +652,8 @@ final class DaemonClient: Sendable {
         customDoHURL: customDoHURL,
         customDoTHost: customDoTHost,
         customDoHBootstrapIP: customDoHBootstrapIP,
-        vpnBypassDomains: cleanedBypass
+        vpnBypassDomains: cleanedBypass,
+        excludedApps: excludedApps
       ),
       timeoutSeconds: 8)
   }
@@ -596,7 +673,7 @@ final class DaemonClient: Sendable {
   /// Lightweight direct IPC disable used on app quit regardless of cached UI armed state.
   /// The daemon detaches teardown onto an independent context so a short timeout here
   /// will not abort route/DNS cleanup mid-way.
-  func disarmForQuit(timeoutSeconds: TimeInterval = 1.5) async {
+  func disarmForQuit(timeoutSeconds: TimeInterval = 5.0) async {
     let payload: Data
     do {
       let req = RPCRequest(id: UUID().uuidString, method: "disable", params: EmptyParams())
@@ -607,7 +684,7 @@ final class DaemonClient: Sendable {
       return
     }
     let path = self.socketPath
-    let clamped = max(0.2, min(timeoutSeconds, 5.0))
+    let clamped = max(0.2, min(timeoutSeconds, 8.0))
     await withCheckedContinuation { continuation in
       ioQueue.async {
         _ = try? Self.sendAndReceive(
@@ -625,7 +702,8 @@ final class DaemonClient: Sendable {
     customDoHURL: String? = nil,
     customDoTHost: String? = nil,
     customDoHBootstrapIP: String? = nil,
-    vpnBypassDomains: [String]? = nil
+    vpnBypassDomains: [String]? = nil,
+    excludedApps: [ExcludedAppDTO]? = nil
   ) async throws -> DaemonStatus {
     let cleanedBypass = (vpnBypassDomains?.isEmpty == false) ? vpnBypassDomains : nil
     return try await call(
@@ -638,9 +716,36 @@ final class DaemonClient: Sendable {
         customDoHURL: customDoHURL,
         customDoTHost: customDoTHost,
         customDoHBootstrapIP: customDoHBootstrapIP,
-        vpnBypassDomains: cleanedBypass
+        vpnBypassDomains: cleanedBypass,
+        excludedApps: excludedApps
       ),
       timeoutSeconds: 6)
+  }
+
+  /// Sends a fire-and-forget app launch/terminate hint so the daemon updates PID tracking
+  /// immediately without waiting for the delta scan.
+  func sendAppLifecycleHint(pid: Int, bundlePath: String, launched: Bool) async {
+    let payload: Data
+    do {
+      let req = RPCRequest(
+        id: UUID().uuidString,
+        method: "app_lifecycle_hint",
+        params: AppLifecycleHintParams(pid: pid, bundlePath: bundlePath, launched: launched)
+      )
+      var encoded = try JSONEncoder().encode(req)
+      encoded.append(0x0A)
+      guard encoded.count <= Self.maxFrameBytes else { return }
+      payload = encoded
+    } catch {
+      return
+    }
+    let path = self.socketPath
+    await withCheckedContinuation { continuation in
+      ioQueue.async {
+        _ = try? Self.sendAndReceive(socketPath: path, payload: payload, timeoutSeconds: 2.0)
+        continuation.resume()
+      }
+    }
   }
 
   func getLogs(limit: Int = 200) async throws -> DaemonLogsResult {

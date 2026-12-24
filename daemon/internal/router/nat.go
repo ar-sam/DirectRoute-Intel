@@ -54,10 +54,12 @@ type NATEntry struct {
 	IsQUIC         bool
 	VPNOwned       bool
 	OwnerClass     OwnerClass
-	OwnerPID       int
-	OwnerStartSec  uint64
-	OwnerStartUsec uint64
-	PolicyEpoch    uint64
+	OwnerPID        int
+	OwnerStartSec   uint64
+	OwnerStartUsec  uint64
+	ExcludedAppID   string
+	ExcludedDNSMode string
+	PolicyEpoch     uint64
 	LastOrigIP     []byte
 	CreatedAt      time.Time
 	LastActive     time.Time
@@ -400,4 +402,75 @@ func (t *NATTable) Len() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return len(t.entries)
+}
+
+// CountByExcludedApp returns the number of active NAT entries tagged with appID.
+func (t *NATTable) CountByExcludedApp(appID string) int {
+	if appID == "" {
+		return 0
+	}
+	count := 0
+	t.mu.Lock()
+	for _, ent := range t.entries {
+		ent.mu.Lock()
+		if ent.ExcludedAppID == appID {
+			count++
+		}
+		ent.mu.Unlock()
+	}
+	t.mu.Unlock()
+	return count
+}
+
+// EvictByExcludedApp removes and closes all NAT entries tagged with appID, releasing Fake-IPs.
+func (t *NATTable) EvictByExcludedApp(appID string) int {
+	if appID == "" {
+		return 0
+	}
+	var stale []*NATEntry
+	t.mu.Lock()
+	for k, ent := range t.entries {
+		ent.mu.Lock()
+		match := ent.ExcludedAppID == appID
+		ent.mu.Unlock()
+		if match {
+			delete(t.entries, k)
+			stale = append(stale, ent)
+		}
+	}
+	t.mu.Unlock()
+	for _, e := range stale {
+		e.Close(t.onRelease)
+		if t.onEvict != nil {
+			t.onEvict(e)
+		}
+	}
+	return len(stale)
+}
+
+// EvictVPNFlowsByPIDs removes and closes existing VPN/Proxy NAT entries owned by any PID in pids.
+func (t *NATTable) EvictVPNFlowsByPIDs(pids map[int]struct{}) int {
+	if len(pids) == 0 {
+		return 0
+	}
+	var stale []*NATEntry
+	t.mu.Lock()
+	for k, ent := range t.entries {
+		ent.mu.Lock()
+		isVPN := ent.RouteClass == RouteVPN || ent.RouteClass == RouteProxy || (ent.RouteClass == RouteUnknown && ent.Action == policy.ActionVPN)
+		_, hit := pids[ent.OwnerPID]
+		ent.mu.Unlock()
+		if isVPN && hit {
+			delete(t.entries, k)
+			stale = append(stale, ent)
+		}
+	}
+	t.mu.Unlock()
+	for _, e := range stale {
+		e.Close(t.onRelease)
+		if t.onEvict != nil {
+			t.onEvict(e)
+		}
+	}
+	return len(stale)
 }

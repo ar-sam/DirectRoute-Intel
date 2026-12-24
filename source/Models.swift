@@ -274,21 +274,109 @@ enum SharedCDNAdvisor {
   }
 }
 
-// MARK: - Profiles & Settings Persistence (with v0.6.0 Migration)
+// MARK: - Per-App Exclusion DTOs
+
+enum AppMatchScope: String, Codable, CaseIterable, Sendable {
+  case bundleTree
+
+  init(from decoder: Decoder) throws {
+    let raw = try decoder.singleValueContainer().decode(String.self)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    switch raw {
+    case "bundletree", "bundle_tree", "bundle":
+      self = .bundleTree
+    default:
+      self = .bundleTree
+    }
+  }
+}
+
+struct ExcludedAppDTO: Codable, Identifiable, Equatable, Sendable {
+  static let maxPerProfile = 32
+
+  var id: String
+  var enabled: Bool
+  var displayName: String
+  var bundleID: String
+  var bundlePath: String
+  var matchScope: AppMatchScope
+  var teamID: String?
+  var dnsMode: DNSMode
+  var includeSubprocesses: Bool
+
+  init(
+    id: String = UUID().uuidString,
+    enabled: Bool = true,
+    displayName: String,
+    bundleID: String,
+    bundlePath: String,
+    matchScope: AppMatchScope = .bundleTree,
+    teamID: String? = nil,
+    dnsMode: DNSMode = .auto,
+    includeSubprocesses: Bool = true
+  ) {
+    self.id = id
+    self.enabled = enabled
+    self.displayName = displayName
+    self.bundleID = bundleID
+    self.bundlePath = bundlePath
+    self.matchScope = matchScope
+    self.teamID = teamID
+    self.dnsMode = dnsMode
+    self.includeSubprocesses = includeSubprocesses
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, enabled, displayName, bundleID, bundlePath
+    case matchScope, teamID, dnsMode, includeSubprocesses
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    if let idStr = try? c.decode(String.self, forKey: .id) {
+      self.id = idStr
+    } else if let uuid = try? c.decode(UUID.self, forKey: .id) {
+      self.id = uuid.uuidString
+    } else {
+      self.id = UUID().uuidString
+    }
+    self.enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+    self.displayName = (try? c.decodeIfPresent(String.self, forKey: .displayName)) ?? ""
+    self.bundleID = (try? c.decodeIfPresent(String.self, forKey: .bundleID)) ?? ""
+    self.bundlePath = (try? c.decodeIfPresent(String.self, forKey: .bundlePath)) ?? ""
+    self.matchScope = (try? c.decodeIfPresent(AppMatchScope.self, forKey: .matchScope)) ?? .bundleTree
+    let rawTeam = try? c.decodeIfPresent(String.self, forKey: .teamID)
+    self.teamID = rawTeam?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
+      ? nil : rawTeam?.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.dnsMode = (try? c.decodeIfPresent(DNSMode.self, forKey: .dnsMode)) ?? .auto
+    self.includeSubprocesses =
+      (try? c.decodeIfPresent(Bool.self, forKey: .includeSubprocesses)) ?? true
+  }
+}
+
+// MARK: - Profiles & Settings Persistence (with v0.6.0 -> v5 Migration)
 
 struct ProfileModel: Codable, Identifiable, Equatable, Sendable {
   var id = UUID()
   var name = "Default"
   var rules: [RuleDTO] = []
+  var excludedApps: [ExcludedAppDTO] = []
 
-  init(id: UUID = UUID(), name: String = "Default", rules: [RuleDTO] = []) {
+  init(
+    id: UUID = UUID(),
+    name: String = "Default",
+    rules: [RuleDTO] = [],
+    excludedApps: [ExcludedAppDTO] = []
+  ) {
     self.id = id
     self.name = name
     self.rules = rules
+    self.excludedApps = excludedApps
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, name, rules
+    case id, name, rules, excludedApps
   }
 
   init(from decoder: Decoder) throws {
@@ -296,11 +384,14 @@ struct ProfileModel: Codable, Identifiable, Equatable, Sendable {
     self.id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
     self.name = (try? c.decode(String.self, forKey: .name)) ?? "Default"
     self.rules = (try? c.decode([RuleDTO].self, forKey: .rules)) ?? []
+    self.excludedApps = (try? c.decodeIfPresent([ExcludedAppDTO].self, forKey: .excludedApps)) ?? []
   }
 }
 
 struct AppSettings: Codable, Equatable, Sendable {
-  var schemaVersion: Int = 4
+  static let currentSchemaVersion = 5
+
+  var schemaVersion: Int = 5
   var profiles: [ProfileModel] = [ProfileModel()]
   var selected: Int = 0
   var persian: Bool = true
@@ -367,11 +458,14 @@ struct AppSettings: Codable, Equatable, Sendable {
     if self.schemaVersion < 4 {
       migrateToV4()
     }
+    if self.schemaVersion < 5 {
+      migrateToV5()
+    }
   }
 
   func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: CodingKeys.self)
-    try c.encode(4, forKey: .schemaVersion)
+    try c.encode(Self.currentSchemaVersion, forKey: .schemaVersion)
     try c.encode(profiles, forKey: .profiles)
     try c.encode(selected, forKey: .selected)
     try c.encode(persian, forKey: .persian)
@@ -410,6 +504,36 @@ struct AppSettings: Codable, Equatable, Sendable {
       customDoHBootstrapIP = ip
     } else {
       customDoHBootstrapIP = nil
+    }
+  }
+
+  private mutating func migrateToV5() {
+    for pIdx in profiles.indices {
+      var seenIDs = Set<String>()
+      var seenPaths = Set<String>()
+      var cleaned: [ExcludedAppDTO] = []
+      cleaned.reserveCapacity(min(profiles[pIdx].excludedApps.count, ExcludedAppDTO.maxPerProfile))
+
+      for app in profiles[pIdx].excludedApps {
+        guard cleaned.count < ExcludedAppDTO.maxPerProfile else { break }
+        let trimmedPath = app.bundlePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty, trimmedPath.hasPrefix("/") else { continue }
+        let lowerPath = trimmedPath.lowercased()
+        if lowerPath == "/tmp" || lowerPath.hasPrefix("/tmp/")
+          || lowerPath == "/var/tmp" || lowerPath.hasPrefix("/var/tmp/")
+          || lowerPath == "/private/tmp" || lowerPath.hasPrefix("/private/tmp/")
+          || lowerPath == "/private/var/tmp" || lowerPath.hasPrefix("/private/var/tmp/")
+        {
+          continue
+        }
+        guard !seenIDs.contains(app.id), !seenPaths.contains(lowerPath) else { continue }
+        seenIDs.insert(app.id)
+        seenPaths.insert(lowerPath)
+        var copy = app
+        copy.bundlePath = trimmedPath
+        cleaned.append(copy)
+      }
+      profiles[pIdx].excludedApps = cleaned
     }
   }
 

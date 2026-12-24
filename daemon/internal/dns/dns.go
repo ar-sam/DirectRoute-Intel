@@ -840,6 +840,16 @@ func (r *PhysicalDoHResolver) getCooldownSteps() []time.Duration {
 }
 
 func (r *PhysicalDoHResolver) isDomesticForDNS(qname string) bool {
+	return r.isDomesticForDNSWithMode(qname, "")
+}
+
+func (r *PhysicalDoHResolver) isDomesticForDNSWithMode(qname, dnsMode string) bool {
+	switch dnsMode {
+	case policy.DNSModeLocalDHCP:
+		return true
+	case policy.DNSModeEncrypted:
+		return false
+	}
 	r.mu.RLock()
 	pol := r.policy
 	r.mu.RUnlock()
@@ -996,11 +1006,22 @@ func rewriteDNSID(resp []byte, id uint16) []byte {
 }
 
 func (r *PhysicalDoHResolver) ResolveDirect(ctx context.Context, wireQuery []byte) ([]byte, error) {
+	return r.ResolveDirectWithMode(ctx, wireQuery, "")
+}
+
+// ResolveDirectWithMode resolves wireQuery directly, honoring an optional per-app
+// dnsMode override ("auto", "localDHCP", or "encrypted").
+func (r *PhysicalDoHResolver) ResolveDirectWithMode(ctx context.Context, wireQuery []byte, dnsMode string) ([]byte, error) {
 	if r.dialer == nil {
 		return nil, errors.New("no direct dialer configured")
 	}
 
 	hdr, q, qname, isTypeA := parseSingleQuestion(wireQuery)
+	// Do not share cached answers across incompatible dnsMode overrides.
+	cacheKey := qname
+	if dnsMode == policy.DNSModeLocalDHCP || dnsMode == policy.DNSModeEncrypted {
+		cacheKey = qname + "|" + dnsMode
+	}
 	canCache := isTypeA && qname != "" && !policy.IsProtectedLocalHost(qname)
 
 	var staleEnt aCacheEntry
@@ -1008,7 +1029,7 @@ func (r *PhysicalDoHResolver) ResolveDirect(ctx context.Context, wireQuery []byt
 	if canCache {
 		now := r.now()
 		r.mu.RLock()
-		ent, ok := r.aCache[qname]
+		ent, ok := r.aCache[cacheKey]
 		r.mu.RUnlock()
 		if ok && len(ent.ips) > 0 {
 			if now.Before(ent.expiresAt) {
@@ -1032,7 +1053,7 @@ func (r *PhysicalDoHResolver) ResolveDirect(ctx context.Context, wireQuery []byt
 		if r.inflight == nil {
 			r.inflight = make(map[string]*inflightCall)
 		}
-		if existing, ok := r.inflight[qname]; ok {
+		if existing, ok := r.inflight[cacheKey]; ok {
 			r.mu.Unlock()
 			select {
 			case <-existing.done:
@@ -1050,17 +1071,17 @@ func (r *PhysicalDoHResolver) ResolveDirect(ctx context.Context, wireQuery []byt
 			}
 		}
 		call := &inflightCall{done: make(chan struct{})}
-		r.inflight[qname] = call
+		r.inflight[cacheKey] = call
 		r.mu.Unlock()
 
-		resp, ips, minTTL, err := r.resolveUncached(ctx, qname, isTypeA, wireQuery)
+		resp, ips, minTTL, err := r.resolveUncachedWithMode(ctx, qname, cacheKey, isTypeA, dnsMode, wireQuery)
 		call.resp = resp
 		call.ips = ips
 		call.minTTL = minTTL
 		call.err = err
 
 		r.mu.Lock()
-		delete(r.inflight, qname)
+		delete(r.inflight, cacheKey)
 		close(call.done)
 		r.mu.Unlock()
 
@@ -1075,11 +1096,15 @@ func (r *PhysicalDoHResolver) ResolveDirect(ctx context.Context, wireQuery []byt
 		return resp, nil
 	}
 
-	resp, _, _, err := r.resolveUncached(ctx, qname, isTypeA, wireQuery)
+	resp, _, _, err := r.resolveUncachedWithMode(ctx, qname, cacheKey, isTypeA, dnsMode, wireQuery)
 	return resp, err
 }
 
 func (r *PhysicalDoHResolver) resolveUncached(ctx context.Context, qname string, isTypeA bool, wireQuery []byte) ([]byte, []netip.Addr, uint32, error) {
+	return r.resolveUncachedWithMode(ctx, qname, qname, isTypeA, "", wireQuery)
+}
+
+func (r *PhysicalDoHResolver) resolveUncachedWithMode(ctx context.Context, qname, cacheKey string, isTypeA bool, dnsMode string, wireQuery []byte) ([]byte, []netip.Addr, uint32, error) {
 	budget := r.totalBudget
 	if budget <= 0 {
 		budget = defaultResolveBudget
@@ -1087,14 +1112,14 @@ func (r *PhysicalDoHResolver) resolveUncached(ctx context.Context, qname string,
 	resolveCtx, resolveCancel := context.WithTimeout(ctx, budget)
 	defer resolveCancel()
 
-	// Split Direct DNS: domestic domains use physical en0 DHCP UDP/53 with targeted sinkhole filter.
-	if r.isDomesticForDNS(qname) {
+	// Split Direct DNS: domestic domains (or DNSMode=localDHCP) use physical en0 DHCP UDP/53 with targeted sinkhole filter.
+	if r.isDomesticForDNSWithMode(qname, dnsMode) {
 		resp, ips, minTTL, err := r.runUDPFallback(resolveCtx, qname, isTypeA, true, wireQuery)
 		if err != nil {
 			return nil, nil, 0, err
 		}
 		if isTypeA && len(ips) > 0 {
-			r.cacheRealA(qname, ips, minTTL, true)
+			r.cacheRealA(cacheKey, ips, minTTL, true)
 		}
 		return resp, ips, minTTL, nil
 	}
@@ -1221,7 +1246,7 @@ func (r *PhysicalDoHResolver) resolveUncached(ctx context.Context, qname string,
 				raceCancel()
 				finishBreakers(out.kind)
 				if isTypeA && len(out.ips) > 0 {
-					r.cacheRealA(qname, out.ips, out.minTTL, false)
+					r.cacheRealA(cacheKey, out.ips, out.minTTL, false)
 				}
 				return out.resp, out.ips, out.minTTL, nil
 			}
@@ -1578,10 +1603,12 @@ type Server struct {
 	hasPhysicalIPv6 atomic.Bool
 	restrictedState atomic.Bool // true during Grace / FailClosed (adaptive Fake-IP TTL = 1s)
 
-	mu               sync.Mutex
-	forwardFn        ForwardFunc
-	vpnBypassDomains map[string]struct{}
-	learnedVPNBypass *LearnedVPNBypassSet
+	mu                         sync.Mutex
+	forwardFn                  ForwardFunc
+	vpnBypassDomains           map[string]struct{}
+	autonomousVPNBypassDomains map[string]struct{}
+	autonomousVPNBypassIPs     map[netip.Addr]struct{}
+	learnedVPNBypass           *LearnedVPNBypassSet
 	lastDNSFlush     time.Time
 	flushDNSFn       func()
 	nowFn            func() time.Time
@@ -1709,6 +1736,13 @@ func (s *Server) serveTCP(ln net.Listener) {
 
 // HandleQuery processes a single raw DNS wire query and returns a raw DNS wire response.
 func (s *Server) HandleQuery(ctx context.Context, rawQuery []byte) ([]byte, error) {
+	return s.HandleQueryWithMode(ctx, rawQuery, false, "")
+}
+
+// HandleQueryWithMode processes a single raw DNS wire query. When directRealIP is true
+// (e.g. for an excluded app sending UDP/53 queries), it resolves real IPs directly using
+// dnsMode ("auto", "localDHCP", or "encrypted") without allocating Fake-IPs.
+func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, directRealIP bool, dnsMode string) ([]byte, error) {
 	var p dnsmessage.Parser
 	hdr, err := p.Start(rawQuery)
 	if err != nil {
@@ -1720,6 +1754,41 @@ func (s *Server) HandleQuery(ctx context.Context, rawQuery []byte) ([]byte, erro
 	}
 
 	qname := strings.TrimSuffix(strings.ToLower(q.Name.String()), ".")
+
+	if directRealIP && !policy.IsProtectedLocalHost(qname) {
+		// Decision 1 precedence: explicit Block and explicit VPN rules override
+		// excluded-app direct real-IP resolution.
+		forceVPN := false
+		if s.policy != nil {
+			if act, explicit := s.policy.EvaluateExplicit(qname, netip.Addr{}); explicit {
+				if act == policy.ActionBlock {
+					return buildEmptyResponse(hdr, q, dnsmessage.RCodeNameError)
+				}
+				if act == policy.ActionVPN {
+					forceVPN = true
+				}
+			}
+		}
+		if !forceVPN {
+			if q.Type == dnsmessage.TypeAAAA && !s.hasPhysicalIPv6.Load() {
+				return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
+			}
+			if s.upstream == nil {
+				return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+			}
+			var resp []byte
+			var rerr error
+			if pr, ok := s.upstream.(*PhysicalDoHResolver); ok {
+				resp, rerr = pr.ResolveDirectWithMode(ctx, rawQuery, dnsMode)
+			} else {
+				resp, rerr = s.upstream.ResolveDirect(ctx, rawQuery)
+			}
+			if rerr != nil || len(resp) == 0 {
+				return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+			}
+			return resp, nil
+		}
+	}
 
 	// Layer 1 (v1.2.1): Any domain in VPNBypassDomainSet U LearnedVPNBypassSet returns
 	// Real IP across ALL states (Armed, Grace, FailClosed), including A, AAAA (if
@@ -1797,6 +1866,12 @@ func (s *Server) HandleQuery(ctx context.Context, rawQuery []byte) ([]byte, erro
 // ResolveDirectA resolves real IPv4 A records for host over the physical upstream resolver,
 // rejecting sinkholed/bogon ISP DNS answers with ErrDNSSinkholed.
 func (s *Server) ResolveDirectA(ctx context.Context, host string) ([]netip.Addr, error) {
+	return s.ResolveDirectAWithMode(ctx, host, "")
+}
+
+// ResolveDirectAWithMode resolves real IPv4 A records for host over the physical upstream
+// resolver honoring an optional per-app dnsMode override ("auto", "localDHCP", or "encrypted").
+func (s *Server) ResolveDirectAWithMode(ctx context.Context, host string, dnsMode string) ([]netip.Addr, error) {
 	dom := normalizeDomain(host)
 	if dom == "" {
 		return nil, errors.New("empty host")
@@ -1823,17 +1898,29 @@ func (s *Server) ResolveDirectA(ctx context.Context, host string) ([]netip.Addr,
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.upstream.ResolveDirect(ctx, q)
+	var resp []byte
+	if pr, ok := s.upstream.(*PhysicalDoHResolver); ok {
+		resp, err = pr.ResolveDirectWithMode(ctx, q, dnsMode)
+	} else {
+		resp, err = s.upstream.ResolveDirect(ctx, q)
+	}
 	if err != nil {
 		return nil, err
 	}
 	domestic := IsDomesticDomain(dom)
-	if s.policy != nil {
-		switch s.policy.LookupDNSMode(dom) {
-		case policy.DNSModeLocalDHCP:
-			domestic = true
-		case policy.DNSModeEncrypted:
-			domestic = false
+	switch dnsMode {
+	case policy.DNSModeLocalDHCP:
+		domestic = true
+	case policy.DNSModeEncrypted:
+		domestic = false
+	default:
+		if s.policy != nil {
+			switch s.policy.LookupDNSMode(dom) {
+			case policy.DNSModeLocalDHCP:
+				domestic = true
+			case policy.DNSModeEncrypted:
+				domestic = false
+			}
 		}
 	}
 	var ips []netip.Addr

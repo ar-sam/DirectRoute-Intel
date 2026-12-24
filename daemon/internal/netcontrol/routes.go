@@ -58,15 +58,17 @@ type RouteManager struct {
 	runner RouteRunner
 	mu     sync.Mutex
 
-	utunName          string
-	utunGW            netip.Addr
-	utunPeer          netip.Addr
-	fakePrefix        netip.Prefix
-	captureInstalled  bool
+	utunName              string
+	utunGW                netip.Addr
+	utunPeer              netip.Addr
+	fakePrefix            netip.Prefix
+	captureInstalled      bool
 	phyIfScope            string
+	phyIfScopeIdx         int
 	phyIfScopeGW          netip.Addr
 	phyIfScopeCreatedByUs bool
 	vpnIfScope            string
+	vpnIfScopeIdx         int
 	vpnIfScopeCreatedByUs bool
 	managedProxyPeers     map[netip.Addr]netip.Addr // peerIP -> phyGW
 	managedExemptsPath    string
@@ -98,6 +100,13 @@ func (rm *RouteManager) SetLogger(fn func(level, component, format string, args 
 	rm.mu.Lock()
 	rm.logFn = fn
 	rm.mu.Unlock()
+}
+
+func (rm *RouteManager) logWarnLocked(format string, args ...any) {
+	fn := rm.logFn
+	if fn != nil {
+		fn("WARN", "routes", format, args...)
+	}
 }
 
 func (rm *RouteManager) logWarn(format string, args ...any) {
@@ -217,63 +226,99 @@ func hasVPNIfScopeRoute(v4Routes []routeEntry, ifIdx int) bool {
 	return false
 }
 
+func isRouteExistsErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "file exists")
+}
+
+// EnsureIfScopeRoutes verifies the LIVE kernel RIB (never trusting cached interface names alone)
+// and installs default -ifscope routes for both physical and VPN interfaces when missing.
+// Uses `-interface <vpnIF> -ifscope <vpnIF>` (never a gateway IP) so OpenVPN topology subnet,
+// WireGuard, Amnezia, and Happ behave uniformly without capture-route collisions.
 func (rm *RouteManager) EnsureIfScopeRoutes(ctx context.Context, phyIF string, phyGW netip.Addr, vpnIF string) error {
+	return rm.ensureIfScopeRoutes(ctx, phyIF, phyGW, vpnIF, netip.Addr{}, false)
+}
+
+func (rm *RouteManager) EnsureIfScopeRoutesWithIP(ctx context.Context, phyIF string, phyGW netip.Addr, vpnIF string, vpnIP netip.Addr) error {
+	return rm.ensureIfScopeRoutes(ctx, phyIF, phyGW, vpnIF, vpnIP, true)
+}
+
+func (rm *RouteManager) ensureIfScopeRoutes(ctx context.Context, phyIF string, phyGW netip.Addr, vpnIF string, vpnIP netip.Addr, requireVPNIPv4 bool) error {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 
 	v4Routes := rm.getV4Routes()
+	phyIdx := rm.getIfaceIndex(phyIF)
+	vpnIdx := rm.getIfaceIndex(vpnIF)
 
-	if rm.phyIfScope != "" && (rm.phyIfScope != phyIF || rm.phyIfScopeGW != phyGW) {
-		if rm.phyIfScopeCreatedByUs {
+	if rm.phyIfScope != "" && (rm.phyIfScope != phyIF || rm.phyIfScopeGW != phyGW || (rm.phyIfScopeIdx > 0 && phyIdx > 0 && rm.phyIfScopeIdx != phyIdx)) {
+		if rm.phyIfScopeCreatedByUs && rm.getIfaceIndex(rm.phyIfScope) > 0 {
 			_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", "default", "-ifscope", rm.phyIfScope)
 			rm.lastMutAt = time.Now()
 		}
 		rm.phyIfScope = ""
+		rm.phyIfScopeIdx = 0
 		rm.phyIfScopeGW = netip.Addr{}
 		rm.phyIfScopeCreatedByUs = false
 	}
 
-	if phyIF != "" && phyGW.IsValid() && !phyGW.IsUnspecified() {
-		if !(rm.phyIfScope == phyIF && rm.phyIfScopeGW == phyGW && rm.phyIfScopeCreatedByUs) {
-			phyIdx := rm.getIfaceIndex(phyIF)
-			if hasPhyIfScopeRoute(v4Routes, phyIdx, phyGW) {
-				// Leave macOS's own configd -ifscope route completely untouched
+	if phyIF != "" && phyGW.IsValid() && !phyGW.IsUnspecified() && phyIdx > 0 {
+		if hasPhyIfScopeRoute(v4Routes, phyIdx, phyGW) {
+			// Preserve existing -ifscope route (macOS configd or already installed by us).
+			if rm.phyIfScope != phyIF || rm.phyIfScopeGW != phyGW || rm.phyIfScopeIdx != phyIdx {
 				rm.phyIfScope = phyIF
+				rm.phyIfScopeIdx = phyIdx
 				rm.phyIfScopeGW = phyGW
 				rm.phyIfScopeCreatedByUs = false
-			} else {
-				if err := rm.runner.RunRoute(ctx, "-n", "add", "-net", "default", phyGW.String(), "-ifscope", phyIF); err != nil {
-					return err
-				}
-				rm.phyIfScope = phyIF
-				rm.phyIfScopeGW = phyGW
-				rm.phyIfScopeCreatedByUs = true
+			}
+		} else {
+			err := rm.runner.RunRoute(ctx, "-n", "add", "-net", "default", phyGW.String(), "-ifscope", phyIF)
+			if err != nil && !isRouteExistsErr(err) {
+				return err
+			}
+			rm.phyIfScope = phyIF
+			rm.phyIfScopeIdx = phyIdx
+			rm.phyIfScopeGW = phyGW
+			// Never claim ownership on EEXIST (configd or another agent created it).
+			rm.phyIfScopeCreatedByUs = (err == nil)
+			if err == nil {
 				rm.lastMutAt = time.Now()
 			}
 		}
 	}
 
-	if rm.vpnIfScope != "" && rm.vpnIfScope != vpnIF {
-		if rm.vpnIfScopeCreatedByUs {
+	if rm.vpnIfScope != "" && (rm.vpnIfScope != vpnIF || (rm.vpnIfScopeIdx > 0 && vpnIdx > 0 && rm.vpnIfScopeIdx != vpnIdx)) {
+		if rm.vpnIfScopeCreatedByUs && rm.getIfaceIndex(rm.vpnIfScope) > 0 {
 			_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", "default", "-ifscope", rm.vpnIfScope)
 			rm.lastMutAt = time.Now()
 		}
 		rm.vpnIfScope = ""
+		rm.vpnIfScopeIdx = 0
 		rm.vpnIfScopeCreatedByUs = false
 	}
 
-	if vpnIF != "" {
-		if !(rm.vpnIfScope == vpnIF && rm.vpnIfScopeCreatedByUs) {
-			vpnIdx := rm.getIfaceIndex(vpnIF)
-			if hasVPNIfScopeRoute(v4Routes, vpnIdx) {
+	// Only install VPN -ifscope route when vpnIdx is valid and (when required) IPv4 is assigned.
+	vpnReady := vpnIF != "" && vpnIdx > 0 && (!requireVPNIPv4 || vpnIP.Unmap().Is4())
+	if vpnReady {
+		if hasVPNIfScopeRoute(v4Routes, vpnIdx) {
+			if rm.vpnIfScope != vpnIF || rm.vpnIfScopeIdx != vpnIdx {
 				rm.vpnIfScope = vpnIF
+				rm.vpnIfScopeIdx = vpnIdx
 				rm.vpnIfScopeCreatedByUs = false
-			} else {
-				if err := rm.runner.RunRoute(ctx, "-n", "add", "-net", "default", "-interface", vpnIF, "-ifscope", vpnIF); err != nil {
-					return err
-				}
-				rm.vpnIfScope = vpnIF
-				rm.vpnIfScopeCreatedByUs = true
+			}
+		} else {
+			err := rm.runner.RunRoute(ctx, "-n", "add", "-net", "default", "-interface", vpnIF, "-ifscope", vpnIF)
+			if err != nil && !isRouteExistsErr(err) {
+				return err
+			}
+			rm.vpnIfScope = vpnIF
+			rm.vpnIfScopeIdx = vpnIdx
+			// Never claim ownership on EEXIST (VPN client or configd created it).
+			rm.vpnIfScopeCreatedByUs = (err == nil)
+			if err == nil {
 				rm.lastMutAt = time.Now()
 			}
 		}
@@ -400,16 +445,20 @@ func (rm *RouteManager) InstallCaptureRoutes(ctx context.Context, utunName strin
 	for _, q := range CaptureV6Quadrants {
 		_ = rm.runner.RunRoute(ctx, "-n", "delete", "-inet6", "-net", q)
 		if err := rm.runner.RunRoute(ctx, "-n", "add", "-inet6", "-net", q, "-interface", utunName); err != nil {
-			rm.logWarn("install ipv6 quadrant %s on %s failed: %v", q, utunName, err)
+			rm.logWarnLocked("install ipv6 quadrant %s on %s failed: %v", q, utunName, err)
 			if firstV6Err == nil {
 				firstV6Err = fmt.Errorf("ipv6 quadrant %s: %w", q, err)
 			}
 		}
 	}
+	if firstV6Err != nil {
+		rm.flushCaptureLocked(ctx)
+		return firstV6Err
+	}
 	rm.utunName = utunName
 	rm.captureInstalled = true
 	rm.lastMutAt = time.Now()
-	return firstV6Err
+	return nil
 }
 
 // ReapplyUTUNRoute verifies/re-applies the utun point-to-point IP and Fake-IP /16 route
@@ -422,10 +471,7 @@ func (rm *RouteManager) ReapplyUTUNRoute(ctx context.Context, utunName string, g
 	return err
 }
 
-// BringUTUNDown removes the Fake-IP /16 route and brings the utun interface down for clean Standby.
-func (rm *RouteManager) BringUTUNDown(ctx context.Context) {
-	rm.mu.Lock()
-	defer rm.mu.Unlock()
+func (rm *RouteManager) bringUTUNDownLocked(ctx context.Context) {
 	if rm.fakePrefix.IsValid() {
 		_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", rm.fakePrefix.String())
 		rm.fakePrefix = netip.Prefix{}
@@ -436,6 +482,14 @@ func (rm *RouteManager) BringUTUNDown(ctx context.Context) {
 	rm.utunGW = netip.Addr{}
 	rm.utunPeer = netip.Addr{}
 	rm.lastMutAt = time.Now()
+}
+
+// BringUTUNDown removes the Fake-IP /16 route and brings DirectRoute's utun interface down.
+// Intentionally does NOT clear vpnIfScope metadata because the VPN's utun may still be alive.
+func (rm *RouteManager) BringUTUNDown(ctx context.Context) {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	rm.bringUTUNDownLocked(ctx)
 }
 
 func (rm *RouteManager) FlushCaptureRoutes(ctx context.Context) {
@@ -464,30 +518,26 @@ func (rm *RouteManager) FlushAll(ctx context.Context) {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	rm.flushCaptureLocked(ctx)
-	if rm.fakePrefix.IsValid() {
-		_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", rm.fakePrefix.String())
-		rm.fakePrefix = netip.Prefix{}
-		rm.utunGW = netip.Addr{}
-		rm.utunPeer = netip.Addr{}
-		rm.lastMutAt = time.Now()
-	}
+	rm.bringUTUNDownLocked(ctx)
 	for ip := range rm.managedProxyPeers {
 		_ = rm.runner.RunRoute(ctx, "-n", "delete", "-host", ip.String())
 		delete(rm.managedProxyPeers, ip)
 	}
 	rm.saveManagedExemptsLocked()
 	if rm.vpnIfScope != "" {
-		if rm.vpnIfScopeCreatedByUs {
+		if rm.vpnIfScopeCreatedByUs && rm.getIfaceIndex(rm.vpnIfScope) > 0 {
 			_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", "default", "-ifscope", rm.vpnIfScope)
 		}
 		rm.vpnIfScope = ""
+		rm.vpnIfScopeIdx = 0
 		rm.vpnIfScopeCreatedByUs = false
 	}
 	if rm.phyIfScope != "" {
-		if rm.phyIfScopeCreatedByUs {
+		if rm.phyIfScopeCreatedByUs && rm.getIfaceIndex(rm.phyIfScope) > 0 {
 			_ = rm.runner.RunRoute(ctx, "-n", "delete", "-net", "default", "-ifscope", rm.phyIfScope)
 		}
 		rm.phyIfScope = ""
+		rm.phyIfScopeIdx = 0
 		rm.phyIfScopeGW = netip.Addr{}
 		rm.phyIfScopeCreatedByUs = false
 	}

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MainWindowView: View {
   @ObservedObject var store: Store
@@ -51,7 +52,7 @@ private struct SidebarView: View {
         VStack(alignment: .leading, spacing: 2) {
           Text("DirectRoute")
             .font(.system(size: 16, weight: .semibold))
-          Text("v1.2.1")
+          Text("v1.3.1")
             .font(.system(size: 11))
             .foregroundColor(.secondary)
         }
@@ -709,13 +710,18 @@ private struct DestinationsSectionView: View {
       // Header + Profile Controls
       HStack(spacing: 10) {
         VStack(alignment: .leading, spacing: 2) {
-          Text(store.t("مقصدها و بسته‌های آماده", "Destinations & Presets"))
+          Text(store.t("مقصدها و اپلیکیشن‌ها", "Destinations & Apps"))
             .font(.system(size: 22, weight: .bold))
           Text(
-            store.t(
-              "تعیین کنید کدام سایت‌ها یا بازه‌های IP مستقیم، فقط از VPN یا مسدود باشند.",
-              "Choose which domains, subdomains, or IP ranges go Direct, stay in VPN, or are Blocked."
-            )
+            store.destinationsTab == .domains
+              ? store.t(
+                "تعیین کنید کدام سایت‌ها یا بازه‌های IP مستقیم، فقط از VPN یا مسدود باشند.",
+                "Choose which domains, subdomains, or IP ranges go Direct, stay in VPN, or are Blocked."
+              )
+              : store.t(
+                "اپلیکیشن‌هایی را انتخاب کنید که تمام ترافیکشان (بدون نیاز به لیست دامنه) مستقیم روی اینترنت اصلی برود.",
+                "Choose apps whose traffic bypasses VPN directly over your local internet connection."
+              )
           )
           .font(.system(size: 12))
           .foregroundColor(.secondary)
@@ -745,18 +751,31 @@ private struct DestinationsSectionView: View {
         .buttonStyle(.bordered)
         .help(store.t("ساخت پروفایل جدید", "New profile"))
 
-        Button {
-          showImportExport = true
-        } label: {
-          HStack(spacing: 4) {
-            Image(systemName: "square.and.arrow.down")
-            Text(store.t("ورود / خروجی", "Import / Export"))
+        if store.destinationsTab == .domains {
+          Button {
+            showImportExport = true
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: "square.and.arrow.down")
+              Text(store.t("ورود / خروجی", "Import / Export"))
+            }
+            .font(.system(size: 12))
           }
-          .font(.system(size: 12))
+          .buttonStyle(.bordered)
         }
-        .buttonStyle(.bordered)
       }
 
+      // Segmented Switcher: Domains & IPs | Applications
+      Picker("", selection: $store.destinationsTab) {
+        Text(store.t("دامنه‌ها و IPها", "Domains & IPs")).tag(DestinationsTab.domains)
+        Text(store.t("اپلیکیشن‌ها", "Applications")).tag(DestinationsTab.applications)
+      }
+      .pickerStyle(.segmented)
+      .frame(width: 280)
+
+      if store.destinationsTab == .applications {
+        ExcludedAppsView(store: store)
+      } else {
       // Add Rule Bar
       VStack(alignment: .leading, spacing: 6) {
         HStack(spacing: 8) {
@@ -1003,6 +1022,7 @@ private struct DestinationsSectionView: View {
           .buttonStyle(.borderless)
         }
       }
+      }
     }
     .padding(22)
     .sheet(isPresented: $showImportExport) {
@@ -1029,6 +1049,538 @@ private struct DestinationsSectionView: View {
       newRuleExactOnly = false
       newRuleDNSMode = .auto
     }
+  }
+}
+
+// MARK: - Per-App VPN Exclusion View (v1.3.0)
+
+private struct ExcludedAppsView: View {
+  @ObservedObject var store: Store
+  @State private var searchText = ""
+  @State private var isDropTargeted = false
+
+  private var addedPathsLower: Set<String> {
+    Set(store.activeProfile.excludedApps.map { $0.bundlePath.lowercased() })
+  }
+
+  private var filteredDiscovered: [DiscoveredApp] {
+    let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let existing = addedPathsLower
+    return store.excludedAppDiscovery.filter { app in
+      if existing.contains(app.canonicalPath.lowercased()) { return false }
+      guard !q.isEmpty else { return true }
+      return app.displayName.lowercased().contains(q)
+        || app.bundleID.lowercased().contains(q)
+        || app.canonicalPath.lowercased().contains(q)
+    }
+  }
+
+  private var runningDiscovered: [DiscoveredApp] {
+    filteredDiscovered.filter(\.isRunning)
+  }
+
+  private var otherDiscovered: [DiscoveredApp] {
+    filteredDiscovered.filter { !$0.isRunning }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      // Toolbar: Search, Refresh, Choose .app…
+      HStack(spacing: 8) {
+        HStack(spacing: 6) {
+          Image(systemName: "magnifyingglass")
+            .foregroundColor(.secondary)
+            .font(.system(size: 12))
+          TextField(
+            store.t("جست‌وجو در اپلیکیشن‌ها…", "Search applications…"),
+            text: $searchText
+          )
+          .textFieldStyle(.plain)
+          .font(.system(size: 12))
+          if !searchText.isEmpty {
+            Button {
+              searchText = ""
+            } label: {
+              Image(systemName: "xmark.circle.fill")
+                .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+          }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.secondary.opacity(0.09))
+        .cornerRadius(7)
+        .frame(maxWidth: 260)
+
+        Spacer()
+
+        Button {
+          store.refreshDiscoveredApps()
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "arrow.clockwise")
+            Text(store.t("بازخوانی", "Refresh"))
+          }
+          .font(.system(size: 12))
+        }
+        .buttonStyle(.bordered)
+
+        Button {
+          chooseAppBundle { url in
+            _ = store.addExcludedApp(url: url)
+          }
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "plus.app")
+            Text(store.t("انتخاب .app…", "Choose .app…"))
+          }
+          .font(.system(size: 12, weight: .medium))
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(.teal)
+      }
+
+      if let err = store.excludedAppError {
+        InfoBanner(color: .red, icon: "exclamationmark.triangle.fill", text: err) {
+          store.excludedAppError = nil
+        }
+      }
+
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          // Added Excluded Apps Section
+          VStack(alignment: .leading, spacing: 6) {
+            HStack {
+              Text(
+                store.t(
+                  "اپلیکیشن‌های استثناشده (\(store.activeProfile.excludedApps.count)/\(ExcludedAppDTO.maxPerProfile))",
+                  "Excluded Apps (\(store.activeProfile.excludedApps.count)/\(ExcludedAppDTO.maxPerProfile))"
+                )
+              )
+              .font(.system(size: 13, weight: .semibold))
+              Spacer()
+              Text(
+                store.t(
+                  "می‌توانید فایل .app را به این بخش بکشید و رها کنید",
+                  "Drag & drop .app bundles here"
+                )
+              )
+              .font(.system(size: 11))
+              .foregroundColor(.secondary)
+            }
+
+            if store.activeProfile.excludedApps.isEmpty {
+              VStack(spacing: 6) {
+                Image(systemName: "app.dashed")
+                  .font(.system(size: 24))
+                  .foregroundColor(.secondary)
+                Text(
+                  store.t(
+                    "هنوز هیچ اپلیکیشنی استثنا نشده است.",
+                    "No excluded apps added yet."
+                  )
+                )
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+              }
+              .frame(maxWidth: .infinity)
+              .padding(.vertical, 18)
+              .background(Color.secondary.opacity(0.05))
+              .cornerRadius(9)
+            } else {
+              LazyVStack(spacing: 6) {
+                ForEach(store.activeProfile.excludedApps) { app in
+                  ExcludedAppRowView(
+                    store: store,
+                    app: app,
+                    discovered: store.excludedAppDiscovery.first(where: {
+                      $0.canonicalPath.lowercased() == app.bundlePath.lowercased()
+                    }),
+                    onRelink: {
+                      chooseAppBundle { url in
+                        _ = store.relinkExcludedApp(id: app.id, newURL: url)
+                      }
+                    }
+                  )
+                }
+              }
+            }
+          }
+
+          Divider()
+
+          // Running Now Section
+          if !runningDiscovered.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+              Text(store.t("در حال اجرا", "Running Now"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.teal)
+              LazyVStack(spacing: 5) {
+                ForEach(runningDiscovered) { app in
+                  DiscoveredAppRowView(store: store, app: app)
+                }
+              }
+            }
+          }
+
+          // Installed Applications Section
+          VStack(alignment: .leading, spacing: 6) {
+            Text(store.t("اپلیکیشن‌های نصب‌شده", "Installed Applications"))
+              .font(.system(size: 12, weight: .semibold))
+              .foregroundColor(.secondary)
+            if otherDiscovered.isEmpty {
+              Text(
+                store.excludedAppDiscovery.isEmpty
+                  ? store.t("در حال اسکن اپلیکیشن‌ها…", "Scanning applications…")
+                  : store.t("مورد دیگری با این فیلتر یافت نشد.", "No other apps match this filter.")
+              )
+              .font(.system(size: 11))
+              .foregroundColor(.secondary)
+              .padding(.vertical, 8)
+            } else {
+              LazyVStack(spacing: 5) {
+                ForEach(otherDiscovered) { app in
+                  DiscoveredAppRowView(store: store, app: app)
+                }
+              }
+            }
+          }
+        }
+        .padding(.vertical, 2)
+      }
+      .padding(8)
+      .background(
+        RoundedRectangle(cornerRadius: 10)
+          .fill(isDropTargeted ? Color.teal.opacity(0.08) : Color.clear)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 10)
+          .stroke(
+            isDropTargeted ? Color.teal : Color.clear,
+            style: StrokeStyle(lineWidth: 2, dash: [6, 4])
+          )
+      )
+      .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
+        handleDrop(providers: providers)
+      }
+    }
+    .onAppear {
+      if store.excludedAppDiscovery.isEmpty {
+        store.refreshDiscoveredApps()
+      }
+    }
+  }
+
+  private func chooseAppBundle(onSelect: @escaping (URL) -> Void) {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.applicationBundle]
+    panel.allowsMultipleSelection = false
+    panel.canChooseDirectories = false
+    panel.canChooseFiles = true
+    panel.treatsFilePackagesAsDirectories = false
+    panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+    panel.prompt = store.t("انتخاب", "Choose")
+    if panel.runModal() == .OK, let url = panel.url {
+      onSelect(url)
+    }
+  }
+
+  private func handleDrop(providers: [NSItemProvider]) -> Bool {
+    var handled = false
+    for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+      handled = true
+      provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+        let url: URL?
+        if let data = item as? Data {
+          url = URL(dataRepresentation: data, relativeTo: nil)
+        } else if let nsURL = item as? URL {
+          url = nsURL
+        } else {
+          url = nil
+        }
+        guard let targetURL = url else { return }
+        DispatchQueue.main.async {
+          _ = store.addExcludedApp(url: targetURL)
+        }
+      }
+    }
+    return handled
+  }
+}
+
+private struct ExcludedAppRowView: View {
+  @ObservedObject var store: Store
+  let app: ExcludedAppDTO
+  let discovered: DiscoveredApp?
+  let onRelink: () -> Void
+
+  private var runtimeStatus: ExcludedAppRuntimeStatus? {
+    store.excludedAppStatus(for: app.id)
+  }
+
+  private var appIcon: NSImage {
+    if let icon = discovered?.icon { return icon }
+    let img = NSWorkspace.shared.icon(forFile: app.bundlePath)
+    img.size = NSSize(width: 28, height: 28)
+    return img
+  }
+
+  private var state: ExcludedAppState {
+    if let st = runtimeStatus { return st.state }
+    return FileManager.default.fileExists(atPath: app.bundlePath) ? .stopped : .missing
+  }
+
+  private var pidCount: Int {
+    runtimeStatus?.activePIDs.count ?? 0
+  }
+
+  private var isElectron: Bool {
+    discovered?.isElectronOrChromium ?? false
+  }
+
+  private var usesSharedDaemon: Bool {
+    if let d = discovered { return d.usesSharedSystemDaemon }
+    let id = app.bundleID.lowercased()
+    return id == "com.apple.appstore" || id == "com.apple.photos"
+      || id == "com.apple.mail" || id == "com.apple.podcasts"
+  }
+
+  private var isHeavyBrowser: Bool {
+    if let d = discovered { return d.isHeavyBrowser }
+    let id = app.bundleID.lowercased()
+    return id.contains("chrome") || id.contains("brave") || id.contains("edgemac")
+      || id.contains("thebrowser") || id.contains("firefox") || id.contains("opera")
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      HStack(spacing: 10) {
+        Toggle(
+          "",
+          isOn: Binding(
+            get: { app.enabled },
+            set: { enabled in
+              var copy = app
+              copy.enabled = enabled
+              store.updateExcludedApp(copy)
+            }
+          )
+        )
+        .labelsHidden()
+        .toggleStyle(.switch)
+        .scaleEffect(0.8)
+
+        Image(nsImage: appIcon)
+          .resizable()
+          .frame(width: 26, height: 26)
+
+        VStack(alignment: .leading, spacing: 1) {
+          HStack(spacing: 6) {
+            Text(app.displayName)
+              .font(.system(size: 13, weight: .semibold))
+              .foregroundColor(app.enabled ? .primary : .secondary)
+
+            Text(L10n.excludedAppStateLabel(state, pidCount: pidCount, fa: store.fa))
+              .font(.system(size: 10, weight: .medium))
+              .padding(.horizontal, 6)
+              .padding(.vertical, 2)
+              .background(stateColor.opacity(0.14))
+              .foregroundColor(stateColor)
+              .cornerRadius(5)
+
+            if isElectron {
+              Text(store.t("شامل Helperها", "Helpers incl."))
+                .font(.system(size: 10, weight: .medium))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Color.indigo.opacity(0.12))
+                .foregroundColor(.indigo)
+                .cornerRadius(5)
+            }
+          }
+
+          Text(app.bundleID.isEmpty ? app.bundlePath : app.bundleID)
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundColor(.secondary)
+            .lineLimit(1)
+        }
+
+        Spacer()
+
+        if state == .missing {
+          Button(store.t("اتصال مجدد مسیر…", "Relink…")) {
+            onRelink()
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+        }
+
+        Picker(
+          "",
+          selection: Binding(
+            get: { app.dnsMode },
+            set: { mode in
+              var copy = app
+              copy.dnsMode = mode
+              store.updateExcludedApp(copy)
+            }
+          )
+        ) {
+          ForEach(DNSMode.allCases, id: \.self) { mode in
+            Text(L10n.dnsModeLabel(mode, fa: store.fa)).tag(mode)
+          }
+        }
+        .labelsHidden()
+        .frame(width: 112)
+        .help(store.t("حالت DNS برای این اپلیکیشن", "DNS mode for this app"))
+
+        Button {
+          store.removeExcludedApp(id: app.id)
+        } label: {
+          Image(systemName: "trash")
+            .foregroundColor(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .help(store.t("حذف", "Remove"))
+      }
+
+      if usesSharedDaemon {
+        HStack(spacing: 5) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .font(.system(size: 10))
+            .foregroundColor(.orange)
+          Text(L10n.sharedSystemDaemonWarning(fa: store.fa))
+            .font(.system(size: 10.5))
+            .foregroundColor(.orange)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.leading, 40)
+      }
+
+      if isHeavyBrowser {
+        Text(L10n.heavyBrowserMTUHint(fa: store.fa))
+          .font(.system(size: 10))
+          .foregroundColor(.secondary)
+          .padding(.leading, 40)
+      }
+
+      if let err = runtimeStatus?.lastError, !err.isEmpty {
+        Text(err)
+          .font(.system(size: 10.5))
+          .foregroundColor(.red)
+          .padding(.leading, 40)
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 8)
+    .background(Color.secondary.opacity(0.06))
+    .cornerRadius(8)
+  }
+
+  private var stateColor: Color {
+    switch state {
+    case .running: return .green
+    case .stopped: return .secondary
+    case .missing: return .orange
+    case .rejected: return .red
+    }
+  }
+}
+
+private struct DiscoveredAppRowView: View {
+  @ObservedObject var store: Store
+  let app: DiscoveredApp
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 10) {
+        Image(nsImage: app.icon)
+          .resizable()
+          .frame(width: 24, height: 24)
+          .opacity(app.isSelectable ? 1.0 : 0.6)
+
+        VStack(alignment: .leading, spacing: 1) {
+          HStack(spacing: 6) {
+            Text(app.displayName)
+              .font(.system(size: 12.5, weight: .medium))
+              .foregroundColor(app.isSelectable ? .primary : .secondary)
+
+            if app.isRunning {
+              Text(store.t("در حال اجرا", "Running"))
+                .font(.system(size: 9.5, weight: .semibold))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.green.opacity(0.14))
+                .foregroundColor(.green)
+                .cornerRadius(4)
+            }
+
+            if app.isElectronOrChromium {
+              Text("Helper")
+                .font(.system(size: 9.5, weight: .medium))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.indigo.opacity(0.12))
+                .foregroundColor(.indigo)
+                .cornerRadius(4)
+            }
+
+            if app.isBlockedSafari {
+              HStack(spacing: 3) {
+                Image(systemName: "lock.fill")
+                  .font(.system(size: 9))
+                Text(store.t("غیرقابل انتخاب", "Not Selectable"))
+                  .font(.system(size: 9.5, weight: .semibold))
+              }
+              .padding(.horizontal, 5)
+              .padding(.vertical, 1)
+              .background(Color.orange.opacity(0.16))
+              .foregroundColor(.orange)
+              .cornerRadius(4)
+            } else if app.isProtectedSystem {
+              Text(store.t("محافظت‌شده", "Protected"))
+                .font(.system(size: 9.5, weight: .medium))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.secondary.opacity(0.14))
+                .foregroundColor(.secondary)
+                .cornerRadius(4)
+            }
+          }
+
+          Text(app.bundleID.isEmpty ? app.canonicalPath : app.bundleID)
+            .font(.system(size: 10, design: .monospaced))
+            .foregroundColor(.secondary)
+            .lineLimit(1)
+        }
+
+        Spacer()
+
+        if app.isSelectable {
+          Button {
+            _ = store.addExcludedApp(app)
+          } label: {
+            Text(store.t("+ استثنا کردن", "+ Exclude"))
+              .font(.system(size: 11, weight: .medium))
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+        }
+      }
+
+      if app.isBlockedSafari {
+        Text(L10n.safariBlockedReason(fa: store.fa))
+          .font(.system(size: 10))
+          .foregroundColor(.orange)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.leading, 34)
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 6)
+    .background(Color.secondary.opacity(app.isSelectable ? 0.04 : 0.06))
+    .cornerRadius(7)
   }
 }
 
@@ -1653,12 +2205,7 @@ private struct CompatibilitySectionView: View {
             VStack(alignment: .leading, spacing: 3) {
               Text(store.t("Kill-Switch سخت‌گیرانه (Strict Kill-Switch)", "Strict Kill-Switch"))
                 .font(.system(size: 13, weight: .medium))
-              Text(
-                store.t(
-                  "پس از پایان پنجره انتقال ۵ تا ۸ ثانیه‌ای VPN، ترافیک VPN و نامشخص (unlisted) در حالت Fail-Closed مسدود می‌ماند تا نشتی رخ ندهد. قوانین مستقیم صریح شما (ActionDirect)، پروسه‌های تأییدشدهٔ VPN و دامنه‌های سرور VPN معاف هستند. در صورت قفل شدن اتصال VPN می‌توانید آن را موقتاً ۶۰ ثانیه متوقف یا دامنهٔ سرور را معاف کنید.",
-                  "Stays fail-closed for VPN and unlisted traffic after the grace window to prevent leaks. Explicit Direct rules (ActionDirect), verified VPN processes, and configured/learned VPN server domains stay exempted. If a VPN is ever blocked, use the alert banner to exempt its domain or pause Kill Switch for 60s."
-                )
-              )
+              Text(L10n.strictKillSwitchDescription(fa: store.fa))
               .font(.system(size: 11))
               .foregroundColor(.secondary)
               .fixedSize(horizontal: false, vertical: true)
@@ -2091,6 +2638,76 @@ private struct DiagnosticsSectionView: View {
         )
       }
 
+      // Live Excluded App Processes Card
+      if !store.activeProfile.excludedApps.isEmpty {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack {
+            Text(store.t("پردازش‌های اپلیکیشن‌های استثناشده", "Excluded App Processes"))
+              .font(.system(size: 13, weight: .semibold))
+            Spacer()
+            Text(
+              store.t(
+                "\(store.runningExcludedAppCount) از \(store.activeProfile.excludedApps.count) در حال اجرا",
+                "\(store.runningExcludedAppCount) of \(store.activeProfile.excludedApps.count) running"
+              )
+            )
+            .font(.system(size: 11))
+            .foregroundColor(.secondary)
+          }
+
+          VStack(spacing: 5) {
+            ForEach(store.activeProfile.excludedApps) { app in
+              let st = store.excludedAppStatus(for: app.id)
+              let state = st?.state ?? .stopped
+              let pids = st?.activePIDs ?? []
+              let flows = st?.directFlows ?? 0
+              let hits = st?.mruHits ?? 0
+              let misses = st?.mruMisses ?? 0
+              let total = hits + misses
+              let hitRate = total > 0 ? String(format: "%.0f%%", (Double(hits) / Double(total)) * 100.0) : "—"
+
+              VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                  Circle()
+                    .fill(excludedStateColor(state))
+                    .frame(width: 7, height: 7)
+                  Text(app.displayName)
+                    .font(.system(size: 12, weight: .medium))
+                  Text(L10n.excludedAppStateLabel(state, pidCount: pids.count, fa: store.fa))
+                    .font(.system(size: 10))
+                    .foregroundColor(excludedStateColor(state))
+                  Spacer()
+                  if !pids.isEmpty {
+                    Text("PIDs: \(pids.prefix(4).map(String.init).joined(separator: ", "))\(pids.count > 4 ? "…" : "")")
+                      .font(.system(size: 10, design: .monospaced))
+                      .foregroundColor(.secondary)
+                  }
+                  Text("Flows: \(flows)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                  Text("MRU: \(hitRate)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                }
+                if let err = st?.lastError, !err.isEmpty {
+                  Text(err)
+                    .font(.system(size: 10))
+                    .foregroundColor(.red)
+                    .padding(.leading, 15)
+                }
+              }
+              .padding(.horizontal, 8)
+              .padding(.vertical, 5)
+              .background(Color(NSColor.controlBackgroundColor))
+              .cornerRadius(6)
+            }
+          }
+        }
+        .padding(12)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(10)
+      }
+
       // Logs Toolbar
       HStack(spacing: 10) {
         Text(store.t("گزارش‌های زنده", "Live Logs"))
@@ -2262,6 +2879,15 @@ private struct DiagnosticsSectionView: View {
     case "ERROR", "ERR": return .red
     case "WARN", "WARNING": return .orange
     default: return .teal
+    }
+  }
+
+  private func excludedStateColor(_ state: ExcludedAppState) -> Color {
+    switch state {
+    case .running: return .green
+    case .stopped: return .secondary
+    case .missing: return .orange
+    case .rejected: return .red
     }
   }
 }

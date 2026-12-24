@@ -37,6 +37,7 @@ xcrun --sdk macosx swiftc \
     "$ROOT/source/Models.swift" \
     "$ROOT/source/Localization.swift" \
     "$ROOT/source/DaemonClient.swift" \
+    "$ROOT/source/AppDiscovery.swift" \
     "$ROOT/tests/test_swift_models.swift" \
     -o "$TMP_SWIFT_BIN"
 "$TMP_SWIFT_BIN"
@@ -52,7 +53,7 @@ xcrun --sdk macosx swiftc \
     -o "$TMP_DISCOVERY_BIN"
 "$TMP_DISCOVERY_BIN"
 
-echo "==> [4/4] Verifying DirectRoute-1.2.1.pkg (CDHash, codesign, otool -L, plutil)"
+echo "==> [4/4] Verifying DirectRoute-1.3.1.pkg (CDHash, codesign, otool -L, plutil)"
 PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/tests/test_pkg_verify.py"
 
 echo "ALL_AUTOMATED_CHECKS_PASS"

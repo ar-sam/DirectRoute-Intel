@@ -135,7 +135,7 @@ func TestFilterVPNPIDsAndNetConfigMonitor(t *testing.T) {
 		{PID: 21, Proto: 6, LocalPort: 443, IsListen: false, ProcName: "ssh"},
 	}
 	got := filterVPNPIDs(procs, eps, []uint16{10808, 10820}, 999)
-	want := []int{10, 11, 12, 13, 18, 19, 20}
+	want := []int{10, 11, 13, 18, 19, 20}
 	if len(got) != len(want) {
 		t.Fatalf("filterVPNPIDs got %v, want %v", got, want)
 	}
@@ -301,15 +301,20 @@ func TestV121ThreeTierVPNProcessClassifierAndCache(t *testing.T) {
 	defer SetCustomVPNBinaryPaths(nil)
 
 	cases := []ProcessInfo{
-		{PID: 90001, Name: "neagent", Path: "/usr/libexec/neagent"},
 		{PID: 90002, Name: "OpenVPN Connect ", Path: "/Applications/OpenVPN Connect/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect Helper"},
-		{PID: 90003, Name: "custom-appex", Path: "/Applications/MyVPN.app/Contents/PlugIns/TunnelExt.appex/Contents/MacOS/TunnelExt"},
 		{PID: 90004, Name: "amneziavpn", Path: "/Applications/AmneziaVPN.app/Contents/MacOS/AmneziaVPN"},
 		{PID: 90005, Name: "charon", Path: "/usr/local/libexec/ipsec/charon"},
 		{PID: 90006, Name: "wireguard", Path: "/usr/local/bin/wireguard"},
 		{PID: 90007, Name: "tailscaled", Path: "/usr/local/bin/tailscaled"},
 		{PID: 90008, Name: "mullvad-daemon", Path: "/Applications/Mullvad VPN.app/Contents/Resources/mullvad-daemon"},
 		{PID: 90009, Name: "hiddify", Path: "/Applications/Hiddify.app/Contents/MacOS/hiddify"},
+	}
+	// Verify generic neagent and unverified .appex are NOT blindly matched.
+	if IsVPNProcessCached(ProcessInfo{PID: 90001, Name: "neagent", Path: "/usr/libexec/neagent"}) {
+		t.Fatal("neagent must NOT be blindly classified as a VPN process")
+	}
+	if IsVPNProcessCached(ProcessInfo{PID: 90003, Name: "custom-appex", Path: "/Applications/MyVPN.app/Contents/PlugIns/TunnelExt.appex/Contents/MacOS/TunnelExt"}) {
+		t.Fatal("unverified .appex without packet-tunnel Info.plist must NOT be blindly classified as a VPN process")
 	}
 	for _, p := range cases {
 		if !IsVPNProcessCached(p) {

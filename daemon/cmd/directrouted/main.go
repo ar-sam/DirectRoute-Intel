@@ -29,7 +29,9 @@ import (
 
 const (
 	defaultEgressPath = "/Library/PrivilegedHelperTools/direct-egress"
-	daemonVersion     = "1.2.1"
+	defaultPIDFile    = "/var/run/co.directroute/directrouted.pid"
+	defaultErrLogPath = "/var/log/co.directroute/daemon.err.log"
+	daemonVersion     = "1.3.1"
 	maxPoisonDomains  = 16
 )
 
@@ -40,6 +42,7 @@ type UninstallPaths struct {
 	LaunchDaemonPlist string
 	DaemonBinary      string
 	EgressBinary      string
+	NewsyslogConf     string
 	SocketDir         string
 	AppBundle         string
 	SystemSupportDir  string
@@ -50,6 +53,7 @@ func defaultUninstallPaths() UninstallPaths {
 		LaunchDaemonPlist: "/Library/LaunchDaemons/co.directroute.daemon.plist",
 		DaemonBinary:      "/Library/PrivilegedHelperTools/co.directroute.daemon",
 		EgressBinary:      defaultEgressPath,
+		NewsyslogConf:     "/etc/newsyslog.d/co.directroute.conf",
 		SocketDir:         "/var/run/co.directroute",
 		AppBundle:         "/Applications/DirectRoute.app",
 		SystemSupportDir:  "/Library/Application Support/DirectRoute3",
@@ -64,28 +68,41 @@ type DaemonApp struct {
 	pf        *netcontrol.PFCoordinator
 	sm        *netcontrol.StateMachine
 
-	egressCli *egress.Client
-	utunFile  *os.File
-	utunName  string
+	egressCli  *egress.Client
+	utunFile   *os.File
+	utunName   string
+	appTracker *darwin.AppTracker
 
-	mu             sync.Mutex
-	blockDoH       bool
-	lastRules      []policy.Rule
-	fakeCfg        dns.FakeIPConfig
-	fakePool       *dns.FakeIPPool
-	dohRes         *dns.PhysicalDoHResolver
-	dnsSrv         *dns.Server
-	rtr            *router.Router
-	phyIfIdx       uint32
-	lastPhyIF      string
-	lastPhyGW      netip.Addr
-	ephemeralDNSIP string
-	ipcSrv         *ipc.Server
+	// rpcMu serializes mutating RPC handoffs (ApplyRuntimeOptions, Enable, ApplyRules)
+	// so pending excluded-app snapshots are never dropped or applied out of order.
+	rpcMu sync.Mutex
+
+	mu                  sync.Mutex
+	blockDoH            bool
+	lastRules           []policy.Rule
+	excludedApps        []ipc.ExcludedAppDTO
+	pendingExcludedApps []ipc.ExcludedAppDTO
+	pendingExcludedSeq  uint64
+	appliedExcludedSeq  uint64
+	fakeCfg             dns.FakeIPConfig
+	fakePool            *dns.FakeIPPool
+	dohRes              *dns.PhysicalDoHResolver
+	dnsSrv              *dns.Server
+	rtr                 *router.Router
+	phyIfIdx            uint32
+	lastPhyIF           string
+	lastPhyGW           netip.Addr
+	ephemeralDNSIP      string
+	ipcSrv              *ipc.Server
+
+	appBroadcastMu    sync.Mutex
+	appBroadcastTimer *time.Timer
 
 	customDoHURL         string
 	customDoTHost        string
 	customDoHBootstrapIP string
 	vpnBypassDomains     []string
+	autonomousBypass     dns.DiscoveredVPNEndpoints
 	vpnTransitioning     bool
 
 	poisonMu        sync.Mutex
@@ -142,7 +159,12 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 		blockDoH:       true,
 		uninstallPaths: uPaths,
 		shutdownCh:     make(chan struct{}),
+		appTracker:     darwin.NewAppTracker(),
 	}
+
+	app.appTracker.SetOnChange(func() {
+		app.scheduleAppStatusBroadcast()
+	})
 
 	if egressPath != "" {
 		if cli, err := egress.NewClient(egressPath); err == nil {
@@ -173,11 +195,25 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 			dnsSrv.SetRestrictedState(transitioning)
 		}
 		if rtr != nil {
+			deadVPNIP := snap.VPNIP
+			if transitioning {
+				// Zero VPN egress identity immediately while failing closed so new SYNs fail fast,
+				// while preserving DeadVPNIP so stale mid-stream VPN flows receive immediate RST.
+				snap.VPNIfIndex = 0
+				snap.VPNIP = netip.Addr{}
+				snap.ActiveVPN.ProxyPort = nil
+			}
 			t := app.buildRouteTargetLocked(snap, app.blockDoH)
 			t.VPNTransitioning = transitioning
+			if transitioning {
+				t.DeadVPNIP = deadVPNIP
+			}
 			rtr.UpdateTarget(t)
 		}
 		app.mu.Unlock()
+	})
+	app.sm.SetOnFailClosedEntry(func() {
+		app.refreshAutonomousVPNBypass()
 	})
 	app.sm.SetOnHookB1Trap(func(fakeIP netip.Addr) string {
 		app.mu.Lock()
@@ -272,6 +308,26 @@ func (a *DaemonApp) buildRouteTargetLocked(snap netcontrol.Snapshot, blockDoH bo
 			}
 			a.sm.RecordVPNDrop(ev.PID, procPath, ev.Domain, ev.DstIP.String())
 		},
+		OnVPNDataplaneError: func(err error) {
+			a.sm.RecordVPNDialError(err)
+		},
+		OnVPNDataplaneSuccess: func() {
+			a.sm.RecordVPNRXSuccess()
+		},
+	}
+}
+
+func (a *DaemonApp) refreshAutonomousVPNBypass() {
+	eps := dns.DiscoverVPNEndpointsForConsoleUser()
+	a.mu.Lock()
+	a.autonomousBypass = eps
+	dnsSrv := a.dnsSrv
+	a.mu.Unlock()
+	if dnsSrv != nil {
+		dnsSrv.SetAutonomousVPNBypassEndpoints(eps)
+	}
+	if len(eps.Domains) > 0 || len(eps.IPs) > 0 {
+		a.logs.Info("dns", "autonomous VPN bypass discovered: %d domains, %d IPs", len(eps.Domains), len(eps.IPs))
 	}
 }
 
@@ -328,6 +384,7 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 		a.dnsSrv = dns.NewServer(a.policy, a.fakePool, a.dohRes, a.logs)
 		a.dnsSrv.SetFlushDNSFunc(darwin.FlushSystemDNSCache)
 		a.dnsSrv.SetVPNBypassDomains(a.vpnBypassDomains)
+		a.dnsSrv.SetAutonomousVPNBypassEndpoints(a.autonomousBypass)
 		a.dnsSrv.SetRestrictedState(a.vpnTransitioning)
 		dnsChanged = true
 	}
@@ -357,6 +414,9 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 		rtr, err := router.NewRouter(a.utunFile, a.policy, a.fakePool, a.dnsSrv, a.egressCli, a.pf, a.logs)
 		if err != nil {
 			return err
+		}
+		if a.appTracker != nil {
+			rtr.SetAppTracker(a.appTracker)
 		}
 		a.rtr = rtr
 		a.rtr.Start()
@@ -396,6 +456,90 @@ func (a *DaemonApp) SetIPCServer(srv *ipc.Server) {
 	a.mu.Lock()
 	a.ipcSrv = srv
 	a.mu.Unlock()
+}
+
+func (a *DaemonApp) scheduleAppStatusBroadcast() {
+	a.appBroadcastMu.Lock()
+	if a.appBroadcastTimer != nil {
+		a.appBroadcastMu.Unlock()
+		return
+	}
+	a.appBroadcastTimer = time.AfterFunc(200*time.Millisecond, func() {
+		a.appBroadcastMu.Lock()
+		a.appBroadcastTimer = nil
+		a.appBroadcastMu.Unlock()
+		a.broadcastStatusAsync(context.Background())
+	})
+	a.appBroadcastMu.Unlock()
+}
+
+func toExcludedAppSpecs(dtos []ipc.ExcludedAppDTO) []darwin.ExcludedAppSpec {
+	specs := make([]darwin.ExcludedAppSpec, 0, len(dtos))
+	for _, d := range dtos {
+		specs = append(specs, darwin.ExcludedAppSpec{
+			ID:                  d.ID,
+			Enabled:             d.Enabled,
+			DisplayName:         d.DisplayName,
+			BundleID:            d.BundleID,
+			BundlePath:          d.BundlePath,
+			MatchScope:          d.MatchScope,
+			TeamID:              d.TeamID,
+			DNSMode:             d.DNSMode,
+			IncludeSubprocesses: d.IncludeSubprocesses,
+		})
+	}
+	return specs
+}
+
+func (a *DaemonApp) syncExcludedApps(next []ipc.ExcludedAppDTO) {
+	a.mu.Lock()
+	prev := a.excludedApps
+	a.excludedApps = append([]ipc.ExcludedAppDTO(nil), next...)
+	rtr := a.rtr
+	tracker := a.appTracker
+	a.mu.Unlock()
+
+	if tracker == nil {
+		return
+	}
+
+	prevEnabled := make(map[string]struct{}, len(prev))
+	for _, d := range prev {
+		if d.Enabled && d.ID != "" {
+			prevEnabled[d.ID] = struct{}{}
+		}
+	}
+	nextEnabled := make(map[string]struct{}, len(next))
+	for _, d := range next {
+		if d.Enabled && d.ID != "" {
+			nextEnabled[d.ID] = struct{}{}
+		}
+	}
+
+	tracker.UpdateSpecs(toExcludedAppSpecs(next))
+
+	if rtr == nil {
+		return
+	}
+	// Removed or disabled excluded apps: close their existing Direct TCP/UDP flows.
+	for id := range prevEnabled {
+		if _, stillOn := nextEnabled[id]; !stillOn {
+			rtr.CloseFlowsByExcludedApp(id)
+		}
+	}
+	// Newly added or enabled excluded apps: close existing VPN TCP/UDP flows for their PIDs.
+	for id := range nextEnabled {
+		if _, wasOn := prevEnabled[id]; !wasOn {
+			rtr.CloseVPNFlowsForPIDs(tracker.PIDsForApp(id))
+		}
+	}
+}
+
+func (a *DaemonApp) HandleAppLifecycleHint(pid int, bundlePath string, launched bool) {
+	if a.appTracker == nil {
+		return
+	}
+	a.appTracker.HandleLifecycleHint(pid, bundlePath, launched)
 }
 
 func (a *DaemonApp) broadcastStatusAsync(ctx context.Context) {
@@ -504,11 +648,35 @@ func (a *DaemonApp) onDisarm() {
 	hadDNS := a.ephemeralDNSIP != ""
 	a.ephemeralDNSIP = ""
 	a.vpnTransitioning = false
+	a.lastPhyIF = ""
+	a.lastPhyGW = netip.Addr{}
+	a.phyIfIdx = 0
+	rtr := a.rtr
+	dnsSrv := a.dnsSrv
+	a.rtr = nil
+	a.dnsSrv = nil
+	a.utunFile = nil
+	a.utunName = ""
+	a.fakeCfg = dns.FakeIPConfig{}
+	a.fakePool = nil
 	a.mu.Unlock()
 	if hadDNS {
 		a.sm.MarkSelfDNSMutation()
 	}
-	// ClearEphemeralDNS is owned solely by netcontrol.StateMachine ordered teardown.
+	// ClearEphemeralDNS + FlushSystemDNSCache already ran in StateMachine.Disable BEFORE onDisarm.
+	// Tear down router/utunFile completely (kernel destroys utun8), then stop dnsSrv.
+	if a.appTracker != nil {
+		a.appTracker.SetFlowCounter(nil)
+	}
+	if rtr != nil {
+		rtr.UpdateTarget(router.RouteTarget{})
+		rtr.BumpVPNEpoch()
+		rtr.BumpDirectEpoch()
+		rtr.Close()
+	}
+	if dnsSrv != nil {
+		dnsSrv.Stop()
+	}
 }
 
 func (a *DaemonApp) GetStatus(_ context.Context) ipc.DaemonStatus {
@@ -533,6 +701,7 @@ func (a *DaemonApp) GetStatus(_ context.Context) ipc.DaemonStatus {
 		UptimeSeconds:         &up,
 		StrictKillSwitch:      a.sm.StrictKillSwitch(),
 		TransitionGraceActive: a.sm.TransitionGraceActive(),
+		VPNDegraded:           a.sm.VPNDegraded(),
 		VPNBlockAlert:         a.sm.VPNBlockAlert(),
 	}
 	a.mu.Lock()
@@ -568,57 +737,119 @@ func (a *DaemonApp) GetStatus(_ context.Context) ipc.DaemonStatus {
 		res.DNSPoisonNotice = notice
 		res.PoisonedDomains = doms
 	}
+	if a.appTracker != nil {
+		rawStatuses := a.appTracker.Statuses()
+		if len(rawStatuses) > 0 {
+			out := make([]ipc.ExcludedAppRuntimeStatus, 0, len(rawStatuses))
+			for _, s := range rawStatuses {
+				out = append(out, ipc.ExcludedAppRuntimeStatus{
+					AppID:       s.AppID,
+					State:       s.State,
+					ActivePIDs:  s.ActivePIDs,
+					DirectFlows: s.DirectFlows,
+					MRUHits:     s.MRUHits,
+					MRUMisses:   s.MRUMisses,
+					LastError:   s.LastError,
+				})
+			}
+			res.ExcludedAppStatuses = out
+		}
+	}
 	return res
 }
 
+func (a *DaemonApp) takePendingExcludedAppsLocked() ([]ipc.ExcludedAppDTO, uint64, bool) {
+	if a.pendingExcludedSeq <= a.appliedExcludedSeq {
+		return nil, 0, false
+	}
+	next := append([]ipc.ExcludedAppDTO(nil), a.pendingExcludedApps...)
+	seq := a.pendingExcludedSeq
+	a.pendingExcludedApps = nil
+	return next, seq, true
+}
+
 func (a *DaemonApp) ApplyRuntimeOptions(_ context.Context, opts ipc.RuntimeOptions) error {
+	a.rpcMu.Lock()
+	defer a.rpcMu.Unlock()
+
+	a.mu.Lock()
+	dohURL := a.customDoHURL
+	dotHost := a.customDoTHost
+	bootstrapIP := a.customDoHBootstrapIP
+	if opts.CustomDoHURL != nil {
+		dohURL = strings.TrimSpace(*opts.CustomDoHURL)
+	}
+	if opts.CustomDoTHost != nil {
+		dotHost = strings.TrimSpace(*opts.CustomDoTHost)
+	}
+	if opts.CustomDoHBootstrapIP != nil {
+		bootstrapIP = strings.TrimSpace(*opts.CustomDoHBootstrapIP)
+	}
+	dohRes := a.dohRes
+	dnsSrv := a.dnsSrv
+	a.mu.Unlock()
+
+	if dohRes != nil {
+		if err := dohRes.SetCustomEncryptedUpstreams(dohURL, dotHost, bootstrapIP); err != nil {
+			return err
+		}
+	}
+
 	if opts.StrictKillSwitch != nil {
 		a.sm.SetStrictKillSwitch(*opts.StrictKillSwitch)
 	}
 	if opts.CustomProxyPort != nil {
 		a.sm.SetCustomProxyPort(*opts.CustomProxyPort)
 	}
+
 	a.mu.Lock()
 	if opts.CustomDoHURL != nil {
-		a.customDoHURL = strings.TrimSpace(*opts.CustomDoHURL)
+		a.customDoHURL = dohURL
 	}
 	if opts.CustomDoTHost != nil {
-		a.customDoTHost = strings.TrimSpace(*opts.CustomDoTHost)
+		a.customDoTHost = dotHost
 	}
 	if opts.CustomDoHBootstrapIP != nil {
-		a.customDoHBootstrapIP = strings.TrimSpace(*opts.CustomDoHBootstrapIP)
+		a.customDoHBootstrapIP = bootstrapIP
 	}
 	if opts.VPNBypassDomains != nil {
 		a.vpnBypassDomains = append([]string(nil), opts.VPNBypassDomains...)
 	}
-	dohURL := a.customDoHURL
-	dotHost := a.customDoTHost
-	bootstrapIP := a.customDoHBootstrapIP
+	if opts.ExcludedApps != nil {
+		a.pendingExcludedApps = append([]ipc.ExcludedAppDTO(nil), opts.ExcludedApps...)
+		a.pendingExcludedSeq++
+	}
 	bypassDoms := append([]string(nil), a.vpnBypassDomains...)
-	dohRes := a.dohRes
-	dnsSrv := a.dnsSrv
 	a.mu.Unlock()
+
 	if dnsSrv != nil && opts.VPNBypassDomains != nil {
 		dnsSrv.SetVPNBypassDomains(bypassDoms)
-	}
-	if dohRes != nil {
-		if err := dohRes.SetCustomEncryptedUpstreams(dohURL, dotHost, bootstrapIP); err != nil {
-			return err
-		}
 	}
 	return nil
 }
 
 func (a *DaemonApp) Enable(ctx context.Context, rules []policy.Rule, blockDoH, strictUnlisted bool) (ipc.DaemonStatus, error) {
+	a.rpcMu.Lock()
+	defer a.rpcMu.Unlock()
+
 	if err := a.policy.Update(rules, strictUnlisted); err != nil {
 		return a.GetStatus(ctx), err
 	}
 	a.mu.Lock()
 	a.blockDoH = blockDoH
 	a.lastRules = append([]policy.Rule(nil), rules...)
-	a.ephemeralDNSIP = ""
 	rtr := a.rtr
+	nextApps, appSeq, syncApps := a.takePendingExcludedAppsLocked()
 	a.mu.Unlock()
+	a.refreshAutonomousVPNBypass()
+	if syncApps {
+		a.syncExcludedApps(nextApps)
+		a.mu.Lock()
+		if appSeq > a.appliedExcludedSeq {
+			a.appliedExcludedSeq = appSeq
+		}
+		a.mu.Unlock()
+	}
 	st, _, _, _, _, _, _, _ := a.sm.Snapshot()
 	a.logs.Info("ipc", "enable: rules=%d blockDoH=%v strictUnlisted=%v strictKillSwitch=%v state=%s epoch=%d", len(rules), blockDoH, strictUnlisted, a.sm.StrictKillSwitch(), st, a.sm.PolicyEpoch())
 	a.sm.Enable(ctx)
@@ -642,6 +873,9 @@ func (a *DaemonApp) PauseKillSwitch(ctx context.Context, durationSeconds int) (i
 }
 
 func (a *DaemonApp) ApplyRules(ctx context.Context, rules []policy.Rule, blockDoH bool) (ipc.DaemonStatus, error) {
+	a.rpcMu.Lock()
+	defer a.rpcMu.Unlock()
+
 	// Hot-reload policy snapshot & blockDoH without tearing down unrelated connections or utun_dr
 	if err := a.policy.Update(rules, a.policy.StrictUnlisted()); err != nil {
 		return a.GetStatus(ctx), err
@@ -649,6 +883,7 @@ func (a *DaemonApp) ApplyRules(ctx context.Context, rules []policy.Rule, blockDo
 	a.mu.Lock()
 	a.blockDoH = blockDoH
 	a.lastRules = append([]policy.Rule(nil), rules...)
+	nextApps, appSeq, syncApps := a.takePendingExcludedAppsLocked()
 	var bumpDNSIP string
 	rtr := a.rtr
 	if rtr != nil {
@@ -660,6 +895,14 @@ func (a *DaemonApp) ApplyRules(ctx context.Context, rules []policy.Rule, blockDo
 		}
 	}
 	a.mu.Unlock()
+	if syncApps {
+		a.syncExcludedApps(nextApps)
+		a.mu.Lock()
+		if appSeq > a.appliedExcludedSeq {
+			a.appliedExcludedSeq = appSeq
+		}
+		a.mu.Unlock()
+	}
 	if rtr != nil {
 		rtr.PopulateResetTargets(rules)
 		rtr.EvictChangedFlows(a.policy)
@@ -703,6 +946,7 @@ func (a *DaemonApp) SelfUninstall(ctx context.Context, removeUserData bool) (ipc
 	removeIfNonEmpty(p.LaunchDaemonPlist)
 	removeIfNonEmpty(p.DaemonBinary)
 	removeIfNonEmpty(p.EgressBinary)
+	removeIfNonEmpty(p.NewsyslogConf)
 	removeAllIfNonEmpty(p.AppBundle)
 	if removeUserData {
 		removeAllIfNonEmpty(p.SystemSupportDir)
@@ -725,6 +969,15 @@ func (a *DaemonApp) SelfUninstall(ctx context.Context, removeUserData bool) (ipc
 }
 
 func (a *DaemonApp) Close(ctx context.Context) {
+	a.appBroadcastMu.Lock()
+	if a.appBroadcastTimer != nil {
+		a.appBroadcastTimer.Stop()
+		a.appBroadcastTimer = nil
+	}
+	a.appBroadcastMu.Unlock()
+	if a.appTracker != nil {
+		a.appTracker.Stop()
+	}
 	a.sm.StopWatcher()
 	a.sm.Disable(ctx)
 
@@ -763,12 +1016,99 @@ func resolveEgressPath(flagPath string) string {
 	return defaultEgressPath
 }
 
+func writePIDFile(path string, pid int) error {
+	if path == "" {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlinked pid directory %s", dir)
+		}
+	} else if os.IsNotExist(err) {
+		if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+			return mkErr
+		}
+	} else {
+		return err
+	}
+
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlinked pid file %s", path)
+	}
+
+	tmp, err := os.CreateTemp(dir, ".directrouted.pid.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := fmt.Fprintf(tmp, "%d\n", pid); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func removePIDFile(path string, pid int) {
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(string(data)) == strconv.Itoa(pid) {
+		_ = os.Remove(path)
+	}
+}
+
+func reopenStderrLog(logPath string) error {
+	if logPath == "" {
+		return fmt.Errorf("empty log path")
+	}
+	dir := filepath.Dir(logPath)
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlinked log directory %s", dir)
+		}
+	} else {
+		return err
+	}
+	fd, err := syscall.Open(logPath, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_APPEND|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o644)
+	if err != nil {
+		return err
+	}
+	dupErr := syscall.Dup2(fd, 2)
+	if fd != 2 {
+		_ = syscall.Close(fd)
+	}
+	return dupErr
+}
+
 func runCleanup(ctx context.Context) error {
 	app, err := NewDaemonApp("", defaultUninstallPaths())
 	if err != nil {
 		return err
 	}
 	app.StartupSweep(ctx)
+	app.refreshAutonomousVPNBypass()
 	app.Close(ctx)
 	return nil
 }
@@ -806,6 +1146,7 @@ func main() {
 		os.Exit(1)
 	}
 	app.StartupSweep(ctx)
+	app.refreshAutonomousVPNBypass()
 
 	pm := darwin.NewPowerMonitor(func(ev darwin.PowerEvent) {
 		app.sm.OnPowerEvent(ctx, ev)
@@ -816,6 +1157,9 @@ func main() {
 	defer pm.Stop()
 
 	app.sm.StartWatcher(ctx)
+	if app.appTracker != nil {
+		app.appTracker.Start(ctx)
+	}
 
 	srv := ipc.NewServer(*sockFlag, authCfg, app, app.logs)
 	app.SetIPCServer(srv)
@@ -824,12 +1168,38 @@ func main() {
 		os.Exit(1)
 	}
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	isSystemDaemon := os.Geteuid() == 0 && *sockFlag == ipc.DefaultSocketPath
+	if isSystemDaemon {
+		pid := os.Getpid()
+		if err := writePIDFile(defaultPIDFile, pid); err != nil {
+			app.logs.Warn("daemon", "failed to write pid file %s: %v", defaultPIDFile, err)
+		} else {
+			defer removePIDFile(defaultPIDFile, pid)
+		}
+	}
 
-	select {
-	case <-sigCh:
-	case <-app.shutdownCh:
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+
+signalLoop:
+	for {
+		select {
+		case sig := <-sigCh:
+			if sig == syscall.SIGHUP {
+				if isSystemDaemon {
+					if err := reopenStderrLog(defaultErrLogPath); err != nil {
+						app.logs.Warn("daemon", "SIGHUP stderr log reopen failed: %v", err)
+					} else {
+						app.logs.Info("daemon", "reopened stderr log %s after SIGHUP", defaultErrLogPath)
+					}
+				}
+				continue
+			}
+			break signalLoop
+		case <-app.shutdownCh:
+			break signalLoop
+		}
 	}
 
 	srv.Stop()

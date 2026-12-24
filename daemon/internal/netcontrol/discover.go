@@ -73,10 +73,15 @@ type discoverDeps struct {
 	getDNS          func(string, ...netip.Addr) []netip.Addr
 	getSetupDNS     func(...netip.Addr) []netip.Addr
 	getSetupDNSIF   func(string, ...netip.Addr) []netip.Addr
+	getOpenVPNDNS   func(...netip.Addr) []netip.Addr
+	getGlobalDNS    func(...netip.Addr) ([]netip.Addr, string)
 	primaryIface    func() string
+	primaryService  func() string
 	svcIPv4Ifaces   func() []string
 	globalProxies   func() []darwin.GlobalProxyEntry
 	utunOwnerPID    func(string) (int, bool)
+	utunOwnerPIDIdx func(string, int) (int, bool)
+	procIdentity    func(int) (darwin.ProcessIdentity, bool)
 	probeProxy      func(uint16) bool
 	littleSnitch    func() bool
 }
@@ -103,18 +108,23 @@ func defaultDiscoverDeps() discoverDeps {
 			}
 			return out
 		},
-		v4Routes:      fetchIPv4Routes,
-		v6Routes:      fetchIPv6Routes,
-		proxyScan:     darwin.DiscoverProxyListenersAndPeers,
-		listProcs:     darwin.ListProcesses,
-		getDNS:        darwin.GetInterfaceDNSServers,
-		getSetupDNS:   darwin.GetSetupDNSServers,
-		getSetupDNSIF: darwin.GetSetupDNSServersForInterface,
-		primaryIface:  darwin.GetPrimaryInterface,
-		svcIPv4Ifaces: darwin.GetServiceIPv4Interfaces,
-		globalProxies: darwin.GetGlobalProxies,
-		utunOwnerPID:  darwin.GetUTUNOwnerPID,
-		probeProxy:    probeLocalProxy,
+		v4Routes:        fetchIPv4Routes,
+		v6Routes:        fetchIPv6Routes,
+		proxyScan:       darwin.DiscoverProxyListenersAndPeers,
+		listProcs:       darwin.ListProcesses,
+		getDNS:          darwin.GetInterfaceDNSServers,
+		getSetupDNS:     darwin.GetSetupDNSServers,
+		getSetupDNSIF:   darwin.GetSetupDNSServersForInterface,
+		getOpenVPNDNS:   darwin.GetOpenVPNSetupDNSServers,
+		getGlobalDNS:    darwin.GetGlobalDNSServers,
+		primaryIface:    darwin.GetPrimaryInterface,
+		primaryService:  darwin.GetPrimaryService,
+		svcIPv4Ifaces:   darwin.GetServiceIPv4Interfaces,
+		globalProxies:   darwin.GetGlobalProxies,
+		utunOwnerPID:    darwin.GetUTUNOwnerPID,
+		utunOwnerPIDIdx: darwin.GetUTUNOwnerPIDForIndex,
+		procIdentity:    darwin.GetProcessIdentity,
+		probeProxy:      probeLocalProxy,
 	}
 }
 
@@ -281,19 +291,41 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 		ownerOpenVPN := false
 		ownerAmnezia := false
 		ownerHapp := false
-		if strings.HasPrefix(vpnIF, "utun") && deps.utunOwnerPID != nil {
-			if pid, ok := deps.utunOwnerPID(vpnIF); ok && pid > 0 {
+		ownerFound := false
+		if strings.HasPrefix(vpnIF, "utun") && (deps.utunOwnerPIDIdx != nil || deps.utunOwnerPID != nil) {
+			var pid int
+			var ok bool
+			if deps.utunOwnerPIDIdx != nil {
+				pid, ok = deps.utunOwnerPIDIdx(vpnIF, vpnIdx)
+			} else {
+				pid, ok = deps.utunOwnerPID(vpnIF)
+			}
+			if ok && pid > 0 {
 				ownerPID = pid
-				ownerOpenVPN, ownerAmnezia, ownerHapp = classifyOwnerProcess(ownerPID, procs)
+				ownerOpenVPN, ownerAmnezia, ownerHapp, ownerFound = classifyOwnerProcess(ownerPID, procs)
+				if !ownerFound && deps.procIdentity != nil {
+					if id, idOK := deps.procIdentity(ownerPID); idOK {
+						ownerOpenVPN, ownerAmnezia, ownerHapp = classifyProcessNamePath(id.Name, id.Path)
+						ownerFound = true
+						darwin.RecordUTUNOwnerPath(id.Path)
+					}
+				} else if ownerFound {
+					for _, p := range procs {
+						if p.PID == ownerPID {
+							darwin.RecordUTUNOwnerPath(p.Path)
+							break
+						}
+					}
+				}
 			}
 		}
 		if !procsLoaded && !opt.SkipPIDScan && deps.hasOpenVPN != nil {
 			hasOpenVPN = deps.hasOpenVPN()
 		}
-		// Prefer per-utun owner PID attribution over global process existence when available.
+		// Only override global process classification when ownerPID resolved to a known VPN identity.
 		effOpenVPN := hasOpenVPN
 		effAmnezia := hasAmnezia
-		if ownerPID > 0 && len(procs) > 0 {
+		if ownerFound && (ownerOpenVPN || ownerAmnezia || ownerHapp) {
 			effOpenVPN = ownerOpenVPN
 			effAmnezia = ownerAmnezia
 		}
@@ -318,21 +350,49 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 		if deps.getDNS != nil {
 			snap.VPNDNS = deps.getDNS(vpnIF)
 		}
-		if len(snap.VPNDNS) == 0 && (deps.getSetupDNSIF != nil || deps.getSetupDNS != nil) {
-			var exclude []netip.Addr
-			if snap.PhysicalGateway.IsValid() {
-				exclude = append(exclude, snap.PhysicalGateway)
+		var exclude []netip.Addr
+		if snap.PhysicalGateway.IsValid() {
+			exclude = append(exclude, snap.PhysicalGateway)
+		}
+		if len(snap.VPNDNS) == 0 && deps.getSetupDNSIF != nil {
+			snap.VPNDNS = deps.getSetupDNSIF(vpnIF, exclude...)
+		}
+		// OpenVPN Connect writes pushed DNS into Setup:/Network/Service/*/DNS with OpenVPNConnectOrig* keys.
+		if len(snap.VPNDNS) == 0 && kind == ipc.VPNKindOpenVPN && deps.getOpenVPNDNS != nil {
+			snap.VPNDNS = deps.getOpenVPNDNS(exclude...)
+		}
+		// Fallback to Global/DNS only if it does NOT simply mirror physical en0's DHCP DNS.
+		if len(snap.VPNDNS) == 0 && deps.getGlobalDNS != nil {
+			globalDNS, cfgID := deps.getGlobalDNS(exclude...)
+			primarySvc := ""
+			if deps.primaryService != nil {
+				primarySvc = deps.primaryService()
 			}
-			for _, pd := range snap.PhysicalDNS {
-				if pd.IsPrivate() || pd.IsLinkLocalUnicast() {
-					exclude = append(exclude, pd)
+			isOpenVPNActive := kind == ipc.VPNKindOpenVPN
+			mirrorsPhySvc := primarySvc != "" && strings.Contains(cfgID, primarySvc) && !isOpenVPNActive
+			if !mirrorsPhySvc && len(globalDNS) > 0 {
+				var cleaned []netip.Addr
+				for _, ip := range globalDNS {
+					ip = ip.Unmap()
+					if ip.IsLoopback() || (kind != ipc.VPNKindHappTun && netip.MustParsePrefix("198.18.0.0/15").Contains(ip)) {
+						continue
+					}
+					cleaned = append(cleaned, ip)
+				}
+				// Avoid copying ISP-specific public DNS straight from en0 when not OpenVPN-managed.
+				if len(cleaned) > 0 && (isOpenVPNActive || !equalAddrSlices(cleaned, snap.PhysicalDNS)) {
+					snap.VPNDNS = cleaned
 				}
 			}
-			if deps.getSetupDNSIF != nil {
-				snap.VPNDNS = deps.getSetupDNSIF(vpnIF, exclude...)
-			} else if deps.getSetupDNS != nil {
-				snap.VPNDNS = deps.getSetupDNS(exclude...)
+		}
+		if len(snap.VPNDNS) == 0 && deps.getSetupDNS != nil && kind == ipc.VPNKindOpenVPN {
+			setupEx := append([]netip.Addr(nil), exclude...)
+			for _, pd := range snap.PhysicalDNS {
+				if pd.IsPrivate() || pd.IsLinkLocalUnicast() {
+					setupEx = append(setupEx, pd)
+				}
 			}
+			snap.VPNDNS = deps.getSetupDNS(setupEx...)
 		}
 	} else if !opt.SkipProxyScan && deps.proxyScan != nil {
 		// Phase 2B Proxy-Mode: only elect when State:/Network/Global/Proxies points to loopback
@@ -452,29 +512,30 @@ func electActiveVPNInterface(ownUTUN string, ifaces []ifaceSnapshot, v4Routes, v
 	return best.ifc.Name, best.ifc.Index, best.hasV6
 }
 
-func classifyOwnerProcess(pid int, procs []darwin.ProcessInfo) (isOpenVPN, isAmnezia, isHapp bool) {
+func classifyProcessNamePath(name, path string) (isOpenVPN, isAmnezia, isHapp bool) {
+	lname := strings.ToLower(strings.TrimSpace(name))
+	lpath := strings.ToLower(strings.TrimSpace(path))
+	lbase := strings.ToLower(filepath.Base(lpath))
+	isOpenVPN = darwin.IsOpenVPNPathOrName(name, path)
+	if strings.Contains(lname, "amnezia") || strings.Contains(lbase, "amnezia") || strings.Contains(lpath, "amnezia") {
+		isAmnezia = true
+	}
+	if strings.Contains(lname, "happ") || strings.Contains(lbase, "happ") ||
+		strings.Contains(lpath, "happ") || strings.Contains(lpath, "tunnel.appex") {
+		isHapp = true
+	}
+	return
+}
+
+func classifyOwnerProcess(pid int, procs []darwin.ProcessInfo) (isOpenVPN, isAmnezia, isHapp, found bool) {
 	for _, p := range procs {
 		if p.PID != pid {
 			continue
 		}
-		lname := strings.ToLower(strings.TrimSpace(p.Name))
-		lpath := strings.ToLower(strings.TrimSpace(p.Path))
-		lbase := strings.ToLower(filepath.Base(lpath))
-		if strings.HasPrefix(lname, "openvpn") || strings.HasPrefix(lbase, "openvpn") ||
-			lname == "ovpnagent" || lbase == "ovpnagent" || lname == "ovpnhelper" || lbase == "ovpnhelper" ||
-			strings.Contains(lpath, "openvpn") {
-			isOpenVPN = true
-		}
-		if strings.Contains(lname, "amnezia") || strings.Contains(lbase, "amnezia") || strings.Contains(lpath, "amnezia") {
-			isAmnezia = true
-		}
-		if strings.Contains(lname, "happ") || strings.Contains(lbase, "happ") ||
-			strings.Contains(lpath, "happ") || strings.Contains(lpath, "tunnel.appex") {
-			isHapp = true
-		}
-		return
+		isOpenVPN, isAmnezia, isHapp = classifyProcessNamePath(p.Name, p.Path)
+		return isOpenVPN, isAmnezia, isHapp, true
 	}
-	return
+	return false, false, false, false
 }
 
 func isLoopbackProxyHost(host string) bool {

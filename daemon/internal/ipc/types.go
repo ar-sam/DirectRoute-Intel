@@ -52,30 +52,60 @@ type VPNBlockAlert struct {
 	Timestamp string `json:"timestamp"`
 }
 
+type ExcludedAppDTO struct {
+	ID                  string `json:"id"`
+	Enabled             bool   `json:"enabled"`
+	DisplayName         string `json:"displayName"`
+	BundleID            string `json:"bundleID"`
+	BundlePath          string `json:"bundlePath"`
+	MatchScope          string `json:"matchScope"`
+	TeamID              string `json:"teamID"`
+	DNSMode             string `json:"dnsMode"`
+	IncludeSubprocesses bool   `json:"includeSubprocesses"`
+}
+
+type ExcludedAppRuntimeStatus struct {
+	AppID       string `json:"appID"`
+	State       string `json:"state"`
+	ActivePIDs  []int  `json:"activePIDs"`
+	DirectFlows int    `json:"directFlows"`
+	MRUHits     uint64 `json:"mruHits"`
+	MRUMisses   uint64 `json:"mruMisses"`
+	LastError   string `json:"lastError,omitempty"`
+}
+
+type AppLifecycleHintParams struct {
+	PID        int    `json:"pid"`
+	BundlePath string `json:"bundlePath"`
+	Launched   bool   `json:"launched"`
+}
+
 type DaemonStatus struct {
-	State                 DaemonState    `json:"state"`
-	Enabled               bool           `json:"enabled"`
-	ActiveVPN             ActiveVPNInfo  `json:"activeVPN"`
-	PhysicalInterface     *string        `json:"physicalInterface,omitempty"`
-	PhysicalGateway       *string        `json:"physicalGateway,omitempty"`
-	UtunName              *string        `json:"utunName,omitempty"`
-	FakeIPRange           *string        `json:"fakeIPRange,omitempty"`
-	RuleCount             int            `json:"ruleCount"`
-	BlockDoH              bool           `json:"blockDoH"`
-	StrictUnlisted        bool           `json:"strictUnlisted"`
-	PFActive              bool           `json:"pfActive"`
-	PFAnchorInstalled     bool           `json:"pfAnchorInstalled"`
-	LittleSnitchDetected  bool           `json:"littleSnitchDetected"`
-	LastError             *string        `json:"lastError,omitempty"`
-	DNSPoisonNotice       *string        `json:"dnsPoisonNotice,omitempty"`
-	PoisonedDomains       []string       `json:"poisonedDomains,omitempty"`
-	DaemonVersion         *string        `json:"daemonVersion,omitempty"`
-	UptimeSeconds         *int           `json:"uptimeSeconds,omitempty"`
-	EncryptedDNSDegraded  bool           `json:"encryptedDNSDegraded,omitempty"`
-	StrictKillSwitch      bool           `json:"strictKillSwitch,omitempty"`
-	TransitionGraceActive bool           `json:"transitionGraceActive,omitempty"`
-	DNSWarning            *string        `json:"dnsWarning,omitempty"`
-	VPNBlockAlert         *VPNBlockAlert `json:"vpnBlockAlert,omitempty"`
+	State                 DaemonState                `json:"state"`
+	Enabled               bool                       `json:"enabled"`
+	ActiveVPN             ActiveVPNInfo              `json:"activeVPN"`
+	PhysicalInterface     *string                    `json:"physicalInterface,omitempty"`
+	PhysicalGateway       *string                    `json:"physicalGateway,omitempty"`
+	UtunName              *string                    `json:"utunName,omitempty"`
+	FakeIPRange           *string                    `json:"fakeIPRange,omitempty"`
+	RuleCount             int                        `json:"ruleCount"`
+	BlockDoH              bool                       `json:"blockDoH"`
+	StrictUnlisted        bool                       `json:"strictUnlisted"`
+	PFActive              bool                       `json:"pfActive"`
+	PFAnchorInstalled     bool                       `json:"pfAnchorInstalled"`
+	LittleSnitchDetected  bool                       `json:"littleSnitchDetected"`
+	LastError             *string                    `json:"lastError,omitempty"`
+	DNSPoisonNotice       *string                    `json:"dnsPoisonNotice,omitempty"`
+	PoisonedDomains       []string                   `json:"poisonedDomains,omitempty"`
+	DaemonVersion         *string                    `json:"daemonVersion,omitempty"`
+	UptimeSeconds         *int                       `json:"uptimeSeconds,omitempty"`
+	EncryptedDNSDegraded  bool                       `json:"encryptedDNSDegraded,omitempty"`
+	StrictKillSwitch      bool                       `json:"strictKillSwitch,omitempty"`
+	TransitionGraceActive bool                       `json:"transitionGraceActive,omitempty"`
+	VPNDegraded           bool                       `json:"vpnDegraded,omitempty"`
+	DNSWarning            *string                    `json:"dnsWarning,omitempty"`
+	VPNBlockAlert         *VPNBlockAlert             `json:"vpnBlockAlert,omitempty"`
+	ExcludedAppStatuses   []ExcludedAppRuntimeStatus `json:"excludedAppStatuses,omitempty"`
 }
 
 type DaemonLogsResult struct {
@@ -88,26 +118,28 @@ type DaemonUninstallResult struct {
 }
 
 type EnableParams struct {
-	Rules                []policy.Rule `json:"rules"`
-	BlockDoH             bool          `json:"blockDoH"`
-	StrictUnlisted       bool          `json:"strictUnlisted"`
-	StrictKillSwitch     *bool         `json:"strictKillSwitch,omitempty"`
-	CustomProxyPort      *int          `json:"customProxyPort,omitempty"`
-	CustomDoHURL         *string       `json:"customDoHURL,omitempty"`
-	CustomDoTHost        *string       `json:"customDoTHost,omitempty"`
-	CustomDoHBootstrapIP *string       `json:"customDoHBootstrapIP,omitempty"`
-	VPNBypassDomains     []string      `json:"vpnBypassDomains,omitempty"`
+	Rules                []policy.Rule    `json:"rules"`
+	BlockDoH             bool             `json:"blockDoH"`
+	StrictUnlisted       bool             `json:"strictUnlisted"`
+	StrictKillSwitch     *bool            `json:"strictKillSwitch,omitempty"`
+	CustomProxyPort      *int             `json:"customProxyPort,omitempty"`
+	CustomDoHURL         *string          `json:"customDoHURL,omitempty"`
+	CustomDoTHost        *string          `json:"customDoTHost,omitempty"`
+	CustomDoHBootstrapIP *string          `json:"customDoHBootstrapIP,omitempty"`
+	VPNBypassDomains     []string         `json:"vpnBypassDomains,omitempty"`
+	ExcludedApps         []ExcludedAppDTO `json:"excludedApps,omitempty"`
 }
 
 type ApplyRulesParams struct {
-	Rules                []policy.Rule `json:"rules"`
-	BlockDoH             bool          `json:"blockDoH"`
-	StrictKillSwitch     *bool         `json:"strictKillSwitch,omitempty"`
-	CustomProxyPort      *int          `json:"customProxyPort,omitempty"`
-	CustomDoHURL         *string       `json:"customDoHURL,omitempty"`
-	CustomDoTHost        *string       `json:"customDoTHost,omitempty"`
-	CustomDoHBootstrapIP *string       `json:"customDoHBootstrapIP,omitempty"`
-	VPNBypassDomains     []string      `json:"vpnBypassDomains,omitempty"`
+	Rules                []policy.Rule    `json:"rules"`
+	BlockDoH             bool             `json:"blockDoH"`
+	StrictKillSwitch     *bool            `json:"strictKillSwitch,omitempty"`
+	CustomProxyPort      *int             `json:"customProxyPort,omitempty"`
+	CustomDoHURL         *string          `json:"customDoHURL,omitempty"`
+	CustomDoTHost        *string          `json:"customDoTHost,omitempty"`
+	CustomDoHBootstrapIP *string          `json:"customDoHBootstrapIP,omitempty"`
+	VPNBypassDomains     []string         `json:"vpnBypassDomains,omitempty"`
+	ExcludedApps         []ExcludedAppDTO `json:"excludedApps,omitempty"`
 }
 
 type PauseKillSwitchParams struct {

@@ -285,7 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if !store.daemonReachable {
       return .standby
     }
-    if store.daemonStatus.state == .error {
+    if store.daemonStatus.state == .error || store.daemonStatus.vpnDegraded {
       return .error
     }
     if store.isTransitioningOrRetrying {
@@ -609,13 +609,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // Hard safety cap so quit never hangs even if the daemon is unresponsive.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5.5) {
       Task { @MainActor in
         replyOnce()
       }
     }
 
-    // Unconditionally send direct 1.5s IPC disable regardless of cached store.isArmed.
+    // Unconditionally send direct 5.0s IPC disable regardless of cached store.isArmed.
     Task { @MainActor in
       await store.disableSplittingForQuit()
       replyOnce()

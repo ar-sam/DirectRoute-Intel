@@ -740,3 +740,157 @@ func TestIsKnownDoHHostname(t *testing.T) {
 		}
 	}
 }
+
+func TestHandleQueryWithModeExcludedAppPrecedence(t *testing.T) {
+	eng, err := policy.NewEngine([]policy.Rule{
+		{ID: "b1", Target: "blocked.example", Action: policy.ActionBlock, Kind: policy.KindDomain, Enabled: true},
+		{ID: "v1", Target: "forced-vpn.example", Action: policy.ActionVPN, Kind: policy.KindDomain, Enabled: true},
+		{ID: "d1", Target: "direct.example", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true},
+	}, true) // strictUnlisted=true verifies EvaluateExplicit ignores default fallback
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	pool, err := NewFakeIPPool(netip.MustParsePrefix("100.126.0.0/16"), 64)
+	if err != nil {
+		t.Fatalf("NewFakeIPPool: %v", err)
+	}
+	realIP := netip.MustParseAddr("93.184.216.34")
+	var upstreamCalls atomic.Int32
+	up := &mockUpstream{
+		respFn: func(q []byte) []byte {
+			upstreamCalls.Add(1)
+			return makeAResp(t, q, realIP, 60)
+		},
+	}
+	srv := NewServer(eng, pool, up, nil)
+	srv.SetHasPhysicalIPv6(true)
+
+	var fwdCalls atomic.Int32
+	var fwdAction policy.Action
+	srv.SetForwardFunc(func(_ context.Context, act policy.Action, _ string, q []byte) ([]byte, error) {
+		fwdCalls.Add(1)
+		fwdAction = act
+		var p dnsmessage.Parser
+		hdr, _ := p.Start(q)
+		qs, _ := p.AllQuestions()
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: hdr.ID, Response: true})
+		_ = b.StartQuestions()
+		_ = b.Question(qs[0])
+		_ = b.StartAnswers()
+		_ = b.TXTResource(
+			dnsmessage.ResourceHeader{Name: qs[0].Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 60},
+			dnsmessage.TXTResource{TXT: []string{"vpn-fwd"}},
+		)
+		return b.Finish()
+	})
+
+	// 1. Explicit ActionBlock -> NXDOMAIN immediately (never calls direct upstream)
+	rBlock, err := srv.HandleQueryWithMode(context.Background(), makeQuery(t, "blocked.example", dnsmessage.TypeA), true, "localDHCP")
+	if err != nil {
+		t.Fatalf("HandleQueryWithMode blocked.example: %v", err)
+	}
+	var p dnsmessage.Parser
+	hdr, _ := p.Start(rBlock)
+	if hdr.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("expected NXDOMAIN for blocked.example, got %v", hdr.RCode)
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls for blocked.example, got %d", upstreamCalls.Load())
+	}
+
+	// 2. Explicit ActionVPN -> Fake-IP for A, NODATA for AAAA/HTTPS, forward via VPN for TXT
+	rVPNA, err := srv.HandleQueryWithMode(context.Background(), makeQuery(t, "forced-vpn.example", dnsmessage.TypeA), true, "localDHCP")
+	if err != nil {
+		t.Fatalf("HandleQueryWithMode forced-vpn.example A: %v", err)
+	}
+	_, _ = p.Start(rVPNA)
+	_, _ = p.AllQuestions()
+	ansVPNA, _ := p.AllAnswers()
+	if len(ansVPNA) != 1 || ansVPNA[0].Header.TTL != 5 {
+		t.Fatalf("expected 1 Fake-IP answer TTL=5 for forced-vpn.example, got %+v", ansVPNA)
+	}
+	vpnIP := netip.AddrFrom4(ansVPNA[0].Body.(*dnsmessage.AResource).A)
+	if !pool.Contains(vpnIP) {
+		t.Fatalf("expected Fake-IP from pool for forced-vpn.example, got %v", vpnIP)
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("expected 0 direct upstream calls for forced-vpn.example A, got %d", upstreamCalls.Load())
+	}
+
+	for _, qtype := range []dnsmessage.Type{dnsmessage.TypeAAAA, TypeHTTPS} {
+		rNoData, err := srv.HandleQueryWithMode(context.Background(), makeQuery(t, "forced-vpn.example", qtype), true, "localDHCP")
+		if err != nil {
+			t.Fatalf("HandleQueryWithMode forced-vpn.example type %d: %v", qtype, err)
+		}
+		hdrN, _ := p.Start(rNoData)
+		_, _ = p.AllQuestions()
+		ansN, _ := p.AllAnswers()
+		if hdrN.RCode != dnsmessage.RCodeSuccess || len(ansN) != 0 {
+			t.Fatalf("expected NODATA for forced-vpn.example type %d, got rcode=%v ans=%d", qtype, hdrN.RCode, len(ansN))
+		}
+	}
+
+	rTXT, err := srv.HandleQueryWithMode(context.Background(), makeQuery(t, "forced-vpn.example", dnsmessage.TypeTXT), true, "localDHCP")
+	if err != nil {
+		t.Fatalf("HandleQueryWithMode forced-vpn.example TXT: %v", err)
+	}
+	_, _ = p.Start(rTXT)
+	_, _ = p.AllQuestions()
+	ansTXT, _ := p.AllAnswers()
+	if len(ansTXT) != 1 || fwdCalls.Load() != 1 || fwdAction != policy.ActionVPN {
+		t.Fatalf("expected TXT forwarded via ActionVPN, got ans=%d calls=%d action=%s", len(ansTXT), fwdCalls.Load(), fwdAction)
+	}
+
+	// 3. Unlisted domain (even with strictUnlisted=true) -> real IP via direct upstream
+	rUnlisted, err := srv.HandleQueryWithMode(context.Background(), makeQuery(t, "unlisted.example", dnsmessage.TypeA), true, "localDHCP")
+	if err != nil {
+		t.Fatalf("HandleQueryWithMode unlisted.example: %v", err)
+	}
+	_, _ = p.Start(rUnlisted)
+	_, _ = p.AllQuestions()
+	ansU, _ := p.AllAnswers()
+	if len(ansU) != 1 || netip.AddrFrom4(ansU[0].Body.(*dnsmessage.AResource).A) != realIP {
+		t.Fatalf("expected real IP %v for unlisted.example, got %+v", realIP, ansU)
+	}
+
+	// 4. Explicit ActionDirect -> real IP via direct upstream
+	rDirect, err := srv.HandleQueryWithMode(context.Background(), makeQuery(t, "direct.example", dnsmessage.TypeA), true, "encrypted")
+	if err != nil {
+		t.Fatalf("HandleQueryWithMode direct.example: %v", err)
+	}
+	_, _ = p.Start(rDirect)
+	_, _ = p.AllQuestions()
+	ansD, _ := p.AllAnswers()
+	if len(ansD) != 1 || netip.AddrFrom4(ansD[0].Body.(*dnsmessage.AResource).A) != realIP {
+		t.Fatalf("expected real IP %v for direct.example, got %+v", realIP, ansD)
+	}
+
+	// 5. Protected localhost stays safe (127.0.0.1, never hits direct upstream)
+	upBefore := upstreamCalls.Load()
+	rLocal, err := srv.HandleQueryWithMode(context.Background(), makeQuery(t, "localhost", dnsmessage.TypeA), true, "localDHCP")
+	if err != nil {
+		t.Fatalf("HandleQueryWithMode localhost: %v", err)
+	}
+	_, _ = p.Start(rLocal)
+	_, _ = p.AllQuestions()
+	ansL, _ := p.AllAnswers()
+	if len(ansL) != 1 || netip.AddrFrom4(ansL[0].Body.(*dnsmessage.AResource).A) != netip.MustParseAddr("127.0.0.1") {
+		t.Fatalf("expected 127.0.0.1 for localhost, got %+v", ansL)
+	}
+	if upstreamCalls.Load() != upBefore {
+		t.Fatalf("expected localhost not to call direct upstream")
+	}
+
+	// 6. Nil policy does not panic under directRealIP=true
+	srvNil := NewServer(nil, pool, up, nil)
+	rNil, err := srvNil.HandleQueryWithMode(context.Background(), makeQuery(t, "unlisted.example", dnsmessage.TypeA), true, "auto")
+	if err != nil {
+		t.Fatalf("HandleQueryWithMode nil policy: %v", err)
+	}
+	_, _ = p.Start(rNil)
+	_, _ = p.AllQuestions()
+	ansNil, _ := p.AllAnswers()
+	if len(ansNil) != 1 || netip.AddrFrom4(ansNil[0].Body.(*dnsmessage.AResource).A) != realIP {
+		t.Fatalf("expected real IP %v with nil policy, got %+v", realIP, ansNil)
+	}
+}

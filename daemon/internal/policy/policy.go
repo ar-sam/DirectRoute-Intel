@@ -461,6 +461,104 @@ func (e *Engine) Evaluate(host string, ip netip.Addr) Action {
 	return ActionVPN
 }
 
+// EvaluateExplicit determines if a destination host and/or IP matches an explicit
+// policy rule (block, exact, domain/wildcard, or ip/cidr), ignoring protected local
+// hosts/IPs and the default/unlisted fallback.
+func (e *Engine) EvaluateExplicit(host string, ip netip.Addr) (Action, bool) {
+	h := normalizeHost(host)
+	if ip.IsValid() {
+		ip = ip.Unmap()
+	}
+
+	if IsProtectedLocalHost(h) || IsProtectedLocalIP(ip) {
+		return "", false
+	}
+
+	e.mu.RLock()
+	s := e.snap
+	e.mu.RUnlock()
+	if s == nil {
+		return "", false
+	}
+
+	// 1. Block precedence across all match types
+	if h != "" {
+		if _, ok := s.blockExact[h]; ok {
+			return ActionBlock, true
+		}
+		for _, suf := range s.blockWildcard {
+			if strings.HasSuffix(h, suf) && len(h) > len(suf) {
+				return ActionBlock, true
+			}
+		}
+	}
+	if ip.IsValid() {
+		for _, p := range s.blockPrefixes {
+			if p.Contains(ip) {
+				return ActionBlock, true
+			}
+		}
+	}
+
+	// 2. Exact host match (no www rewriting)
+	if h != "" {
+		if act, ok := s.exactRules[h]; ok {
+			return act, true
+		}
+	}
+
+	// 3. Domain / Wildcard match (longest suffix wins; fail-closed vpn > direct on tie)
+	if h != "" {
+		bestLen := 0
+		var bestAct Action
+		matched := false
+		for _, w := range s.wildcardRules {
+			var hit bool
+			if w.matchApex {
+				hit = h == w.host || (strings.HasSuffix(h, w.suffix) && len(h) > len(w.suffix))
+			} else {
+				hit = strings.HasSuffix(h, w.suffix) && len(h) > len(w.suffix)
+			}
+			if hit {
+				if !matched || len(w.suffix) > bestLen {
+					bestLen = len(w.suffix)
+					bestAct = w.action
+					matched = true
+				} else if len(w.suffix) == bestLen && bestAct == ActionDirect && w.action == ActionVPN {
+					bestAct = ActionVPN
+				}
+			}
+		}
+		if matched {
+			return bestAct, true
+		}
+	}
+
+	// 4. IP / CIDR match (longest prefix wins; fail-closed vpn > direct on tie)
+	if ip.IsValid() {
+		bestBits := -1
+		var bestAct Action
+		matched := false
+		for _, c := range s.cidrRules {
+			if c.prefix.Contains(ip) {
+				bits := c.prefix.Bits()
+				if !matched || bits > bestBits {
+					bestBits = bits
+					bestAct = c.action
+					matched = true
+				} else if bits == bestBits && bestAct == ActionDirect && c.action == ActionVPN {
+					bestAct = ActionVPN
+				}
+			}
+		}
+		if matched {
+			return bestAct, true
+		}
+	}
+
+	return "", false
+}
+
 // MatchesExplicitDirectOrBlockIP returns true if ip explicitly matches a Direct or Block
 // ip/cidr rule (ignoring protected local IPs and default/unlisted fallback).
 func (e *Engine) MatchesExplicitDirectOrBlockIP(ip netip.Addr) bool {

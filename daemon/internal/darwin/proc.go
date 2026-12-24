@@ -6,7 +6,9 @@ package darwin
 */
 import "C"
 import (
+	"bytes"
 	"errors"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -34,8 +36,25 @@ type ProcessIdentity struct {
 	Path      string
 }
 
+// PIDCandidate describes a candidate PID bound to its creation timestamp and app index
+// for batch MRU socket ownership matching in the C shim.
+type PIDCandidate struct {
+	PID       int32
+	StartSec  uint64
+	StartUsec uint64
+	AppIdx    int32
+}
+
+const (
+	PathOK          = int(C.DR_PATH_OK)
+	PathErrInvalid  = int(C.DR_PATH_ERR_INVALID)
+	PathErrMissing  = int(C.DR_PATH_ERR_MISSING)
+	PathErrSymlink  = int(C.DR_PATH_ERR_SYMLINK)
+	PathErrWritable = int(C.DR_PATH_ERR_WRITABLE)
+	PathErrResolve  = int(C.DR_PATH_ERR_RESOLVE)
+)
+
 var knownVPNDaemonNames = []string{
-	"tunnel",
 	"tunnel.appex",
 	"openvpn",
 	"openvpn connect",
@@ -56,17 +75,112 @@ var knownVPNDaemonNames = []string{
 	"clash",
 	"mihomo",
 	"racoon",
-	"neagent",
-	"nesessionmanager",
 }
 
 var (
 	customVPNPathsMu sync.RWMutex
 	customVPNPaths   []string
 
+	stickyOwnerMu    sync.RWMutex
+	stickyOwnerPaths = make(map[string]time.Time)
+
+	appexCacheMu sync.Mutex
+	appexCache   = make(map[string]appexCacheEntry)
+
 	vpnProcCacheMu sync.Mutex
 	vpnProcCache   = make(map[int]vpnProcCacheEntry)
 )
+
+type appexCacheEntry struct {
+	isPacketTunnel bool
+	modTime        time.Time
+	size           int64
+}
+
+const stickyOwnerTTL = 24 * time.Hour
+
+// RecordUTUNOwnerPath remembers a verified utun-owning executable path across tunnel drops
+// so a restarted VPN process is exempted even before its new utun exists.
+func RecordUTUNOwnerPath(path string) {
+	p := strings.ToLower(strings.TrimSpace(path))
+	if p == "" || strings.Contains(p, "directroute") || strings.Contains(p, "direct-egress") {
+		return
+	}
+	// Never record generic system daemons as sticky VPN owners.
+	base := strings.ToLower(filepath.Base(p))
+	switch base {
+	case "configd", "mdnsresponder", "launchd", "nesessionmanager", "neagent":
+		return
+	}
+	now := time.Now()
+	stickyOwnerMu.Lock()
+	if len(stickyOwnerPaths) >= 64 {
+		for k, exp := range stickyOwnerPaths {
+			if !now.Before(exp) {
+				delete(stickyOwnerPaths, k)
+			}
+		}
+		if len(stickyOwnerPaths) >= 64 {
+			clear(stickyOwnerPaths)
+		}
+	}
+	stickyOwnerPaths[p] = now.Add(stickyOwnerTTL)
+	stickyOwnerMu.Unlock()
+}
+
+func isStickyUTUNOwnerPath(lpath string) bool {
+	if lpath == "" {
+		return false
+	}
+	now := time.Now()
+	stickyOwnerMu.RLock()
+	exp, ok := stickyOwnerPaths[lpath]
+	stickyOwnerMu.RUnlock()
+	return ok && now.Before(exp)
+}
+
+// isPacketTunnelAppex inspects the enclosing .appex bundle's Info.plist to confirm
+// NSExtensionPointIdentifier == com.apple.networkextension.packet-tunnel.
+func isPacketTunnelAppex(execPath string) bool {
+	idx := strings.Index(strings.ToLower(execPath), ".appex/")
+	if idx < 0 {
+		return false
+	}
+	bundlePath := execPath[:idx+len(".appex")]
+	plistPath := filepath.Join(bundlePath, "Contents", "Info.plist")
+	fi, err := os.Lstat(plistPath)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > 128*1024 {
+		return false
+	}
+	appexCacheMu.Lock()
+	if ent, ok := appexCache[bundlePath]; ok && ent.modTime.Equal(fi.ModTime()) && ent.size == fi.Size() {
+		appexCacheMu.Unlock()
+		return ent.isPacketTunnel
+	}
+	appexCacheMu.Unlock()
+
+	f, err := os.Open(plistPath)
+	if err != nil {
+		return false
+	}
+	data, rerr := io.ReadAll(io.LimitReader(f, 128*1024))
+	_ = f.Close()
+	if rerr != nil {
+		return false
+	}
+	isPT := bytes.Contains(data, []byte("com.apple.networkextension.packet-tunnel"))
+	appexCacheMu.Lock()
+	if len(appexCache) > 256 {
+		clear(appexCache)
+	}
+	appexCache[bundlePath] = appexCacheEntry{
+		isPacketTunnel: isPT,
+		modTime:        fi.ModTime(),
+		size:           fi.Size(),
+	}
+	appexCacheMu.Unlock()
+	return isPT
+}
 
 type vpnProcCacheEntry struct {
 	isVPN   bool
@@ -129,12 +243,10 @@ func IsVPNProcessCached(p ProcessInfo) bool {
 	return isVPN
 }
 
-func isOpenVPNProcess(p ProcessInfo) bool {
-	if p.PID <= 0 || p.PID == os.Getpid() {
-		return false
-	}
-	lname := strings.ToLower(strings.TrimSpace(p.Name))
-	lpath := strings.ToLower(strings.TrimSpace(p.Path))
+// IsOpenVPNPathOrName reports whether name/path identifies an OpenVPN Connect or openvpn process.
+func IsOpenVPNPathOrName(name, path string) bool {
+	lname := strings.ToLower(strings.TrimSpace(name))
+	lpath := strings.ToLower(strings.TrimSpace(path))
 	lbase := strings.ToLower(filepath.Base(lpath))
 	if strings.Contains(lbase, "directroute") || strings.Contains(lbase, "direct-egress") {
 		return false
@@ -146,6 +258,13 @@ func isOpenVPNProcess(p ProcessInfo) bool {
 		strings.Contains(lpath, "openvpnconnect.framework") ||
 		strings.Contains(lpath, "ovpnhelper.framework") ||
 		strings.Contains(lpath, "openvpn connect.app")
+}
+
+func isOpenVPNProcess(p ProcessInfo) bool {
+	if p.PID <= 0 || p.PID == os.Getpid() {
+		return false
+	}
+	return IsOpenVPNPathOrName(p.Name, p.Path)
 }
 
 // HasOpenVPNProcess returns true if OpenVPN Connect or openvpn daemon processes are running.
@@ -264,6 +383,124 @@ func PidOwnsSocket(id ProcessIdentity, proto uint8, srcPort uint16, dstIP netip.
 		C.uint16_t(dstPort),
 	)
 	return rc == 1
+}
+
+// MatchSocketBatch inspects candidate PIDs in order and returns the winning candidate index.
+func MatchSocketBatch(cands []PIDCandidate, family uint8, proto uint8, lport uint16, dstIP netip.Addr, dstPort uint16) (int, bool) {
+	if len(cands) == 0 {
+		return -1, false
+	}
+	cCands := make([]C.dr_pid_candidate_t, len(cands))
+	for i, c := range cands {
+		cCands[i] = C.dr_pid_candidate_t{
+			pid:          C.int32_t(c.PID),
+			start_tvsec:  C.uint64_t(c.StartSec),
+			start_tvusec: C.uint64_t(c.StartUsec),
+			app_idx:      C.int32_t(c.AppIdx),
+		}
+	}
+
+	var raddrBuf [16]byte
+	var raddrPtr *C.uint8_t
+	reqFamily := family
+	if dstIP.IsValid() && (dstPort != 0 || proto == syscall.IPPROTO_ICMP || proto == syscall.IPPROTO_ICMPV6) {
+		d := dstIP.Unmap()
+		if d.Is4() {
+			if reqFamily == 0 {
+				reqFamily = uint8(syscall.AF_INET)
+			}
+			a4 := d.As4()
+			if reqFamily == uint8(syscall.AF_INET6) {
+				a16 := dstIP.As16()
+				copy(raddrBuf[:16], a16[:])
+			} else {
+				copy(raddrBuf[:4], a4[:])
+			}
+			raddrPtr = (*C.uint8_t)(unsafe.Pointer(&raddrBuf[0]))
+		} else if d.Is6() {
+			if reqFamily == 0 {
+				reqFamily = uint8(syscall.AF_INET6)
+			}
+			a16 := d.As16()
+			copy(raddrBuf[:16], a16[:])
+			raddrPtr = (*C.uint8_t)(unsafe.Pointer(&raddrBuf[0]))
+		}
+	}
+	if reqFamily == 0 {
+		reqFamily = uint8(syscall.AF_INET)
+	}
+
+	var matchedIdx C.int32_t
+	rc := C.dr_match_socket_batch(
+		&cCands[0],
+		C.int32_t(len(cCands)),
+		C.uint8_t(reqFamily),
+		C.uint8_t(proto),
+		C.uint16_t(lport),
+		raddrPtr,
+		C.uint16_t(dstPort),
+		&matchedIdx,
+	)
+	if rc == 1 && matchedIdx >= 0 && int(matchedIdx) < len(cands) {
+		return int(matchedIdx), true
+	}
+	return -1, false
+}
+
+// ListAllPIDs returns currently running PIDs via proc_listallpids without reading names or paths.
+func ListAllPIDs() ([]int, error) {
+	const maxPIDs = 4096
+	buf := make([]C.int32_t, maxPIDs)
+	var count C.int32_t
+	if rc := C.dr_list_all_pids(&buf[0], C.int32_t(maxPIDs), &count); rc != 0 {
+		return nil, errors.New("proc_listallpids failed")
+	}
+	n := int(count)
+	if n > maxPIDs {
+		n = maxPIDs
+	}
+	out := make([]int, 0, n)
+	for i := 0; i < n; i++ {
+		if buf[i] > 0 {
+			out = append(out, int(buf[i]))
+		}
+	}
+	return out, nil
+}
+
+// GetPIDPath reads proc_pidpath for a single PID.
+func GetPIDPath(pid int) (string, bool) {
+	if pid <= 0 {
+		return "", false
+	}
+	buf := make([]C.char, 4096)
+	if rc := C.dr_get_pid_path(C.int32_t(pid), &buf[0], C.size_t(len(buf))); rc != 0 {
+		return "", false
+	}
+	return strings.TrimSpace(C.GoString(&buf[0])), true
+}
+
+// HasSocketFD returns true if pid owns at least one PROX_FDTYPE_SOCKET descriptor.
+func HasSocketFD(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	return C.dr_has_socket_fd(C.int32_t(pid)) == 1
+}
+
+// RealpathNoFollow safely canonicalizes path while rejecting symlinks at the leaf and world-writable targets.
+func RealpathNoFollow(path string) (string, int) {
+	if path == "" {
+		return "", PathErrInvalid
+	}
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	buf := make([]C.char, 4096)
+	rc := int(C.dr_realpath_nofollow(cPath, &buf[0], C.size_t(len(buf))))
+	if rc != PathOK {
+		return "", rc
+	}
+	return C.GoString(&buf[0]), PathOK
 }
 
 // ProcWatcher monitors PIDs via kqueue EVFILT_PROC (NOTE_EXIT|NOTE_FORK|NOTE_EXEC).
@@ -511,17 +748,19 @@ func isKnownVPNDaemonProcess(p ProcessInfo) bool {
 	if strings.Contains(lbase, "directroute") || strings.Contains(lbase, "direct-egress") {
 		return false
 	}
-	// Prefer proc_pidpath / bundle ID to avoid 16-char comm truncation ("OpenVPN Connect Helper").
+	// Prefer proc_pidpath / verified NE packet-tunnel .appex bundles (never wildcard all .appex!).
 	if isOpenVPNProcess(p) ||
-		strings.Contains(lpath, ".appex/") ||
-		strings.HasSuffix(lpath, ".appex") ||
 		strings.Contains(lpath, "tunnel.appex") ||
 		strings.Contains(lpath, "amneziavpn") ||
 		strings.Contains(lpath, "wireguard") ||
 		strings.Contains(lpath, "mullvad") ||
 		strings.Contains(lpath, "hiddify") ||
 		strings.Contains(lpath, "tailscale") ||
-		strings.Contains(lpath, "strongswan") {
+		strings.Contains(lpath, "strongswan") ||
+		isStickyUTUNOwnerPath(lpath) {
+		return true
+	}
+	if strings.Contains(lpath, ".appex/") && isPacketTunnelAppex(p.Path) {
 		return true
 	}
 	for _, known := range knownVPNDaemonNames {
@@ -695,6 +934,11 @@ func IsLittleSnitchRunning() bool {
 	return C.dr_find_process_by_name_substr(cDaemon) != 0
 }
 
+type utunOwnerCacheKey struct {
+	ifName  string
+	ifIndex int
+}
+
 type utunOwnerCacheEntry struct {
 	pid     int
 	ok      bool
@@ -703,48 +947,79 @@ type utunOwnerCacheEntry struct {
 
 var (
 	utunOwnerMu    sync.Mutex
-	utunOwnerCache = make(map[string]utunOwnerCacheEntry)
+	utunOwnerCache = make(map[utunOwnerCacheKey]utunOwnerCacheEntry)
 )
 
-const utunOwnerCacheTTL = 30 * time.Second
+const (
+	utunOwnerPosCacheTTL = 10 * time.Second
+	utunOwnerNegCacheTTL = 500 * time.Millisecond
+)
 
-// GetUTUNOwnerPID returns the owning PID of a utunN interface by inspecting
-// AF_SYSTEM / SYSPROTO_CONTROL com.apple.net.utun_control sockets (sc_unit == N+1).
-// Results are cached per interface name for 30s and MUST NOT be called on the packet hot path.
+// GetUTUNOwnerPID returns the owning PID of a utunN interface (wrapper with ifIndex=0).
 func GetUTUNOwnerPID(ifName string) (int, bool) {
+	return GetUTUNOwnerPIDForIndex(ifName, 0)
+}
+
+// GetUTUNOwnerPIDForIndex returns the owning PID of a utunN interface keyed by (ifName, ifIndex).
+// Positive entries cache for 10s (verified live via PROC_PIDTBSDINFO); negative entries cache
+// for only 500ms so system utuns do not burn CPU while reconnecting VPNs are noticed rapidly.
+func GetUTUNOwnerPIDForIndex(ifName string, ifIndex int) (int, bool) {
 	if !strings.HasPrefix(ifName, "utun") {
 		return 0, false
 	}
+	key := utunOwnerCacheKey{ifName: ifName, ifIndex: ifIndex}
 	now := time.Now()
 	utunOwnerMu.Lock()
-	if ent, found := utunOwnerCache[ifName]; found && now.Before(ent.expires) {
+	if ent, found := utunOwnerCache[key]; found && now.Before(ent.expires) {
+		pid, ok := ent.pid, ent.ok
 		utunOwnerMu.Unlock()
-		return ent.pid, ent.ok
+		if !ok {
+			return 0, false
+		}
+		if _, alive := GetProcessIdentity(pid); alive {
+			return pid, true
+		}
+		// Cached PID exited -> drop and re-scan immediately.
+		utunOwnerMu.Lock()
+		delete(utunOwnerCache, key)
+		utunOwnerMu.Unlock()
+	} else {
+		utunOwnerMu.Unlock()
 	}
-	utunOwnerMu.Unlock()
 
 	cIf := C.CString(ifName)
 	defer C.free(unsafe.Pointer(cIf))
 	pid := int(C.dr_utun_owner_pid(cIf))
 	ok := pid > 0
+	ttl := utunOwnerNegCacheTTL
+	if ok {
+		ttl = utunOwnerPosCacheTTL
+	}
 
 	utunOwnerMu.Lock()
-	utunOwnerCache[ifName] = utunOwnerCacheEntry{
+	if len(utunOwnerCache) > 64 {
+		clear(utunOwnerCache)
+	}
+	utunOwnerCache[key] = utunOwnerCacheEntry{
 		pid:     pid,
 		ok:      ok,
-		expires: now.Add(utunOwnerCacheTTL),
+		expires: now.Add(ttl),
 	}
 	utunOwnerMu.Unlock()
 	return pid, ok
 }
 
-// InvalidateUTUNOwnerCache removes the cached owner PID for ifName (or all if empty).
+// InvalidateUTUNOwnerCache removes cached owner PID entries for ifName (or all if empty).
 func InvalidateUTUNOwnerCache(ifName string) {
 	utunOwnerMu.Lock()
 	if ifName == "" {
 		clear(utunOwnerCache)
 	} else {
-		delete(utunOwnerCache, ifName)
+		for k := range utunOwnerCache {
+			if k.ifName == ifName {
+				delete(utunOwnerCache, k)
+			}
+		}
 	}
 	utunOwnerMu.Unlock()
 }

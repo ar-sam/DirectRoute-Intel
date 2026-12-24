@@ -1180,11 +1180,11 @@ func TestDebouncedSingleReconcileOnEventBurst(t *testing.T) {
 		t.Fatalf("expected debounced burst to run exactly 1 pf.Refresh and 1 discover, got pf=%d->%d discover=%d->%d", qBefore, qAfter, dBefore, dAfter)
 	}
 
-	// NotifyPIDExit bumps policyEpoch immediately.
+	// NotifyPIDExit schedules a debounced liveness check without wiping UDP NAT via PolicyEpoch bump.
 	ep0 := sm.PolicyEpoch()
 	sm.NotifyPIDExit(401)
-	if sm.PolicyEpoch() <= ep0 {
-		t.Fatalf("expected NotifyPIDExit to bump PolicyEpoch, got %d -> %d", ep0, sm.PolicyEpoch())
+	if sm.PolicyEpoch() != ep0 {
+		t.Fatalf("expected NotifyPIDExit NOT to blindly bump PolicyEpoch, got %d -> %d", ep0, sm.PolicyEpoch())
 	}
 }
 
