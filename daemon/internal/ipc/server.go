@@ -51,6 +51,7 @@ type RuntimeOptions struct {
 	CustomDoHBootstrapIP *string
 	VPNBypassDomains     []string
 	ExcludedApps         []ExcludedAppDTO
+	VPNDNSMode           *string
 }
 
 // AppLifecycleHintHandler is optionally implemented by Handler implementations
@@ -93,6 +94,12 @@ func validateRuntimeOptions(opts RuntimeOptions) error {
 			if _, err := netip.ParseAddr(raw); err != nil {
 				return fmt.Errorf("customDoHBootstrapIP must be a valid IP literal: %w", err)
 			}
+		}
+	}
+	if opts.VPNDNSMode != nil {
+		raw := strings.TrimSpace(*opts.VPNDNSMode)
+		if raw != "" && raw != "realIP" && raw != "fakeIP" {
+			return fmt.Errorf("vpnDNSMode must be \"realIP\" or \"fakeIP\" (got %q)", raw)
 		}
 	}
 	return nil
@@ -443,6 +450,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 			CustomDoHBootstrapIP: p.CustomDoHBootstrapIP,
 			VPNBypassDomains:     p.VPNBypassDomains,
 			ExcludedApps:         p.ExcludedApps,
+			VPNDNSMode:           p.VPNDNSMode,
 		}
 		if err := validateRuntimeOptions(opts); err != nil {
 			return errResp(req.ID, "invalid_params", err.Error())
@@ -490,6 +498,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 			CustomDoHBootstrapIP: p.CustomDoHBootstrapIP,
 			VPNBypassDomains:     p.VPNBypassDomains,
 			ExcludedApps:         p.ExcludedApps,
+			VPNDNSMode:           p.VPNDNSMode,
 		}
 		if err := validateRuntimeOptions(opts); err != nil {
 			return errResp(req.ID, "invalid_params", err.Error())

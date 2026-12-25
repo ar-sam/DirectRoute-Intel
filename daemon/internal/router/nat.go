@@ -107,10 +107,11 @@ type NATTable struct {
 	mu        sync.Mutex
 	maxSlots  int
 	entries   map[NATKey]*NATEntry
-	onRelease func(netip.Addr)
-	onEvict   func(*NATEntry)
-	wakeC     chan struct{}
-	nowFn     func() time.Time
+	onRelease  func(netip.Addr)
+	onEvict    func(*NATEntry)
+	onFullDrop func(NATKey)
+	wakeC      chan struct{}
+	nowFn      func() time.Time
 }
 
 func NewNATTable(maxSlots int, onRelease func(netip.Addr)) *NATTable {
@@ -286,6 +287,8 @@ func (t *NATTable) EvictOtherEpoch(epoch uint64) int {
 func (t *NATTable) Insert(ent *NATEntry) bool {
 	now := t.nowFn()
 	var evicted []*NATEntry
+	var forcedEvictedKey NATKey
+	var forcedEvicted bool
 
 	t.mu.Lock()
 	if _, exists := t.entries[ent.Key]; exists {
@@ -324,6 +327,8 @@ func (t *NATTable) Insert(ent *NATEntry) bool {
 		if oldestEnt != nil {
 			delete(t.entries, oldestKey)
 			evicted = append(evicted, oldestEnt)
+			forcedEvictedKey = oldestKey
+			forcedEvicted = true
 		}
 	}
 
@@ -333,10 +338,14 @@ func (t *NATTable) Insert(ent *NATEntry) bool {
 	ent.mu.Unlock()
 	wasEmpty := len(t.entries) == 0
 	t.entries[ent.Key] = ent
+	onFullDrop := t.onFullDrop
 	t.mu.Unlock()
 
 	if wasEmpty {
 		t.notifyWake()
+	}
+	if forcedEvicted && onFullDrop != nil {
+		onFullDrop(forcedEvictedKey)
 	}
 	for _, e := range evicted {
 		e.Close(t.onRelease)

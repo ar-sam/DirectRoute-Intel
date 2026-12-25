@@ -56,9 +56,42 @@ const (
 	epermRetryTimeout         = 3 * time.Second
 	MaxUDPFlowsPerExcludedApp = 512
 	MaxExcludedAppTCPInflight = 128
-	maxConcurrentUDPDials     = 32
-	maxPendingUDPPackets      = 8
+	maxConcurrentUDPDials     = 64
+	maxPendingUDPPackets      = 16
+	minEffectiveUTUNMTU       = 1280
+	maxEffectiveUTUNMTU       = 1500
+	rateLimitLogInterval      = 5 * time.Second
+	rateLimitLogCap           = 256
+	vpnRealIPDomainCap        = 1024
+	vpnRealIPDomainTTL        = 10 * time.Minute
+	vpnDNSQueryTimeout        = 2200 * time.Millisecond
 )
+
+var happFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
+func isHappFakeIP(ip netip.Addr) bool {
+	return ip.IsValid() && happFakeIPPrefix.Contains(ip.Unmap())
+}
+
+func anyHappFakeIP(ips []netip.Addr) bool {
+	for _, ip := range ips {
+		if isHappFakeIP(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// TelemetrySnapshot captures atomic drop/error counters and the live effective UTUN MTU.
+type TelemetrySnapshot struct {
+	UTUNWriteErrTotal  uint64
+	UTUNWriteEMSGSIZE  uint64
+	UTUNWriteENOBUFS   uint64
+	UDPDialSemDrops    uint64
+	UDPPendingPktDrops uint64
+	UDPNATFullDrops    uint64
+	EffectiveUTUNMTU   int
+}
 
 var relayBufPool = sync.Pool{
 	New: func() any {
@@ -138,6 +171,7 @@ type vpnDNSCacheEntry struct {
 type vpnDNSInflight struct {
 	done chan struct{}
 	ips  []netip.Addr
+	ttl  uint32
 	err  error
 }
 
@@ -432,6 +466,143 @@ func (l *noARecordLogLimiter) Allow(host string) bool {
 	return true
 }
 
+type rateLimitedLogLimiter struct {
+	mu          sync.Mutex
+	minInterval time.Duration
+	last        map[string]time.Time
+	nowFn       func() time.Time
+}
+
+func newRateLimitedLogLimiter(minInterval time.Duration) *rateLimitedLogLimiter {
+	if minInterval <= 0 {
+		minInterval = rateLimitLogInterval
+	}
+	return &rateLimitedLogLimiter{
+		minInterval: minInterval,
+		last:        make(map[string]time.Time),
+		nowFn:       time.Now,
+	}
+}
+
+func (l *rateLimitedLogLimiter) Allow(key string) bool {
+	if l == nil {
+		return true
+	}
+	now := l.nowFn()
+	l.mu.Lock()
+	if prev, ok := l.last[key]; ok && now.Sub(prev) < l.minInterval {
+		l.mu.Unlock()
+		return false
+	}
+	if len(l.last) >= rateLimitLogCap {
+		for k, ts := range l.last {
+			if now.Sub(ts) >= l.minInterval {
+				delete(l.last, k)
+			}
+		}
+		if len(l.last) >= rateLimitLogCap {
+			for k := range l.last {
+				delete(l.last, k)
+				break
+			}
+		}
+	}
+	l.last[key] = now
+	l.mu.Unlock()
+	return true
+}
+
+type vpnRealIPDomainEntry struct {
+	ip      netip.Addr
+	domain  string
+	expires time.Time
+}
+
+type vpnRealIPDomainLRU struct {
+	mu    sync.Mutex
+	cap   int
+	ttl   time.Duration
+	nowFn func() time.Time
+	ll    *list.List
+	items map[netip.Addr]*list.Element
+}
+
+func newVPNRealIPDomainLRU(capacity int, ttl time.Duration) *vpnRealIPDomainLRU {
+	if capacity <= 0 {
+		capacity = vpnRealIPDomainCap
+	}
+	if ttl <= 0 {
+		ttl = vpnRealIPDomainTTL
+	}
+	return &vpnRealIPDomainLRU{
+		cap:   capacity,
+		ttl:   ttl,
+		nowFn: time.Now,
+		ll:    list.New(),
+		items: make(map[netip.Addr]*list.Element),
+	}
+}
+
+func (c *vpnRealIPDomainLRU) Record(ip netip.Addr, domain string) {
+	if c == nil || !ip.IsValid() {
+		return
+	}
+	ip = ip.Unmap()
+	norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if norm == "" {
+		return
+	}
+	exp := c.nowFn().Add(c.ttl)
+	c.mu.Lock()
+	if el, ok := c.items[ip]; ok {
+		ent := el.Value.(*vpnRealIPDomainEntry)
+		ent.domain = norm
+		ent.expires = exp
+		c.ll.MoveToFront(el)
+		c.mu.Unlock()
+		return
+	}
+	if c.ll.Len() >= c.cap {
+		if back := c.ll.Back(); back != nil {
+			ent := back.Value.(*vpnRealIPDomainEntry)
+			delete(c.items, ent.ip)
+			c.ll.Remove(back)
+		}
+	}
+	el := c.ll.PushFront(&vpnRealIPDomainEntry{
+		ip:      ip,
+		domain:  norm,
+		expires: exp,
+	})
+	c.items[ip] = el
+	c.mu.Unlock()
+}
+
+func (c *vpnRealIPDomainLRU) Lookup(ip netip.Addr) (string, bool) {
+	if c == nil || !ip.IsValid() {
+		return "", false
+	}
+	ip = ip.Unmap()
+	now := c.nowFn()
+	c.mu.Lock()
+	el, ok := c.items[ip]
+	if !ok {
+		c.mu.Unlock()
+		return "", false
+	}
+	ent := el.Value.(*vpnRealIPDomainEntry)
+	if !now.Before(ent.expires) {
+		delete(c.items, ip)
+		c.ll.Remove(el)
+		c.mu.Unlock()
+		return "", false
+	}
+	dom := ent.domain
+	c.ll.MoveToFront(el)
+	c.mu.Unlock()
+	return dom, true
+}
+
 type Router struct {
 	utunFile *os.File
 	policy     *policy.Engine
@@ -484,11 +655,21 @@ type Router struct {
 	pidOwnsSocketFn    func(darwin.ProcessIdentity, uint8, uint16, netip.Addr, uint16) bool
 	matchExcludedAppFn func(uint8, uint8, uint16, netip.Addr, uint16) (darwin.MatchedApp, bool)
 	bindDirectUDP      func(context.Context, uint32) (net.PacketConn, error)
-	scanSF          scanSingleflight
-	browserResetNeg *negResetLRU
-	tombstones      *socketTombstoneCache
-	noALogLimiter   *noARecordLogLimiter
-	janitorWakeC    chan struct{}
+	scanSF           scanSingleflight
+	browserResetNeg  *negResetLRU
+	tombstones       *socketTombstoneCache
+	noALogLimiter    *noARecordLogLimiter
+	warnLogLimiter   *rateLimitedLogLimiter
+	vpnRealIPDomains *vpnRealIPDomainLRU
+	janitorWakeC     chan struct{}
+
+	effectiveUTUNMTU   atomic.Int32
+	utunWriteErrTotal  atomic.Uint64
+	utunWriteEMSGSIZE  atomic.Uint64
+	utunWriteENOBUFS   atomic.Uint64
+	udpDialSemDrops    atomic.Uint64
+	udpPendingPktDrops atomic.Uint64
+	udpNATFullDrops    atomic.Uint64
 
 	stk     *stack.Stack
 	linkEP  *channel.Endpoint
@@ -530,14 +711,16 @@ func NewRouter(
 		rawSendFn:       rs.SendBoundIF,
 		scanSocketsFn:   nil, // Production uses targeted PidOwnsSocket; tests may inject scanSocketsFn.
 		pidOwnsSocketFn: darwin.PidOwnsSocket,
-		browserResetNeg: newNegResetLRU(browserResetNegCap),
-		tombstones:      newSocketTombstoneCache(socketTombstoneCap, socketTombstoneTTL),
-		noALogLimiter:   newNoARecordLogLimiter(noARecordLogTTL, noARecordLogCap),
-		janitorWakeC:    make(chan struct{}, 1),
-		egressAppSem:    make(chan struct{}, MaxExcludedAppTCPInflight),
-		udpDialSem:      make(chan struct{}, maxConcurrentUDPDials),
-		ctx:             ctx,
-		cancel:          cancel,
+		browserResetNeg:  newNegResetLRU(browserResetNegCap),
+		tombstones:       newSocketTombstoneCache(socketTombstoneCap, socketTombstoneTTL),
+		noALogLimiter:    newNoARecordLogLimiter(noARecordLogTTL, noARecordLogCap),
+		warnLogLimiter:   newRateLimitedLogLimiter(rateLimitLogInterval),
+		vpnRealIPDomains: newVPNRealIPDomainLRU(vpnRealIPDomainCap, vpnRealIPDomainTTL),
+		janitorWakeC:     make(chan struct{}, 1),
+		egressAppSem:     make(chan struct{}, MaxExcludedAppTCPInflight),
+		udpDialSem:       make(chan struct{}, maxConcurrentUDPDials),
+		ctx:              ctx,
+		cancel:           cancel,
 		bufPool: sync.Pool{
 			New: func() any {
 				b := make([]byte, 4+maxPacketBuf)
@@ -545,6 +728,7 @@ func NewRouter(
 			},
 		},
 	}
+	r.effectiveUTUNMTU.Store(UTUNMTU)
 	r.policyEpoch.Store(1)
 	r.vpnEpoch.Store(1)
 	r.directEpoch.Store(1)
@@ -555,6 +739,10 @@ func NewRouter(
 			p.Release(fip)
 		}
 	})
+	r.nat.onFullDrop = func(evicted NATKey) {
+		n := r.udpNATFullDrops.Add(1)
+		r.warnRateLimited("udp_nat_full", "router", "UDP NAT table full (max=%d): evicted oldest flow %s->%s (total_drops=%d)", MaxUDPNATFlows, evicted.Src, evicted.Initial, n)
+	}
 	r.nat.onEvict = func(ent *NATEntry) {
 		if r.closed.Load() || ent == nil {
 			return
@@ -653,6 +841,61 @@ func equalIntSlices(a, b []int) bool {
 		}
 	}
 	return true
+}
+
+func (r *Router) warnRateLimited(key, component, format string, args ...any) {
+	if r.logs == nil || !r.warnLogLimiter.Allow(key) {
+		return
+	}
+	r.logs.Warn(component, format, args...)
+}
+
+// SetEffectiveUTUNMTU clamps mtu to [1280, 1500] and stores it for UDP reply fragmentation.
+func (r *Router) SetEffectiveUTUNMTU(mtu int) {
+	if mtu < minEffectiveUTUNMTU {
+		mtu = minEffectiveUTUNMTU
+	} else if mtu > maxEffectiveUTUNMTU {
+		mtu = maxEffectiveUTUNMTU
+	}
+	r.effectiveUTUNMTU.Store(int32(mtu))
+}
+
+// EffectiveUTUNMTU returns the current effective UTUN MTU (defaults to UTUNMTU = 1280).
+func (r *Router) EffectiveUTUNMTU() int {
+	mtu := int(r.effectiveUTUNMTU.Load())
+	if mtu <= 0 {
+		return UTUNMTU
+	}
+	return mtu
+}
+
+// TelemetrySnapshot returns a snapshot of the router's atomic drop/error counters and MTU.
+func (r *Router) TelemetrySnapshot() TelemetrySnapshot {
+	return TelemetrySnapshot{
+		UTUNWriteErrTotal:  r.utunWriteErrTotal.Load(),
+		UTUNWriteEMSGSIZE:  r.utunWriteEMSGSIZE.Load(),
+		UTUNWriteENOBUFS:   r.utunWriteENOBUFS.Load(),
+		UDPDialSemDrops:    r.udpDialSemDrops.Load(),
+		UDPPendingPktDrops: r.udpPendingPktDrops.Load(),
+		UDPNATFullDrops:    r.udpNATFullDrops.Load(),
+		EffectiveUTUNMTU:   r.EffectiveUTUNMTU(),
+	}
+}
+
+// RecordVPNRealIPDomain stores a bounded LRU reverse mapping (realIP -> domain)
+// so hot-reload EvictChangedFlows can match non-TLS flows resolved in Real-IP mode.
+func (r *Router) RecordVPNRealIPDomain(ip netip.Addr, domain string) {
+	if r.vpnRealIPDomains != nil {
+		r.vpnRealIPDomains.Record(ip, domain)
+	}
+}
+
+// LookupVPNRealIPDomain resolves a previously recorded realIP back to its domain.
+func (r *Router) LookupVPNRealIPDomain(ip netip.Addr) (string, bool) {
+	if r.vpnRealIPDomains == nil {
+		return "", false
+	}
+	return r.vpnRealIPDomains.Lookup(ip)
 }
 
 func (r *Router) currentPolicyEpoch() uint64 {
@@ -1595,7 +1838,13 @@ func (r *Router) EvictChangedFlows(pol *policy.Engine) int {
 		if !st.adopted || st.vpnOwned || st.action == "" {
 			continue
 		}
-		if pol.Evaluate(st.effectiveHost, st.evalIP) != st.action {
+		host := st.effectiveHost
+		if host == "" && st.evalIP.IsValid() {
+			if dom, ok := r.LookupVPNRealIPDomain(st.evalIP); ok {
+				host = dom
+			}
+		}
+		if pol.Evaluate(host, st.evalIP) != st.action {
 			delete(r.activeTCPFlows, k)
 			evictedTCP = append(evictedTCP, st)
 		}
@@ -1632,6 +1881,11 @@ func (r *Router) EvictChangedFlows(pol *policy.Engine) int {
 		ent.mu.Unlock()
 		if !decided || vpnOwned || act == "" {
 			continue
+		}
+		if host == "" && evalIP.IsValid() {
+			if dom, ok := r.LookupVPNRealIPDomain(evalIP); ok {
+				host = dom
+			}
 		}
 		if pol.Evaluate(host, evalIP) != act {
 			delete(r.nat.entries, k)
@@ -1706,6 +1960,20 @@ func (r *Router) gvisorWriteLoop() {
 	}
 }
 
+func (r *Router) recordUTUNWriteErr(err error, pktLen int) {
+	if err == nil || r.closed.Load() || errors.Is(err, os.ErrClosed) {
+		return
+	}
+	r.utunWriteErrTotal.Add(1)
+	if errors.Is(err, syscall.EMSGSIZE) {
+		r.utunWriteEMSGSIZE.Add(1)
+	}
+	if errors.Is(err, syscall.ENOBUFS) {
+		r.utunWriteENOBUFS.Add(1)
+	}
+	r.warnRateLimited("utun_write_err", "router", "utun write failed: err=%v pktLen=%d effectiveUTUNMTU=%d", err, pktLen, r.EffectiveUTUNMTU())
+}
+
 func (r *Router) writeRawUTUNPacket(family uint32, ipBytes []byte) {
 	if r.utunFile == nil || len(ipBytes) == 0 {
 		return
@@ -1716,14 +1984,19 @@ func (r *Router) writeRawUTUNPacket(family uint32, ipBytes []byte) {
 		frame := (*bufPtr)[:need]
 		binary.BigEndian.PutUint32(frame[:4], family)
 		copy(frame[4:], ipBytes)
-		_, _ = r.utunFile.Write(frame)
+		_, err := r.utunFile.Write(frame)
 		r.bufPool.Put(bufPtr)
+		if err != nil {
+			r.recordUTUNWriteErr(err, len(ipBytes))
+		}
 		return
 	}
 	frame := make([]byte, need)
 	binary.BigEndian.PutUint32(frame[:4], family)
 	copy(frame[4:], ipBytes)
-	_, _ = r.utunFile.Write(frame)
+	if _, err := r.utunFile.Write(frame); err != nil {
+		r.recordUTUNWriteErr(err, len(ipBytes))
+	}
 }
 
 func (r *Router) ingestUTUNPacket(family uint32, ipPkt []byte) {
@@ -2665,6 +2938,9 @@ func (r *Router) dispatchUDPUpstreamAsync(ent *NATEntry, ipPkt []byte, payload [
 	}
 	if len(ent.PendingPkts) < maxPendingUDPPackets {
 		ent.PendingPkts = append(ent.PendingPkts, pktCopy)
+	} else {
+		n := r.udpPendingPktDrops.Add(1)
+		r.warnRateLimited("udp_pending_drop", "router", "UDP pending packet queue full (cap=%d) for %s->%s (total_drops=%d)", maxPendingUDPPackets, ent.Key.Src, dstAP, n)
 	}
 	if ent.Dialing {
 		ent.mu.Unlock()
@@ -2676,6 +2952,8 @@ func (r *Router) dispatchUDPUpstreamAsync(ent *NATEntry, ipPkt []byte, payload [
 	select {
 	case r.udpDialSem <- struct{}{}:
 	default:
+		n := r.udpDialSemDrops.Add(1)
+		r.warnRateLimited("udp_dial_sem_drop", "router", "UDP dial semaphore full (cap=%d) for %s->%s (total_drops=%d)", maxConcurrentUDPDials, ent.Key.Src, dstAP, n)
 		ent.mu.Lock()
 		ent.Dialing = false
 		ent.PendingPkts = nil
@@ -3000,8 +3278,8 @@ func (r *Router) pumpUDPReplies(ent *NATEntry, pc net.PacketConn) {
 			}
 		}
 
-		if pkt := BuildIPv4UDPReply(srcReturn, ent.Key.Src, buf[:n]); pkt != nil {
-			r.writeRawUTUNPacket(syscall.AF_INET, pkt)
+		for _, frag := range BuildIPv4UDPReplyFragments(srcReturn, ent.Key.Src, buf[:n], r.EffectiveUTUNMTU()) {
+			r.writeRawUTUNPacket(syscall.AF_INET, frag)
 		}
 	}
 }
@@ -3332,10 +3610,24 @@ func buildVPNResolverCandidates(dnsServers []netip.Addr) []netip.Addr {
 	return candidates
 }
 
+// ResolveVPNARecordsWithTTL resolves IPv4 A records for host strictly over vpnIfIdx
+// with a bounded 2200ms timeout, returning (ips, ttl, err).
+// Cached 198.18.0.0/15 Happ Fake-IP entries never use stale fallback.
+func (r *Router) ResolveVPNARecordsWithTTL(ctx context.Context, host string, vpnIfIdx uint32, dnsServers []netip.Addr) ([]netip.Addr, uint32, error) {
+	qctx, cancel := context.WithTimeout(ctx, vpnDNSQueryTimeout)
+	defer cancel()
+	return r.resolveVPNAsWithTTL(qctx, host, vpnIfIdx, dnsServers)
+}
+
 func (r *Router) resolveVPNAs(ctx context.Context, host string, vpnIfIdx uint32, dnsServers []netip.Addr) ([]netip.Addr, error) {
+	ips, _, err := r.resolveVPNAsWithTTL(ctx, host, vpnIfIdx, dnsServers)
+	return ips, err
+}
+
+func (r *Router) resolveVPNAsWithTTL(ctx context.Context, host string, vpnIfIdx uint32, dnsServers []netip.Addr) ([]netip.Addr, uint32, error) {
 	normHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if normHost == "" || vpnIfIdx == 0 {
-		return nil, errors.New("cannot resolve over vpn")
+		return nil, 0, errors.New("cannot resolve over vpn")
 	}
 
 	candidates := buildVPNResolverCandidates(dnsServers)
@@ -3355,10 +3647,14 @@ func (r *Router) resolveVPNAs(ctx context.Context, host string, vpnIfIdx uint32,
 	if ent, ok := r.vpnDNSCache[cacheKey]; ok && ent.dnsFingerprint == fp && len(ent.ips) > 0 {
 		if now.Before(ent.expiresAt) {
 			out := append([]netip.Addr(nil), ent.ips...)
+			remTTL := uint32(ent.expiresAt.Sub(now) / time.Second)
+			if remTTL == 0 {
+				remTTL = 1
+			}
 			r.vpnDNSMu.Unlock()
-			return out, nil
+			return out, remTTL, nil
 		}
-		if now.Before(ent.staleUntil) {
+		if now.Before(ent.staleUntil) && !anyHappFakeIP(ent.ips) {
 			staleFallback = append([]netip.Addr(nil), ent.ips...)
 		}
 	}
@@ -3366,15 +3662,15 @@ func (r *Router) resolveVPNAs(ctx context.Context, host string, vpnIfIdx uint32,
 		r.vpnDNSMu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		case <-fl.done:
 			if fl.err == nil && len(fl.ips) > 0 {
-				return append([]netip.Addr(nil), fl.ips...), nil
+				return append([]netip.Addr(nil), fl.ips...), fl.ttl, nil
 			}
 			if len(staleFallback) > 0 {
-				return staleFallback, nil
+				return staleFallback, 1, nil
 			}
-			return nil, fl.err
+			return nil, 0, fl.err
 		}
 	}
 	fl := &vpnDNSInflight{done: make(chan struct{})}
@@ -3400,6 +3696,7 @@ func (r *Router) resolveVPNAs(ctx context.Context, host string, vpnIfIdx uint32,
 			dnsFingerprint: fp,
 		}
 		fl.ips = append([]netip.Addr(nil), ips...)
+		fl.ttl = minTTL
 	} else {
 		fl.err = err
 	}
@@ -3408,11 +3705,137 @@ func (r *Router) resolveVPNAs(ctx context.Context, host string, vpnIfIdx uint32,
 
 	if err != nil {
 		if len(staleFallback) > 0 {
-			return staleFallback, nil
+			return staleFallback, 1, nil
 		}
+		return nil, 0, err
+	}
+	return ips, minTTL, nil
+}
+
+// ForwardVPNWireQuery forwards a raw DNS wire query strictly over vpnIfIdx to dnsServers
+// using UDP with TCP/53 fallback (bound via IP_BOUND_IF, 2200ms timeout). Never falls back to en0.
+func (r *Router) ForwardVPNWireQuery(ctx context.Context, vpnIfIdx uint32, dnsServers []netip.Addr, wireQuery []byte) ([]byte, error) {
+	if vpnIfIdx == 0 || len(wireQuery) == 0 {
+		return nil, errors.New("cannot forward dns query over vpn")
+	}
+	candidates := buildVPNResolverCandidates(dnsServers)
+	if len(candidates) == 0 {
+		return nil, errors.New("no vpn dns resolver candidates")
+	}
+	qctx, cancel := context.WithTimeout(ctx, vpnDNSQueryTimeout)
+	defer cancel()
+
+	type resMsg struct {
+		resp []byte
+		err  error
+	}
+	ch := make(chan resMsg, len(candidates))
+	for _, srv := range candidates {
+		go func(serverIP netip.Addr) {
+			resp, err := forwardVPNWireQuerySingle(qctx, vpnIfIdx, serverIP, wireQuery)
+			ch <- resMsg{resp: resp, err: err}
+		}(srv)
+	}
+
+	var lastErr error
+	for i := 0; i < len(candidates); i++ {
+		select {
+		case res := <-ch:
+			if res.err == nil && len(res.resp) > 0 {
+				return res.resp, nil
+			}
+			if res.err != nil {
+				lastErr = res.err
+			}
+		case <-qctx.Done():
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, qctx.Err()
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("vpn dns forward failed")
+	}
+	return nil, lastErr
+}
+
+func forwardVPNWireQuerySingle(ctx context.Context, vpnIfIdx uint32, serverIP netip.Addr, wireQuery []byte) ([]byte, error) {
+	resp, err := forwardVPNWireQueryUDP(ctx, vpnIfIdx, serverIP, wireQuery)
+	if err == nil && len(resp) >= 12 {
+		// Retry over TCP/53 if truncated (TC bit set in DNS header byte 2).
+		if (resp[2] & 0x02) == 0 {
+			return resp, nil
+		}
+	}
+	tcpResp, tcpErr := forwardVPNWireQueryTCP(ctx, vpnIfIdx, serverIP, wireQuery)
+	if tcpErr == nil && len(tcpResp) >= 12 {
+		return tcpResp, nil
+	}
+	if err != nil {
 		return nil, err
 	}
-	return ips, nil
+	return nil, tcpErr
+}
+
+func forwardVPNWireQueryUDP(ctx context.Context, vpnIfIdx uint32, serverIP netip.Addr, q []byte) ([]byte, error) {
+	conn, err := dialUDPBoundIF(vpnIfIdx, netip.AddrPortFrom(serverIP, 53))
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	dl := time.Now().Add(vpnDNSQueryTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = conn.SetDeadline(dl)
+	stopDone := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopDone()
+
+	if _, werr := conn.Write(q); werr != nil {
+		return nil, werr
+	}
+	buf := make([]byte, 4096)
+	n, rerr := conn.Read(buf)
+	if rerr != nil {
+		return nil, rerr
+	}
+	return append([]byte(nil), buf[:n]...), nil
+}
+
+func forwardVPNWireQueryTCP(ctx context.Context, vpnIfIdx uint32, serverIP netip.Addr, q []byte) ([]byte, error) {
+	conn, err := dialTCPBoundIF(ctx, vpnIfIdx, netip.AddrPortFrom(serverIP, 53), vpnDNSQueryTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	dl := time.Now().Add(vpnDNSQueryTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = conn.SetDeadline(dl)
+
+	frame := make([]byte, 2+len(q))
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(q)))
+	copy(frame[2:], q)
+	if _, werr := conn.Write(frame); werr != nil {
+		return nil, werr
+	}
+	var lenBuf [2]byte
+	if _, rerr := io.ReadFull(conn, lenBuf[:]); rerr != nil {
+		return nil, rerr
+	}
+	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if respLen <= 0 || respLen > 8192 {
+		return nil, errors.New("invalid tcp dns response length")
+	}
+	buf := make([]byte, respLen)
+	if _, rerr := io.ReadFull(conn, buf); rerr != nil {
+		return nil, rerr
+	}
+	return buf, nil
 }
 
 func (r *Router) resolveVPNLive(ctx context.Context, host string, vpnIfIdx uint32, candidates []netip.Addr) ([]netip.Addr, uint32, error) {

@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -10,6 +14,7 @@ import (
 	"testing"
 
 	"co.directroute/daemon/internal/darwin"
+	"co.directroute/daemon/internal/dns"
 	"co.directroute/daemon/internal/ipc"
 	"co.directroute/daemon/internal/policy"
 )
@@ -236,5 +241,104 @@ func TestConcurrentExcludedAppsRPCHandoff(t *testing.T) {
 	}
 	if excludedCount != 1 {
 		t.Fatalf("expected final excludedApps len=1, got %d", excludedCount)
+	}
+}
+
+func TestVPNDNSModeIPCValidationAndApply(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "dr-ipc-mode-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "c.sock")
+
+	app, err := NewDaemonApp("", UninstallPaths{})
+	if err != nil {
+		t.Fatalf("NewDaemonApp: %v", err)
+	}
+	defer app.Close(context.Background())
+
+	srv := ipc.NewServer(sock, darwin.PeerAuthConfig{AllowDevUnpinnedInTest: true}, app, nil)
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Stop()
+
+	send := func(payload string) ipc.Response {
+		conn, derr := net.Dial("unix", sock)
+		if derr != nil {
+			t.Fatalf("dial %s: %v", sock, derr)
+		}
+		defer conn.Close()
+		if _, werr := conn.Write([]byte(payload + "\n")); werr != nil {
+			t.Fatalf("write: %v", werr)
+		}
+		line, rerr := bufio.NewReader(conn).ReadBytes('\n')
+		if rerr != nil {
+			t.Fatalf("read: %v", rerr)
+		}
+		var resp ipc.Response
+		if uerr := json.Unmarshal(line, &resp); uerr != nil {
+			t.Fatalf("unmarshal: %v", uerr)
+		}
+		return resp
+	}
+
+	r1 := send(`{"id":"1","method":"apply_rules","params":{"rules":[],"blockDoH":true,"vpnDNSMode":"fakeIP"}}`)
+	if !r1.OK {
+		t.Fatalf("expected fakeIP accepted, got %+v", r1)
+	}
+	app.mu.Lock()
+	mode := app.vpnDNSMode
+	app.mu.Unlock()
+	if mode != dns.VPNDNSModeFakeIP {
+		t.Fatalf("expected vpnDNSMode=%q, got %q", dns.VPNDNSModeFakeIP, mode)
+	}
+
+	r2 := send(`{"id":"2","method":"apply_rules","params":{"rules":[],"blockDoH":true,"vpnDNSMode":"realIP"}}`)
+	if !r2.OK {
+		t.Fatalf("expected realIP accepted, got %+v", r2)
+	}
+	app.mu.Lock()
+	mode = app.vpnDNSMode
+	app.mu.Unlock()
+	if mode != dns.VPNDNSModeRealIP {
+		t.Fatalf("expected vpnDNSMode=%q, got %q", dns.VPNDNSModeRealIP, mode)
+	}
+
+	r3 := send(`{"id":"3","method":"apply_rules","params":{"rules":[],"blockDoH":true,"vpnDNSMode":"invalid"}}`)
+	if r3.OK || r3.Error == nil || r3.Error.Code != "invalid_params" {
+		t.Fatalf("expected invalid vpnDNSMode rejected with invalid_params, got %+v", r3)
+	}
+}
+
+func TestIsValidVPNRealIPFilter(t *testing.T) {
+	pol, err := policy.NewEngine([]policy.Rule{
+		{ID: "d1", Target: "203.0.113.10", Action: policy.ActionDirect, Kind: policy.KindIP, Enabled: true},
+	}, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	fakePrefix := netip.MustParsePrefix("100.126.0.0/16")
+
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"142.250.74.46", true},
+		{"198.18.1.42", true}, // Happ Fake-IP allowed
+		{"100.126.0.42", false}, // collides with our Fake-IP prefix
+		{"127.0.0.1", false},
+		{"0.0.0.0", false},
+		{"169.254.1.1", false},
+		{"10.0.0.5", false},
+		{"172.16.1.2", false},
+		{"192.168.1.1", false},
+		{"203.0.113.10", false}, // explicit ActionDirect IP rule
+	}
+	for _, tc := range cases {
+		if got := isValidVPNRealIP(netip.MustParseAddr(tc.ip), fakePrefix, pol); got != tc.want {
+			t.Errorf("isValidVPNRealIP(%s) = %v, want %v", tc.ip, got, tc.want)
+		}
 	}
 }

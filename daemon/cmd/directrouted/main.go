@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -101,9 +102,11 @@ type DaemonApp struct {
 	customDoHURL         string
 	customDoTHost        string
 	customDoHBootstrapIP string
+	vpnDNSMode           string
 	vpnBypassDomains     []string
 	autonomousBypass     dns.DiscoveredVPNEndpoints
 	vpnTransitioning     bool
+	lastProxyFallbackLog time.Time
 
 	poisonMu        sync.Mutex
 	lastPoisonLogID uint64
@@ -157,6 +160,7 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 		routes:         routes,
 		pf:             pf,
 		blockDoH:       true,
+		vpnDNSMode:     dns.VPNDNSModeRealIP,
 		uninstallPaths: uPaths,
 		shutdownCh:     make(chan struct{}),
 		appTracker:     darwin.NewAppTracker(),
@@ -331,6 +335,143 @@ func (a *DaemonApp) refreshAutonomousVPNBypass() {
 	}
 }
 
+func computeEffectiveUTUNMTU(phyIFName, vpnIFName string) int {
+	const (
+		minMTU = 1280
+		maxMTU = 1500
+	)
+	best := 0
+	for _, name := range []string{phyIFName, vpnIFName} {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		ifi, err := net.InterfaceByName(name)
+		if err != nil || ifi.MTU <= 0 {
+			continue
+		}
+		if best == 0 || ifi.MTU < best {
+			best = ifi.MTU
+		}
+	}
+	if best == 0 {
+		return router.UTUNMTU
+	}
+	if best < minMTU {
+		return minMTU
+	}
+	if best > maxMTU {
+		return maxMTU
+	}
+	return best
+}
+
+// isValidVPNRealIP guards ActionVPN Real-IP answers against Fake-IP collisions,
+// DNS-rebinding/loopback/link-local addresses, protected RFC1918 LANs, and
+// explicit ActionDirect IP/CIDR rules so an ActionVPN lookup never leaks out en0.
+func isValidVPNRealIP(ip netip.Addr, fakePrefix netip.Prefix, pol *policy.Engine) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	if !ip.Is4() {
+		return false
+	}
+	if fakePrefix.IsValid() && fakePrefix.Contains(ip) {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return false
+	}
+	if policy.IsProtectedLocalIP(ip) {
+		return false
+	}
+	if pol != nil {
+		if act, explicit := pol.EvaluateExplicit("", ip); explicit && act == policy.ActionDirect {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *DaemonApp) wireDNSCallbacksLocked(dnsSrv *dns.Server) {
+	if dnsSrv == nil {
+		return
+	}
+	dnsSrv.SetVPNRealIPFunc(func(ctx context.Context, qname string, _ []byte) ([]netip.Addr, uint32, error) {
+		_, _, snap, _, _, _, _, _ := a.sm.Snapshot()
+		a.mu.Lock()
+		transitioning := a.vpnTransitioning
+		rtr := a.rtr
+		fakePrefix := a.fakeCfg.Prefix
+		lastLog := a.lastProxyFallbackLog
+		a.mu.Unlock()
+
+		proxyPort := 0
+		if snap.ActiveVPN.ProxyPort != nil {
+			proxyPort = *snap.ActiveVPN.ProxyPort
+		}
+		if transitioning || (snap.VPNIfIndex == 0 && proxyPort == 0) {
+			return nil, 0, errors.New("vpn unavailable")
+		}
+		if snap.VPNIfIndex == 0 && proxyPort > 0 {
+			now := time.Now()
+			if now.Sub(lastLog) >= 30*time.Second {
+				a.mu.Lock()
+				a.lastProxyFallbackLog = now
+				a.mu.Unlock()
+				a.logs.Info("dns", "proxy-mode VPN active (port=%d); degrading ActionVPN DNS to safe Fake-IP fallback", proxyPort)
+			}
+			return nil, 0, dns.ErrUseFakeIPFallback
+		}
+		if rtr == nil {
+			return nil, 0, errors.New("router unavailable")
+		}
+
+		ips, ttl, err := rtr.ResolveVPNARecordsWithTTL(ctx, qname, snap.VPNIfIndex, snap.VPNDNS)
+		if err != nil {
+			return nil, 0, err
+		}
+		filtered := make([]netip.Addr, 0, len(ips))
+		for _, ip := range ips {
+			if isValidVPNRealIP(ip, fakePrefix, a.policy) {
+				ip = ip.Unmap()
+				filtered = append(filtered, ip)
+				rtr.RecordVPNRealIPDomain(ip, qname)
+			}
+		}
+		if len(filtered) == 0 {
+			return nil, 0, errors.New("vpn real-ip answer rejected by safety filter")
+		}
+		return filtered, ttl, nil
+	})
+
+	dnsSrv.SetForwardFunc(func(ctx context.Context, action policy.Action, _ string, wireQuery []byte) ([]byte, error) {
+		switch action {
+		case policy.ActionDirect:
+			a.mu.Lock()
+			doh := a.dohRes
+			a.mu.Unlock()
+			if doh == nil {
+				return nil, errors.New("direct dns resolver unavailable")
+			}
+			return doh.ResolveDirect(ctx, wireQuery)
+		case policy.ActionVPN:
+			_, _, snap, _, _, _, _, _ := a.sm.Snapshot()
+			a.mu.Lock()
+			transitioning := a.vpnTransitioning
+			rtr := a.rtr
+			a.mu.Unlock()
+			if transitioning || snap.VPNIfIndex == 0 || rtr == nil {
+				return nil, errors.New("vpn dns forwarding unavailable")
+			}
+			return rtr.ForwardVPNWireQuery(ctx, snap.VPNIfIndex, snap.VPNDNS, wireQuery)
+		default:
+			return nil, errors.New("unsupported dns forward action")
+		}
+	})
+}
+
 func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -343,7 +484,12 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 		a.utunFile = f
 		a.utunName = name
 	}
-	_ = darwin.SetInterfaceMTU(a.utunName, router.UTUNMTU)
+	vpnIFName := ""
+	if snap.ActiveVPN.Interface != nil {
+		vpnIFName = *snap.ActiveVPN.Interface
+	}
+	effMTU := computeEffectiveUTUNMTU(snap.PhysicalIF, vpnIFName)
+	_ = darwin.SetInterfaceMTU(a.utunName, effMTU)
 
 	phyChanged := snap.PhysicalIF != a.lastPhyIF || snap.PhysicalGateway != a.lastPhyGW
 	if phyChanged {
@@ -399,15 +545,18 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 
 	wasArmed := a.ephemeralDNSIP != ""
 	if !wasArmed {
-		if err := a.routes.ReapplyUTUNRoute(context.Background(), a.utunName, a.fakeCfg.GatewayIP, a.fakeCfg.PeerIP, a.fakeCfg.Prefix, router.UTUNMTU); err != nil {
+		if err := a.routes.ReapplyUTUNRoute(context.Background(), a.utunName, a.fakeCfg.GatewayIP, a.fakeCfg.PeerIP, a.fakeCfg.Prefix, effMTU); err != nil {
 			return fmt.Errorf("configure utun %s: %w", a.utunName, err)
 		}
-	} else if _, err := a.routes.ConfigureUTUN(context.Background(), a.utunName, a.fakeCfg.GatewayIP, a.fakeCfg.PeerIP, a.fakeCfg.Prefix, router.UTUNMTU); err != nil {
+	} else if _, err := a.routes.ConfigureUTUN(context.Background(), a.utunName, a.fakeCfg.GatewayIP, a.fakeCfg.PeerIP, a.fakeCfg.Prefix, effMTU); err != nil {
 		return fmt.Errorf("configure utun %s: %w", a.utunName, err)
 	}
 
 	a.phyIfIdx = snap.PhysicalIfIndex
 	a.dnsSrv.SetHasPhysicalIPv6(snap.HasPhysicalIPv6)
+	a.dnsSrv.SetVPNDNSMode(a.vpnDNSMode)
+	a.dnsSrv.SetHasVPNIPv6(snap.ActiveVPN.HasIPv6)
+	a.wireDNSCallbacksLocked(a.dnsSrv)
 
 	newRouter := false
 	if a.rtr == nil {
@@ -424,6 +573,7 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 	} else if dnsChanged {
 		a.rtr.UpdateFakePool(a.fakePool, a.dnsSrv)
 	}
+	a.rtr.SetEffectiveUTUNMTU(effMTU)
 
 	if newRouter || dnsChanged {
 		if err := a.dnsSrv.Start(net.JoinHostPort(a.fakeCfg.GatewayIP.String(), "53")); err != nil {
@@ -819,11 +969,28 @@ func (a *DaemonApp) ApplyRuntimeOptions(_ context.Context, opts ipc.RuntimeOptio
 		a.pendingExcludedApps = append([]ipc.ExcludedAppDTO(nil), opts.ExcludedApps...)
 		a.pendingExcludedSeq++
 	}
+	vpnDNSModeChanged := false
+	nextVPNDNSMode := a.vpnDNSMode
+	if opts.VPNDNSMode != nil {
+		raw := strings.TrimSpace(*opts.VPNDNSMode)
+		if raw != "" && raw != a.vpnDNSMode {
+			a.vpnDNSMode = raw
+			nextVPNDNSMode = raw
+			vpnDNSModeChanged = true
+		}
+	}
 	bypassDoms := append([]string(nil), a.vpnBypassDomains...)
 	a.mu.Unlock()
 
 	if dnsSrv != nil && opts.VPNBypassDomains != nil {
 		dnsSrv.SetVPNBypassDomains(bypassDoms)
+	}
+	if vpnDNSModeChanged {
+		if dnsSrv != nil {
+			dnsSrv.SetVPNDNSMode(nextVPNDNSMode)
+			darwin.FlushSystemDNSCache()
+		}
+		a.logs.Info("dns", "vpnDNSMode updated to %s", nextVPNDNSMode)
 	}
 	return nil
 }

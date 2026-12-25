@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -1572,5 +1573,197 @@ func TestOrthogonalEpochCancellation(t *testing.T) {
 	}
 	if !vpnCancelled.Load() || vCtx.Err() == nil {
 		t.Fatal("expected VPN TCP flow & context to be CANCELLED/RST by BumpVPNEpoch")
+	}
+}
+
+func TestEffectiveUTUNMTUClamping(t *testing.T) {
+	r, err := NewRouter(nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	if got := r.EffectiveUTUNMTU(); got != UTUNMTU {
+		t.Fatalf("expected default EffectiveUTUNMTU=%d, got %d", UTUNMTU, got)
+	}
+	r.SetEffectiveUTUNMTU(900)
+	if got := r.EffectiveUTUNMTU(); got != 1280 {
+		t.Fatalf("expected low clamp 1280, got %d", got)
+	}
+	r.SetEffectiveUTUNMTU(1420)
+	if got := r.EffectiveUTUNMTU(); got != 1420 {
+		t.Fatalf("expected 1420, got %d", got)
+	}
+	r.SetEffectiveUTUNMTU(9000)
+	if got := r.EffectiveUTUNMTU(); got != 1500 {
+		t.Fatalf("expected high clamp 1500, got %d", got)
+	}
+	snap := r.TelemetrySnapshot()
+	if snap.EffectiveUTUNMTU != 1500 {
+		t.Fatalf("expected TelemetrySnapshot.EffectiveUTUNMTU=1500, got %d", snap.EffectiveUTUNMTU)
+	}
+}
+
+func TestTelemetrySnapshotCounters(t *testing.T) {
+	r, err := NewRouter(nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	r.recordUTUNWriteErr(syscall.EMSGSIZE, 1450)
+	r.recordUTUNWriteErr(syscall.ENOBUFS, 1280)
+	r.recordUTUNWriteErr(errors.New("other"), 512)
+
+	// Trigger NATTable full forced eviction callback directly.
+	small := NewNATTable(1, nil)
+	small.onFullDrop = r.nat.onFullDrop
+	small.Insert(&NATEntry{
+		Key:     NATKey{Src: netip.MustParseAddrPort("100.126.0.2:1111"), Initial: netip.MustParseAddrPort("1.1.1.1:443")},
+		IsQUIC:  true,
+		Decided: true,
+	})
+	small.Insert(&NATEntry{
+		Key:     NATKey{Src: netip.MustParseAddrPort("100.126.0.2:2222"), Initial: netip.MustParseAddrPort("8.8.8.8:443")},
+		IsQUIC:  true,
+		Decided: true,
+	})
+
+	// Trigger UDP dial semaphore drop counter (without ICMP Port Unreachable).
+	for i := 0; i < cap(r.udpDialSem); i++ {
+		r.udpDialSem <- struct{}{}
+	}
+	ent := &NATEntry{
+		Key:     NATKey{Src: netip.MustParseAddrPort("100.126.0.2:3333"), Initial: netip.MustParseAddrPort("9.9.9.9:443")},
+		Decided: true,
+	}
+	r.nat.Insert(ent)
+	r.dispatchUDPUpstreamAsync(ent, nil, []byte("hello"), ent.Key.Initial)
+	for i := 0; i < cap(r.udpDialSem); i++ {
+		<-r.udpDialSem
+	}
+
+	// Trigger UDP pending packet drop counter.
+	ent2 := &NATEntry{
+		Key:     NATKey{Src: netip.MustParseAddrPort("100.126.0.2:4444"), Initial: netip.MustParseAddrPort("9.9.9.9:443")},
+		Decided: true,
+		Dialing: true,
+	}
+	for i := 0; i < maxPendingUDPPackets; i++ {
+		ent2.PendingPkts = append(ent2.PendingPkts, []byte("p"))
+	}
+	r.dispatchUDPUpstreamAsync(ent2, nil, []byte("overflow"), ent2.Key.Initial)
+
+	snap := r.TelemetrySnapshot()
+	if snap.UTUNWriteErrTotal != 3 || snap.UTUNWriteEMSGSIZE != 1 || snap.UTUNWriteENOBUFS != 1 {
+		t.Fatalf("unexpected utun write counters: %+v", snap)
+	}
+	if snap.UDPNATFullDrops != 1 {
+		t.Fatalf("expected UDPNATFullDrops=1, got %d", snap.UDPNATFullDrops)
+	}
+	if snap.UDPDialSemDrops != 1 {
+		t.Fatalf("expected UDPDialSemDrops=1, got %d", snap.UDPDialSemDrops)
+	}
+	if snap.UDPPendingPktDrops != 1 {
+		t.Fatalf("expected UDPPendingPktDrops=1, got %d", snap.UDPPendingPktDrops)
+	}
+}
+
+func TestVPNRealIPReverseIndexAndEvictChangedFlows(t *testing.T) {
+	pol, err := policy.NewEngine(nil, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	r, err := NewRouter(nil, pol, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	realIP := netip.MustParseAddr("142.250.74.46")
+	r.RecordVPNRealIPDomain(realIP, "api.example.ir.")
+	got, ok := r.LookupVPNRealIPDomain(realIP)
+	if !ok || got != "api.example.ir" {
+		t.Fatalf("expected api.example.ir from reverse index, got %q (ok=%v)", got, ok)
+	}
+
+	var tcpCancelled atomic.Bool
+	r.tcpFlowsMu.Lock()
+	r.activeTCPFlows[tcpFlowKey{SrcIP: netip.MustParseAddr("100.126.0.2"), SrcPort: 50010, DstIP: realIP, DstPort: 8080}] = &tcpFlowState{
+		adopted:       true,
+		effectiveHost: "", // non-TLS flow with no SNI
+		evalIP:        realIP,
+		action:        policy.ActionVPN,
+		cancel:        func() { tcpCancelled.Store(true) },
+	}
+	r.tcpFlowsMu.Unlock()
+
+	udpKey := NATKey{
+		Src:     netip.MustParseAddrPort("100.126.0.2:50011"),
+		Initial: netip.AddrPortFrom(realIP, 5000),
+	}
+	r.nat.Insert(&NATEntry{
+		Key:        udpKey,
+		TargetHost: "", // non-TLS UDP flow
+		TargetIP:   netip.AddrPortFrom(realIP, 5000),
+		Action:     policy.ActionVPN,
+		Decided:    true,
+	})
+
+	// Flip api.example.ir from default VPN -> Direct.
+	newPol, err := policy.NewEngine([]policy.Rule{
+		{ID: "r1", Target: "api.example.ir", Action: policy.ActionDirect, Kind: policy.KindExact, Enabled: true},
+	}, false)
+	if err != nil {
+		t.Fatalf("NewEngine newPol: %v", err)
+	}
+
+	evicted := r.EvictChangedFlows(newPol)
+	if evicted != 2 {
+		t.Fatalf("expected 2 evicted non-TLS real-IP flows (1 TCP + 1 UDP), got %d", evicted)
+	}
+	if !tcpCancelled.Load() {
+		t.Fatal("expected non-TLS TCP real-IP flow to be cancelled")
+	}
+	if _, exists := r.nat.Get(udpKey); exists {
+		t.Fatal("expected non-TLS UDP real-IP flow to be evicted")
+	}
+}
+
+func TestIsHappFakeIPStaleCacheBypass(t *testing.T) {
+	if !isHappFakeIP(netip.MustParseAddr("198.18.0.10")) {
+		t.Fatal("expected 198.18.0.10 to be recognized as Happ Fake-IP")
+	}
+	if !isHappFakeIP(netip.MustParseAddr("198.19.255.254")) {
+		t.Fatal("expected 198.19.255.254 to be recognized as Happ Fake-IP")
+	}
+	if isHappFakeIP(netip.MustParseAddr("1.1.1.1")) {
+		t.Fatal("did not expect 1.1.1.1 to be recognized as Happ Fake-IP")
+	}
+
+	r, err := NewRouter(nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	// Seed an expired cache entry containing a Happ Fake-IP (198.18.x.y) whose staleUntil is in the future.
+	// Calling ResolveVPNARecordsWithTTL on an invalid/unreachable interface must NOT serve the stale 198.18.x.y IP.
+	cands := buildVPNResolverCandidates([]netip.Addr{netip.MustParseAddr("127.0.0.1")})
+	key := vpnDNSCacheKey{ifIdx: 99999, host: "happ-stale.test"}
+	r.vpnDNSMu.Lock()
+	r.vpnDNSCache[key] = vpnDNSCacheEntry{
+		ips:            []netip.Addr{netip.MustParseAddr("198.18.1.42")},
+		expiresAt:      time.Now().Add(-1 * time.Second),
+		staleUntil:     time.Now().Add(10 * time.Minute),
+		dnsFingerprint: dnsListKey(cands),
+	}
+	r.vpnDNSMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	ips, _, rerr := r.ResolveVPNARecordsWithTTL(ctx, "happ-stale.test", 99999, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
+	if rerr == nil || len(ips) > 0 {
+		t.Fatalf("expected stale Happ 198.18.x.y cache entry to be bypassed, got ips=%v err=%v", ips, rerr)
 	}
 }

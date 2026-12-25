@@ -128,6 +128,7 @@ type EnableParams struct {
 	CustomDoHBootstrapIP *string          `json:"customDoHBootstrapIP,omitempty"`
 	VPNBypassDomains     []string         `json:"vpnBypassDomains,omitempty"`
 	ExcludedApps         []ExcludedAppDTO `json:"excludedApps,omitempty"`
+	VPNDNSMode           *string          `json:"vpnDNSMode,omitempty"`
 }
 
 type ApplyRulesParams struct {
@@ -140,6 +141,7 @@ type ApplyRulesParams struct {
 	CustomDoHBootstrapIP *string          `json:"customDoHBootstrapIP,omitempty"`
 	VPNBypassDomains     []string         `json:"vpnBypassDomains,omitempty"`
 	ExcludedApps         []ExcludedAppDTO `json:"excludedApps,omitempty"`
+	VPNDNSMode           *string          `json:"vpnDNSMode,omitempty"`
 }
 
 type PauseKillSwitchParams struct {
