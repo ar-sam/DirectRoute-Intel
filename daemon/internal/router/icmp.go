@@ -3,7 +3,19 @@ package router
 import (
 	"encoding/binary"
 	"net/netip"
+	"sync/atomic"
 )
+
+var ipv4FragID atomic.Uint32
+
+func nextIPv4FragID() uint16 {
+	for {
+		id := uint16(ipv4FragID.Add(1))
+		if id != 0 {
+			return id
+		}
+	}
+}
 
 // BuildICMPv4PortUnreachable constructs an IPv4 + ICMP Type 3 Code 3 (Port Unreachable)
 // packet in response to a captured IPv4 UDP packet (RFC 792).
@@ -102,6 +114,72 @@ func BuildIPv4UDPReply(src, dst netip.AddrPort, payload []byte) []byte {
 	copy(pkt[28:], payload)
 	binary.BigEndian.PutUint16(pkt[26:28], udpv4Checksum(s4[:], d4[:], pkt[20:]))
 	return pkt
+}
+
+// BuildIPv4UDPReplyFragments constructs one or more RFC 791 IPv4 packets
+// carrying a UDP reply datagram that fits within mtu. When the full IPv4+UDP
+// datagram fits in mtu, it returns the single unfragmented packet produced by
+// BuildIPv4UDPReply. When fragmentation is required, all fragments share a
+// non-zero 16-bit IPv4 identification, carry an 8-byte-aligned payload offset,
+// and preserve the full UDP checksum computed once over the unfragmented
+// UDP header and payload.
+func BuildIPv4UDPReplyFragments(src, dst netip.AddrPort, payload []byte, mtu int) [][]byte {
+	if !src.Addr().Is4() || !dst.Addr().Is4() {
+		return nil
+	}
+	if mtu < 576 {
+		mtu = 1280
+	}
+
+	udpLen := 8 + len(payload)
+	totalLen := 20 + udpLen
+	if totalLen > 65535 {
+		return nil
+	}
+
+	if totalLen <= mtu {
+		return [][]byte{BuildIPv4UDPReply(src, dst, payload)}
+	}
+
+	maxFragPayload := ((mtu - 20) / 8) * 8
+	id := nextIPv4FragID()
+	s4 := src.Addr().As4()
+	d4 := dst.Addr().As4()
+
+	virtualPayload := make([]byte, udpLen)
+	binary.BigEndian.PutUint16(virtualPayload[0:2], src.Port())
+	binary.BigEndian.PutUint16(virtualPayload[2:4], dst.Port())
+	binary.BigEndian.PutUint16(virtualPayload[4:6], uint16(udpLen))
+	copy(virtualPayload[8:], payload)
+	binary.BigEndian.PutUint16(virtualPayload[6:8], udpv4Checksum(s4[:], d4[:], virtualPayload))
+
+	numFrags := (len(virtualPayload) + maxFragPayload - 1) / maxFragPayload
+	frags := make([][]byte, 0, numFrags)
+	for off := 0; off < len(virtualPayload); off += maxFragPayload {
+		end := off + maxFragPayload
+		var flagsFrag uint16 = uint16(off / 8)
+		if end < len(virtualPayload) {
+			flagsFrag |= 0x2000 // MF (More Fragments)
+		} else {
+			end = len(virtualPayload)
+		}
+
+		chunk := virtualPayload[off:end]
+		fragTotalLen := 20 + len(chunk)
+		pkt := make([]byte, fragTotalLen)
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(fragTotalLen))
+		binary.BigEndian.PutUint16(pkt[4:6], id)
+		binary.BigEndian.PutUint16(pkt[6:8], flagsFrag)
+		pkt[8] = 64
+		pkt[9] = 17 // UDP
+		copy(pkt[12:16], s4[:])
+		copy(pkt[16:20], d4[:])
+		binary.BigEndian.PutUint16(pkt[10:12], internetChecksum(pkt[:20]))
+		copy(pkt[20:], chunk)
+		frags = append(frags, pkt)
+	}
+	return frags
 }
 
 // BuildIPv4ICMPEchoReply constructs an IPv4 + ICMP Echo Reply packet.
