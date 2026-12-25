@@ -1,10 +1,16 @@
-# DirectRoute نسخهٔ ۱٫۳٫۱ برای مک اینتل (macOS 12+)
+# DirectRoute نسخهٔ ۱٫۳٫۲ برای مک اینتل (macOS 12+)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 [English](README.md) · [گزارش بررسی فنی](AUDIT-fa.md) · [صفحهٔ انتشار](https://github.com/ar-sam/DirectRoute-Intel/releases/latest) · [مجوز](LICENSE)
 
 DirectRoute یک سامانهٔ بومی تفکیک ترافیک (Split-Tunneling) برای مک اینتل (`x86_64`، macOS 12.0 به بالا) است تا وب‌سایت‌ها، سرویس‌ها و اپلیکیشن‌های انتخابی شما (مانند بانک‌ها، درگاه‌های پرداخت، سامانه‌های دولتی و سایت‌های داخلی) بدون نیاز به قطع VPN، به‌صورت خام از اینترنت اصلی عبور کنند و سایر ترافیک TCP، ‏UDP، ‏DNS، ‏QUIC و WebRTC به‌صورت امن داخل VPN فعال باقی بماند.
+
+## تغییرات کلیدی نسخهٔ ۱٫۳٫۲ (رفع مشکل `LNA` مرورگرها با `Real-IP`، تکه‌تکه‌کردن `UDP/QUIC` و دیدپذیری خطاها)
+- **حالت `Real-IP` برای `ActionVPN` بدون وابستگی به تنظیمات مرورگر (`dns.go`، `main.go`، `ipc/`):** مقدار پیش‌فرض `vpnDNSMode` روی `"realIP"` قرار گرفت تا دامنه‌های عمومی و `ChatGPT` (`chatgpt.com`، `web-sandbox.oaiusercontent.com`) به‌جای آدرس مصنوعی `100.126.0.0/16`، آی‌پی واقعی عمومی از `VPNDNS` بگیرند و محدودیت `Local Network Access (LNA)` روی کادرهای sandboxed در کروم، سافاری، فایرفاکس و Electron برطرف شود. دامنه‌های `ActionDirect` برای صفر تداخل در CDN مشترک روی `Fake-IP` باقی می‌مانند؛ فیلتر امنیتی ضدنشت، سقف `TTL` (`30s` عمومی / `15s` بدون stale fallback برای `Happ 198.18.0.0/15`)، رفتار `Fail-Closed` (`SERVFAIL`)، سقوط امن `Proxy-mode` به `Fake-IP` و سقف `2048` ورودی برای `vpnDNSCache` اعمال شده است.
+- **پاک‌سازی `TypeHTTPS` (65) و اتصال `SetForwardFunc` (`dns.go`، `stack.go`، `main.go`):** فوروارد کوئری‌های غیر-`A` برای `ActionVPN` روی `IP_BOUND_IF(vpnIfIdx)` (`ForwardVPNWireQuery` با UDP + TCP/53). حذف `ipv4hint` (4)، `ech` (5) و `ipv6hint` (6 در نبود `hasVPNIPv6`) با حفظ `alpn="h3,h2"` برای اتصال سریع `HTTP/3`.
+- **`effectiveUTUNMTU` پویا و تکه‌تکه‌کردن `RFC 791` برای `UDP` (`icmp.go`، `stack.go`، `main.go`):** افزودن `BuildIPv4UDPReplyFragments` با تراز ۸ بایتی و محاسبه یک‌باره `UDP checksum` به‌همراه محاسبهٔ پویای `MTU` از `en0`/`vpnIF` در بازهٔ `[1280, 1500]`.
+- **حذف حذف‌های بی‌صدا و تله‌متری `UDP/UTUN` (`stack.go`، `nat.go`):** ثبت خطای `utunFile.Write`، شمارنده‌های اتمیک (`utunWriteErrTotal`، `utunWriteEMSGSIZE`، `utunWriteENOBUFS`، `udpDialSemDrops`، `udpPendingPktDrops`، `udpNATFullDrops`)، `TelemetrySnapshot()`، لاگ محدودشدهٔ ۵ ثانیه‌ای، افزایش ظرفیت `maxConcurrentUDPDials=64` و `maxPendingUDPPackets=16` و شاخص معکوس `vpnRealIPDomains` (`1024`) برای `EvictChangedFlows`.
 
 ## تغییرات کلیدی نسخهٔ ۱٫۳٫۱ (خودترمیمی ضدقفل و استثنای اپلیکیشن‌ها)
 - **خودترمیمی مسیرهای `-ifscope` و رفع ددلاک (`routes.go`):** حذف تکیه بر کش نام رابط در `EnsureIfScopeRoutesWithIP` و بررسی RIB زندهٔ کرنل در هر reconcile تا در صورت قطع و بازسازی هم‌نام `utun17` (با `ifIndex` جدید)، مسیر `default -interface <vpnIF> -ifscope <vpnIF>` فوراً بازسازی شود. شرط `vpnIP.Unmap().Is4()`، عدم تصاحب مالکیت روی `EEXIST`، رفع ددلاک `logWarn()` زیر `rm.mu`، rollback روی خطای IPv6 و اجرای `bringUTUNDownLocked()` در `FlushAll()`.
@@ -47,16 +53,16 @@ DirectRoute یک سامانهٔ بومی تفکیک ترافیک (Split-Tunnelin
 
 ## نصب و ارتقا (macOS 15 تا 26)
 
-مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بستهٔ `DirectRoute-1.3.1.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.0` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن `disable` می‌کند تا هیچ مسیر یتیمی باقی نماند.
+مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بستهٔ `DirectRoute-1.3.2.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.0`/`v1.3.1` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن `disable` می‌کند تا هیچ مسیر یتیمی باقی نماند.
 
-1. مقدار `SHA-256` بستهٔ `DirectRoute-1.3.1.pkg` را بررسی کنید:
+1. مقدار `SHA-256` بستهٔ `DirectRoute-1.3.2.pkg` را بررسی کنید:
    ```text
-   f0625d7825d040e096337c27a309ef166a2e9df1aad5561af02dca389b75fb64
+   a7954e8359ecbcba591e731b3b2bab05bb99423a5d5e9e6175abd5e83fec781f
    ```
 2. به دلیل امضای محلی (`codesign --sign - --options runtime`)، برای نصب بدون خطای Gatekeeper در **macOS 15 تا 26**:
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.3.1.pkg
-   sudo installer -pkg DirectRoute-1.3.1.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.3.2.pkg
+   sudo installer -pkg DirectRoute-1.3.2.pkg -target /
    open /Applications/DirectRoute.app
    ```
 3. برای حذف کامل، از دکمهٔ **حذف برنامه** در خود اپ یا اجرای `./Uninstall.command` استفاده کنید.
@@ -70,7 +76,7 @@ sudo ./tests/verify_live_leaks.sh --modes "happ-tun happ-proxy openvpn amnezia"
 ```
 
 > [!IMPORTANT]
-> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint، `go test -p 2 -race` روی هر ۹ پکیج Go شامل تست بازسازی `-ifscope` هم‌نام `utun`، رفع ددلاک `logWarnLocked`، قفل `probeInFlight` در `TunnelHealth`، `DeadVPNIP`، طبقه‌بندی `packet-tunnel` در `.appex`، کشف امن endpointهای VPN، اولویت DNS اپ‌های مستثنی روی UDP/53 و TCP/53، `SIGHUP`/PID file و هم‌زمانی RPC، آزمون‌های Swift `SwiftModelsTests` و `VPNConfigDiscoveryTests`، `swiftc -typecheck -warnings-as-errors`، `newsyslog -nvrf` و تأیید `CDHash` بستهٔ `DirectRoute-1.3.1.pkg` با مقدار `7bbdfb94972715a2e0c18849ce8c7f2d5344d0ee`) در `./tests/run_all.sh` موفق بوده‌اند. آزمون زندهٔ `tcpdump` در `tests/verify_live_leaks.sh` نیازمند اجرای دستی با `sudo` است.
+> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint، `go test -p 2 -race` روی هر ۹ پکیج Go شامل حالت `Real-IP` برای `ActionVPN`، پاک‌سازی `TypeHTTPS` با حفظ `alpn="h3,h2"`، تکه‌تکه‌کردن `RFC 791` برای `UDP`، `effectiveUTUNMTU`، تله‌متری حذف بی‌صدا، سقف `vpnDNSCache`، بازسازی `-ifscope` هم‌نام `utun`، رفع ددلاک `logWarnLocked`، قفل `probeInFlight` در `TunnelHealth`، `DeadVPNIP`، طبقه‌بندی `packet-tunnel` در `.appex`، کشف امن endpointهای VPN، اولویت DNS اپ‌های مستثنی روی UDP/53 و TCP/53، `SIGHUP`/PID file و هم‌زمانی RPC، آزمون‌های Swift `SwiftModelsTests` و `VPNConfigDiscoveryTests`، `swiftc -typecheck -warnings-as-errors`، `newsyslog -nvrf` و تأیید `CDHash` بستهٔ `DirectRoute-1.3.2.pkg` با مقدار `25f1da88dea349ffc771274d4cdfea9218b1f4d0`) در `./tests/run_all.sh` موفق بوده‌اند. آزمون زندهٔ `tcpdump` در `tests/verify_live_leaks.sh` نیازمند اجرای دستی با `sudo` است.
 
 ## مجوز (License)
 
