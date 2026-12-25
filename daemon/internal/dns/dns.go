@@ -23,9 +23,17 @@ import (
 )
 
 const (
-	TypeHTTPS      dnsmessage.Type = 65
-	echSvcParamKey uint16          = 5
-	fakeIPTTLSec   uint32          = 5
+	TypeHTTPS           dnsmessage.Type = 65
+	ipv4HintSvcParamKey uint16          = 4
+	echSvcParamKey      uint16          = 5
+	ipv6HintSvcParamKey uint16          = 6
+	fakeIPTTLSec        uint32          = 5
+
+	VPNDNSModeFakeIP string = "fakeIP"
+	VPNDNSModeRealIP string = "realIP"
+
+	VPNRealIPClientMaxTTLSec uint32 = 30
+	VPNRealIPHappMaxTTLSec   uint32 = 15
 
 	breakerFailThreshold = 4
 	defaultHeadStart     = 350 * time.Millisecond
@@ -46,7 +54,10 @@ var breakerCooldownSteps = []time.Duration{
 var (
 	ErrDNSSinkholed            = errors.New("dns response poisoned/sinkholed")
 	ErrEncryptedDNSUnavailable = errors.New("encrypted direct DNS resolvers unavailable")
+	ErrUseFakeIPFallback       = errors.New("fallback to fake-ip")
 )
+
+var happFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
 
 var sinkholeBogonPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("10.0.0.0/8"),
@@ -224,11 +235,16 @@ func IsKnownDoHHostname(host string) bool {
 	return false
 }
 
-// StripECHFromHTTPSData parses RFC 9460 SVCB/HTTPS RDATA:
+// StripHTTPSSvcParams parses RFC 9460 SVCB/HTTPS RDATA:
 // SvcPriority (2 bytes) + TargetName (DNS wire name) + SvcParams (key uint16, len uint16, val)...
-// and returns RDATA with SvcParam key 5 (ech) stripped.
-func StripECHFromHTTPSData(rdata []byte) ([]byte, bool) {
-	if len(rdata) < 3 {
+// and returns RDATA with the requested SvcParams stripped:
+//   - ipv4hint (key 4) when stripIPv4Hint is true
+//   - ech (key 5) when stripECH is true
+//   - ipv6hint (key 6) when stripIPv6Hint is true
+//
+// Other SvcParams such as alpn (key 1) and port (key 3) are preserved.
+func StripHTTPSSvcParams(rdata []byte, stripIPv4Hint, stripIPv6Hint, stripECH bool) ([]byte, bool) {
+	if (!stripIPv4Hint && !stripIPv6Hint && !stripECH) || len(rdata) < 3 {
 		return rdata, false
 	}
 	pos := 2 // skip SvcPriority
@@ -259,7 +275,10 @@ func StripECHFromHTTPSData(rdata []byte) ([]byte, bool) {
 		if pos+vlen > len(rdata) {
 			return rdata, false
 		}
-		if key == echSvcParamKey {
+		drop := (stripIPv4Hint && key == ipv4HintSvcParamKey) ||
+			(stripECH && key == echSvcParamKey) ||
+			(stripIPv6Hint && key == ipv6HintSvcParamKey)
+		if drop {
 			stripped = true
 		} else {
 			out = append(out, rdata[pos-4:pos+vlen]...)
@@ -273,6 +292,75 @@ func StripECHFromHTTPSData(rdata []byte) ([]byte, bool) {
 		return rdata, false
 	}
 	return out, true
+}
+
+// StripECHFromHTTPSData parses RFC 9460 SVCB/HTTPS RDATA and returns RDATA with
+// SvcParam key 5 (ech) stripped.
+func StripECHFromHTTPSData(rdata []byte) ([]byte, bool) {
+	return StripHTTPSSvcParams(rdata, false, false, true)
+}
+
+// StripHTTPSSvcParamsFromWireResponse rewrites raw DNS wire responses to strip
+// requested SvcParams (ipv4hint, ipv6hint, ech) from any HTTPS (Type 65) answer records.
+func StripHTTPSSvcParamsFromWireResponse(raw []byte, stripIPv4Hint, stripIPv6Hint, stripECH bool) ([]byte, error) {
+	var p dnsmessage.Parser
+	hdr, err := p.Start(raw)
+	if err != nil {
+		return nil, err
+	}
+	qs, err := p.AllQuestions()
+	if err != nil {
+		return nil, err
+	}
+	ans, err := p.AllAnswers()
+	if err != nil {
+		return nil, err
+	}
+
+	anyChanged := false
+	for i := range ans {
+		if ans[i].Header.Type == TypeHTTPS {
+			if unk, ok := ans[i].Body.(*dnsmessage.UnknownResource); ok {
+				cleaned, did := StripHTTPSSvcParams(unk.Data, stripIPv4Hint, stripIPv6Hint, stripECH)
+				if did {
+					unk.Data = cleaned
+					anyChanged = true
+				}
+			}
+		}
+	}
+	if !anyChanged {
+		return raw, nil
+	}
+
+	b := dnsmessage.NewBuilder(nil, hdr)
+	b.EnableCompression()
+	if err := b.StartQuestions(); err != nil {
+		return raw, err
+	}
+	for _, q := range qs {
+		if err := b.Question(q); err != nil {
+			return raw, err
+		}
+	}
+	if err := b.StartAnswers(); err != nil {
+		return raw, err
+	}
+	for _, r := range ans {
+		switch body := r.Body.(type) {
+		case *dnsmessage.AResource:
+			_ = b.AResource(r.Header, *body)
+		case *dnsmessage.AAAAResource:
+			_ = b.AAAAResource(r.Header, *body)
+		case *dnsmessage.CNAMEResource:
+			_ = b.CNAMEResource(r.Header, *body)
+		case *dnsmessage.TXTResource:
+			_ = b.TXTResource(r.Header, *body)
+		case *dnsmessage.UnknownResource:
+			_ = b.UnknownResource(r.Header, *body)
+		}
+	}
+	return b.Finish()
 }
 
 // StripECHFromWireResponse rewrites raw DNS wire responses to strip ECH (SvcParam 5)
@@ -294,6 +382,10 @@ type UpstreamResolver interface {
 // ForwardFunc forwards non-A/AAAA/HTTPS record types (TXT, SRV, MX, CNAME, PTR, CAA, SVCB)
 // to the upstream resolver matching the policy action.
 type ForwardFunc func(ctx context.Context, action policy.Action, qname string, wireQuery []byte) ([]byte, error)
+
+// VPNRealIPFunc resolves real IPv4 A records for ActionVPN domains when vpnDNSMode is "realIP".
+// Returning ErrUseFakeIPFallback cleanly falls back to Fake-IP allocation.
+type VPNRealIPFunc func(ctx context.Context, qname string, rawQuery []byte) (ips []netip.Addr, ttl uint32, err error)
 
 type dohEndpoint struct {
 	addr       netip.AddrPort
@@ -1601,10 +1693,13 @@ type Server struct {
 	logs     *logbuf.Buffer
 
 	hasPhysicalIPv6 atomic.Bool
+	hasVPNIPv6      atomic.Bool
 	restrictedState atomic.Bool // true during Grace / FailClosed (adaptive Fake-IP TTL = 1s)
 
 	mu                         sync.Mutex
 	forwardFn                  ForwardFunc
+	vpnRealIPFn                VPNRealIPFunc
+	vpnDNSMode                 string
 	vpnBypassDomains           map[string]struct{}
 	autonomousVPNBypassDomains map[string]struct{}
 	autonomousVPNBypassIPs     map[netip.Addr]struct{}
@@ -1626,6 +1721,7 @@ func NewServer(pol *policy.Engine, pool *FakeIPPool, upstream UpstreamResolver, 
 		pool:             pool,
 		upstream:         upstream,
 		logs:             logs,
+		vpnDNSMode:       VPNDNSModeFakeIP,
 		learnedVPNBypass: NewLearnedVPNBypassSet(learnedVPNBypassMaxEntries, learnedVPNBypassTTL),
 	}
 }
@@ -1638,8 +1734,42 @@ func (s *Server) SetForwardFunc(fn ForwardFunc) {
 	s.mu.Unlock()
 }
 
+// SetVPNRealIPFunc registers the resolver callback used for ActionVPN TypeA queries
+// when vpnDNSMode is set to VPNDNSModeRealIP.
+func (s *Server) SetVPNRealIPFunc(fn VPNRealIPFunc) {
+	s.mu.Lock()
+	s.vpnRealIPFn = fn
+	s.mu.Unlock()
+}
+
+// SetVPNDNSMode configures DNS handling for ActionVPN domains ("realIP" or "fakeIP").
+// Unknown values default to VPNDNSModeFakeIP for backwards compatibility.
+func (s *Server) SetVPNDNSMode(mode string) {
+	if mode != VPNDNSModeRealIP {
+		mode = VPNDNSModeFakeIP
+	}
+	s.mu.Lock()
+	s.vpnDNSMode = mode
+	s.mu.Unlock()
+}
+
+// VPNDNSMode returns the current ActionVPN DNS mode ("fakeIP" or "realIP").
+func (s *Server) VPNDNSMode() string {
+	s.mu.Lock()
+	mode := s.vpnDNSMode
+	s.mu.Unlock()
+	if mode == VPNDNSModeRealIP {
+		return VPNDNSModeRealIP
+	}
+	return VPNDNSModeFakeIP
+}
+
 func (s *Server) SetHasPhysicalIPv6(v bool) {
 	s.hasPhysicalIPv6.Store(v)
+}
+
+func (s *Server) SetHasVPNIPv6(v bool) {
+	s.hasVPNIPv6.Store(v)
 }
 
 func (s *Server) Start(listenAddr string) error {
@@ -1831,6 +1961,40 @@ func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, direc
 		}
 		switch q.Type {
 		case dnsmessage.TypeA:
+			if act == policy.ActionVPN {
+				s.mu.Lock()
+				mode := s.vpnDNSMode
+				realIPFn := s.vpnRealIPFn
+				s.mu.Unlock()
+				if mode == VPNDNSModeRealIP && realIPFn != nil {
+					ips, ttl, rerr := realIPFn(ctx, qname, rawQuery)
+					if errors.Is(rerr, ErrUseFakeIPFallback) {
+						// Cleanly fall through to Fake-IP allocation below.
+					} else if rerr != nil || len(ips) == 0 {
+						return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+					} else {
+						v4ips := make([]netip.Addr, 0, len(ips))
+						maxTTL := VPNRealIPClientMaxTTLSec
+						for _, ip := range ips {
+							ip = ip.Unmap()
+							if !ip.Is4() {
+								continue
+							}
+							if happFakeIPPrefix.Contains(ip) {
+								maxTTL = VPNRealIPHappMaxTTLSec
+							}
+							v4ips = append(v4ips, ip)
+						}
+						if len(v4ips) == 0 {
+							return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+						}
+						if ttl == 0 || ttl > maxTTL {
+							ttl = maxTTL
+						}
+						return buildAResponseMulti(hdr, q, v4ips, ttl)
+					}
+				}
+			}
 			if s.pool == nil {
 				return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
 			}
@@ -1839,8 +2003,28 @@ func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, direc
 				return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
 			}
 			return buildAResponse(hdr, q, fip, s.FakeIPTTLSec())
-		case dnsmessage.TypeAAAA, TypeHTTPS:
-			// Return NODATA for AAAA and HTTPS (Type 65) so clients use Fake-IPv4 and cannot negotiate ECH or leak AAAA
+		case dnsmessage.TypeAAAA:
+			// Return NODATA for AAAA so clients use IPv4 and never leak/stall AAAA
+			// when physical or VPN IPv6 is unavailable.
+			if act == policy.ActionVPN && !s.hasVPNIPv6.Load() {
+				return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
+			}
+			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
+		case TypeHTTPS:
+			if act == policy.ActionVPN {
+				s.mu.Lock()
+				mode := s.vpnDNSMode
+				fwd := s.forwardFn
+				s.mu.Unlock()
+				if mode == VPNDNSModeRealIP && fwd != nil {
+					if resp, ferr := fwd(ctx, act, qname, rawQuery); ferr == nil && len(resp) > 0 {
+						if sanitized, serr := StripHTTPSSvcParamsFromWireResponse(resp, true, !s.hasVPNIPv6.Load(), true); serr == nil && len(sanitized) > 0 {
+							return sanitized, nil
+						}
+					}
+				}
+			}
+			// Return NODATA for HTTPS (Type 65) so clients cannot negotiate ECH or use unrouted hints.
 			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
 		default:
 			// Forward non-A/AAAA/HTTPS record types (TXT, SRV, MX, CNAME, PTR, CAA, SVCB) to matched upstream.
@@ -1999,62 +2183,5 @@ func buildAResponseMulti(reqHdr dnsmessage.Header, q dnsmessage.Question, ips []
 // stripECHSafe walks DNS answer records and strips SvcParam key 5 (ech) from TypeHTTPS (65) records,
 // preserving all other answer types cleanly.
 func stripECHSafe(raw []byte) ([]byte, error) {
-	var p dnsmessage.Parser
-	hdr, err := p.Start(raw)
-	if err != nil {
-		return nil, err
-	}
-	qs, err := p.AllQuestions()
-	if err != nil {
-		return nil, err
-	}
-	ans, err := p.AllAnswers()
-	if err != nil {
-		return nil, err
-	}
-
-	anyChanged := false
-	for i := range ans {
-		if ans[i].Header.Type == TypeHTTPS {
-			if unk, ok := ans[i].Body.(*dnsmessage.UnknownResource); ok {
-				cleaned, did := StripECHFromHTTPSData(unk.Data)
-				if did {
-					unk.Data = cleaned
-					anyChanged = true
-				}
-			}
-		}
-	}
-	if !anyChanged {
-		return raw, nil
-	}
-
-	b := dnsmessage.NewBuilder(nil, hdr)
-	b.EnableCompression()
-	if err := b.StartQuestions(); err != nil {
-		return raw, err
-	}
-	for _, q := range qs {
-		if err := b.Question(q); err != nil {
-			return raw, err
-		}
-	}
-	if err := b.StartAnswers(); err != nil {
-		return raw, err
-	}
-	for _, r := range ans {
-		switch body := r.Body.(type) {
-		case *dnsmessage.AResource:
-			_ = b.AResource(r.Header, *body)
-		case *dnsmessage.AAAAResource:
-			_ = b.AAAAResource(r.Header, *body)
-		case *dnsmessage.CNAMEResource:
-			_ = b.CNAMEResource(r.Header, *body)
-		case *dnsmessage.TXTResource:
-			_ = b.TXTResource(r.Header, *body)
-		case *dnsmessage.UnknownResource:
-			_ = b.UnknownResource(r.Header, *body)
-		}
-	}
-	return b.Finish()
+	return StripHTTPSSvcParamsFromWireResponse(raw, false, false, true)
 }
