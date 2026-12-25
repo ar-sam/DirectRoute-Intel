@@ -43,9 +43,10 @@ const (
 	nicID              = tcpip.NICID(1)
 	maxPacketBuf       = 2048
 	resetTargetTTL     = 15 * time.Second
-	minVPNDNSCacheTTL  = 15 * time.Second
-	maxVPNDNSCacheTTL  = 120 * time.Second
-	vpnDNSCacheStale   = 10 * time.Minute
+	minVPNDNSCacheTTL     = 15 * time.Second
+	maxVPNDNSCacheTTL     = 120 * time.Second
+	vpnDNSCacheStale      = 10 * time.Minute
+	maxVPNDNSCacheEntries = 2048
 	browserResetNegCap = 2048
 	socketTombstoneCap = 4096
 	socketTombstoneTTL = 20 * time.Second
@@ -3689,12 +3690,12 @@ func (r *Router) resolveVPNAsWithTTL(ctx context.Context, host string, vpnIfIdx 
 			ttl = maxVPNDNSCacheTTL
 		}
 		ts := time.Now()
-		r.vpnDNSCache[cacheKey] = vpnDNSCacheEntry{
+		r.setVPNDNSCacheLocked(cacheKey, vpnDNSCacheEntry{
 			ips:            append([]netip.Addr(nil), ips...),
 			expiresAt:      ts.Add(ttl),
 			staleUntil:     ts.Add(ttl + vpnDNSCacheStale),
 			dnsFingerprint: fp,
-		}
+		}, ts)
 		fl.ips = append([]netip.Addr(nil), ips...)
 		fl.ttl = minTTL
 	} else {
@@ -3710,6 +3711,41 @@ func (r *Router) resolveVPNAsWithTTL(ctx context.Context, host string, vpnIfIdx 
 		return nil, 0, err
 	}
 	return ips, minTTL, nil
+}
+
+// setVPNDNSCacheLocked inserts ent into r.vpnDNSCache while enforcing maxVPNDNSCacheEntries.
+// Caller must hold r.vpnDNSMu.
+func (r *Router) setVPNDNSCacheLocked(key vpnDNSCacheKey, ent vpnDNSCacheEntry, ts time.Time) {
+	if r.vpnDNSCache == nil {
+		r.vpnDNSCache = make(map[vpnDNSCacheKey]vpnDNSCacheEntry)
+	}
+	if _, exists := r.vpnDNSCache[key]; !exists && len(r.vpnDNSCache) >= maxVPNDNSCacheEntries {
+		for k, cur := range r.vpnDNSCache {
+			if !ts.Before(cur.staleUntil) {
+				delete(r.vpnDNSCache, k)
+			}
+		}
+		if len(r.vpnDNSCache) >= maxVPNDNSCacheEntries {
+			var (
+				victimKey vpnDNSCacheKey
+				victimEnt vpnDNSCacheEntry
+				hasVictim bool
+			)
+			for k, cur := range r.vpnDNSCache {
+				if !hasVictim ||
+					cur.staleUntil.Before(victimEnt.staleUntil) ||
+					(cur.staleUntil.Equal(victimEnt.staleUntil) && cur.expiresAt.Before(victimEnt.expiresAt)) {
+					victimKey = k
+					victimEnt = cur
+					hasVictim = true
+				}
+			}
+			if hasVictim {
+				delete(r.vpnDNSCache, victimKey)
+			}
+		}
+	}
+	r.vpnDNSCache[key] = ent
 }
 
 // ForwardVPNWireQuery forwards a raw DNS wire query strictly over vpnIfIdx to dnsServers

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -1765,5 +1766,111 @@ func TestIsHappFakeIPStaleCacheBypass(t *testing.T) {
 	ips, _, rerr := r.ResolveVPNARecordsWithTTL(ctx, "happ-stale.test", 99999, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
 	if rerr == nil || len(ips) > 0 {
 		t.Fatalf("expected stale Happ 198.18.x.y cache entry to be bypassed, got ips=%v err=%v", ips, rerr)
+	}
+}
+
+func TestVPNDNSCacheBoundedCap(t *testing.T) {
+	r, err := NewRouter(nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	now := time.Now()
+	ip := []netip.Addr{netip.MustParseAddr("1.1.1.1")}
+	makeKey := func(i int) vpnDNSCacheKey {
+		return vpnDNSCacheKey{ifIdx: 1, host: fmt.Sprintf("h%d.test", i)}
+	}
+
+	// 1. Expired entries are pruned before live entries.
+	r.vpnDNSMu.Lock()
+	expiredKey := makeKey(0)
+	r.vpnDNSCache[expiredKey] = vpnDNSCacheEntry{
+		ips:        ip,
+		expiresAt:  now.Add(-2 * time.Minute),
+		staleUntil: now.Add(-1 * time.Second),
+	}
+	for i := 1; i < maxVPNDNSCacheEntries; i++ {
+		r.vpnDNSCache[makeKey(i)] = vpnDNSCacheEntry{
+			ips:        ip,
+			expiresAt:  now.Add(1 * time.Minute),
+			staleUntil: now.Add(10 * time.Minute),
+		}
+	}
+	r.setVPNDNSCacheLocked(makeKey(maxVPNDNSCacheEntries), vpnDNSCacheEntry{
+		ips:        ip,
+		expiresAt:  now.Add(1 * time.Minute),
+		staleUntil: now.Add(10 * time.Minute),
+	}, now)
+	if len(r.vpnDNSCache) != maxVPNDNSCacheEntries {
+		r.vpnDNSMu.Unlock()
+		t.Fatalf("expected cache len %d after pruning expired entry, got %d", maxVPNDNSCacheEntries, len(r.vpnDNSCache))
+	}
+	if _, ok := r.vpnDNSCache[expiredKey]; ok {
+		r.vpnDNSMu.Unlock()
+		t.Fatal("expected expired entry to be pruned first")
+	}
+
+	// 2. When all entries are live, evict earliest staleUntil (with expiresAt tie-break).
+	earliestStaleKey := makeKey(1)
+	r.vpnDNSCache[earliestStaleKey] = vpnDNSCacheEntry{
+		ips:        ip,
+		expiresAt:  now.Add(30 * time.Second),
+		staleUntil: now.Add(2 * time.Minute),
+	}
+	r.setVPNDNSCacheLocked(makeKey(maxVPNDNSCacheEntries+1), vpnDNSCacheEntry{
+		ips:        ip,
+		expiresAt:  now.Add(1 * time.Minute),
+		staleUntil: now.Add(10 * time.Minute),
+	}, now)
+	if len(r.vpnDNSCache) != maxVPNDNSCacheEntries {
+		r.vpnDNSMu.Unlock()
+		t.Fatalf("expected cache len %d after evicting earliest staleUntil, got %d", maxVPNDNSCacheEntries, len(r.vpnDNSCache))
+	}
+	if _, ok := r.vpnDNSCache[earliestStaleKey]; ok {
+		r.vpnDNSMu.Unlock()
+		t.Fatal("expected entry with earliest staleUntil to be evicted")
+	}
+
+	// 3. Tie-break on expiresAt when staleUntil matches.
+	tieEarlierExpKey := makeKey(2)
+	tieLaterExpKey := makeKey(3)
+	sharedStale := now.Add(3 * time.Minute)
+	r.vpnDNSCache[tieEarlierExpKey] = vpnDNSCacheEntry{
+		ips:        ip,
+		expiresAt:  now.Add(10 * time.Second),
+		staleUntil: sharedStale,
+	}
+	r.vpnDNSCache[tieLaterExpKey] = vpnDNSCacheEntry{
+		ips:        ip,
+		expiresAt:  now.Add(20 * time.Second),
+		staleUntil: sharedStale,
+	}
+	r.setVPNDNSCacheLocked(makeKey(maxVPNDNSCacheEntries+2), vpnDNSCacheEntry{
+		ips:        ip,
+		expiresAt:  now.Add(1 * time.Minute),
+		staleUntil: now.Add(10 * time.Minute),
+	}, now)
+	if _, ok := r.vpnDNSCache[tieEarlierExpKey]; ok {
+		r.vpnDNSMu.Unlock()
+		t.Fatal("expected entry with earlier expiresAt tie-break to be evicted")
+	}
+	if _, ok := r.vpnDNSCache[tieLaterExpKey]; !ok {
+		r.vpnDNSMu.Unlock()
+		t.Fatal("expected entry with later expiresAt to remain")
+	}
+
+	// 4. Subsequent inserts never exceed maxVPNDNSCacheEntries.
+	for i := 0; i < 20; i++ {
+		r.setVPNDNSCacheLocked(makeKey(maxVPNDNSCacheEntries+10+i), vpnDNSCacheEntry{
+			ips:        ip,
+			expiresAt:  now.Add(time.Duration(i+1) * time.Minute),
+			staleUntil: now.Add(time.Duration(i+10) * time.Minute),
+		}, now)
+	}
+	gotLen := len(r.vpnDNSCache)
+	r.vpnDNSMu.Unlock()
+	if gotLen != maxVPNDNSCacheEntries {
+		t.Fatalf("expected cache len capped at %d, got %d", maxVPNDNSCacheEntries, gotLen)
 	}
 }
