@@ -894,3 +894,387 @@ func TestHandleQueryWithModeExcludedAppPrecedence(t *testing.T) {
 		t.Fatalf("expected real IP %v with nil policy, got %+v", realIP, ansNil)
 	}
 }
+
+func buildTestHTTPSRData(alpnH3H2 bool, withIPv4Hint, withECH, withIPv6Hint bool) []byte {
+	var rdata []byte
+	rdata = append(rdata, 0, 1) // priority 1
+	rdata = append(rdata, 0)    // target "."
+	if alpnH3H2 {
+		// alpn (key 1): [2,'h','3', 2,'h','2']
+		val := []byte{2, 'h', '3', 2, 'h', '2'}
+		rdata = binary.BigEndian.AppendUint16(rdata, 1)
+		rdata = binary.BigEndian.AppendUint16(rdata, uint16(len(val)))
+		rdata = append(rdata, val...)
+	}
+	if withIPv4Hint {
+		rdata = binary.BigEndian.AppendUint16(rdata, ipv4HintSvcParamKey)
+		rdata = binary.BigEndian.AppendUint16(rdata, 4)
+		rdata = append(rdata, 142, 250, 185, 78)
+	}
+	if withECH {
+		echVal := []byte("secret-ech")
+		rdata = binary.BigEndian.AppendUint16(rdata, echSvcParamKey)
+		rdata = binary.BigEndian.AppendUint16(rdata, uint16(len(echVal)))
+		rdata = append(rdata, echVal...)
+	}
+	if withIPv6Hint {
+		ip6 := netip.MustParseAddr("2607:f8b0:4005:805::200e").As16()
+		rdata = binary.BigEndian.AppendUint16(rdata, ipv6HintSvcParamKey)
+		rdata = binary.BigEndian.AppendUint16(rdata, 16)
+		rdata = append(rdata, ip6[:]...)
+	}
+	return rdata
+}
+
+func parseSvcParamKeys(t *testing.T, rdata []byte) map[uint16][]byte {
+	t.Helper()
+	pos := 2 // skip priority
+	for pos < len(rdata) {
+		l := int(rdata[pos])
+		pos++
+		if l == 0 {
+			break
+		}
+		pos += l
+	}
+	keys := make(map[uint16][]byte)
+	for pos+4 <= len(rdata) {
+		k := binary.BigEndian.Uint16(rdata[pos : pos+2])
+		vlen := int(binary.BigEndian.Uint16(rdata[pos+2 : pos+4]))
+		pos += 4
+		if pos+vlen > len(rdata) {
+			t.Fatalf("malformed SvcParam in test helper: key=%d vlen=%d", k, vlen)
+		}
+		keys[k] = append([]byte(nil), rdata[pos:pos+vlen]...)
+		pos += vlen
+	}
+	return keys
+}
+
+func TestStripHTTPSSvcParamsAndWireResponse(t *testing.T) {
+	rdata := buildTestHTTPSRData(true, true, true, true)
+
+	// Strip all three (ipv4hint, ipv6hint, ech) while keeping alpn="h3,h2"
+	cleaned, changed := StripHTTPSSvcParams(rdata, true, true, true)
+	if !changed {
+		t.Fatal("expected StripHTTPSSvcParams to report changed=true")
+	}
+	keys := parseSvcParamKeys(t, cleaned)
+	if _, ok := keys[ipv4HintSvcParamKey]; ok {
+		t.Fatal("expected ipv4hint (4) to be stripped")
+	}
+	if _, ok := keys[echSvcParamKey]; ok {
+		t.Fatal("expected ech (5) to be stripped")
+	}
+	if _, ok := keys[ipv6HintSvcParamKey]; ok {
+		t.Fatal("expected ipv6hint (6) to be stripped")
+	}
+	alpn, ok := keys[1]
+	if !ok || string(alpn) != "\x02h3\x02h2" {
+		t.Fatalf("expected alpn h3,h2 preserved, got ok=%v val=%q", ok, alpn)
+	}
+
+	// Preserve ipv6hint when stripIPv6Hint=false
+	cleanedKeepV6, changed := StripHTTPSSvcParams(rdata, true, false, true)
+	if !changed {
+		t.Fatal("expected changed=true when stripping ipv4hint+ech")
+	}
+	keysKeepV6 := parseSvcParamKeys(t, cleanedKeepV6)
+	if _, ok := keysKeepV6[ipv4HintSvcParamKey]; ok {
+		t.Fatal("expected ipv4hint (4) stripped")
+	}
+	if _, ok := keysKeepV6[echSvcParamKey]; ok {
+		t.Fatal("expected ech (5) stripped")
+	}
+	if _, ok := keysKeepV6[ipv6HintSvcParamKey]; !ok {
+		t.Fatal("expected ipv6hint (6) preserved when stripIPv6Hint=false")
+	}
+
+	// Wire response sanitization
+	q := makeQuery(t, "example.com", TypeHTTPS)
+	var qp dnsmessage.Parser
+	qhdr, _ := qp.Start(q)
+	qs, _ := qp.AllQuestions()
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: qhdr.ID, Response: true})
+	_ = b.StartQuestions()
+	_ = b.Question(qs[0])
+	_ = b.StartAnswers()
+	_ = b.UnknownResource(dnsmessage.ResourceHeader{
+		Name: qs[0].Name, Type: TypeHTTPS, Class: dnsmessage.ClassINET, TTL: 60,
+	}, dnsmessage.UnknownResource{Type: TypeHTTPS, Data: rdata})
+	wire, err := b.Finish()
+	if err != nil {
+		t.Fatalf("b.Finish: %v", err)
+	}
+
+	strippedWire, err := StripHTTPSSvcParamsFromWireResponse(wire, true, true, true)
+	if err != nil {
+		t.Fatalf("StripHTTPSSvcParamsFromWireResponse: %v", err)
+	}
+	var rp dnsmessage.Parser
+	_, _ = rp.Start(strippedWire)
+	_, _ = rp.AllQuestions()
+	ans, _ := rp.AllAnswers()
+	if len(ans) != 1 {
+		t.Fatalf("expected 1 HTTPS answer, got %d", len(ans))
+	}
+	unk := ans[0].Body.(*dnsmessage.UnknownResource)
+	wkeys := parseSvcParamKeys(t, unk.Data)
+	if _, ok := wkeys[ipv4HintSvcParamKey]; ok {
+		t.Fatal("wire: ipv4hint (4) not stripped")
+	}
+	if _, ok := wkeys[echSvcParamKey]; ok {
+		t.Fatal("wire: ech (5) not stripped")
+	}
+	if _, ok := wkeys[ipv6HintSvcParamKey]; ok {
+		t.Fatal("wire: ipv6hint (6) not stripped")
+	}
+	if string(wkeys[1]) != "\x02h3\x02h2" {
+		t.Fatalf("wire: expected alpn h3,h2 preserved, got %q", wkeys[1])
+	}
+}
+
+func TestActionVPNRealIPMode(t *testing.T) {
+	eng, err := policy.NewEngine([]policy.Rule{
+		{ID: "1", Target: "direct.ir", Action: policy.ActionDirect, Kind: policy.KindExact, Enabled: true},
+		{ID: "2", Target: "blocked.example", Action: policy.ActionBlock, Kind: policy.KindExact, Enabled: true},
+		{ID: "3", Target: "vpn.example", Action: policy.ActionVPN, Kind: policy.KindExact, Enabled: true},
+		{ID: "4", Target: "happ.example", Action: policy.ActionVPN, Kind: policy.KindExact, Enabled: true},
+		{ID: "5", Target: "fail.example", Action: policy.ActionVPN, Kind: policy.KindExact, Enabled: true},
+		{ID: "6", Target: "empty.example", Action: policy.ActionVPN, Kind: policy.KindExact, Enabled: true},
+		{ID: "7", Target: "fallback.example", Action: policy.ActionVPN, Kind: policy.KindExact, Enabled: true},
+	}, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	pool, err := NewFakeIPPool(netip.MustParsePrefix("198.19.0.0/16"), 100)
+	if err != nil {
+		t.Fatalf("NewFakeIPPool: %v", err)
+	}
+
+	srv := NewServer(eng, pool, nil, nil)
+	if srv.VPNDNSMode() != VPNDNSModeFakeIP {
+		t.Fatalf("expected default VPNDNSMode=%q, got %q", VPNDNSModeFakeIP, srv.VPNDNSMode())
+	}
+	srv.SetVPNDNSMode("unknown-mode")
+	if srv.VPNDNSMode() != VPNDNSModeFakeIP {
+		t.Fatalf("expected unknown mode to normalize to %q, got %q", VPNDNSModeFakeIP, srv.VPNDNSMode())
+	}
+	srv.SetVPNDNSMode(VPNDNSModeRealIP)
+	if srv.VPNDNSMode() != VPNDNSModeRealIP {
+		t.Fatalf("expected VPNDNSMode=%q, got %q", VPNDNSModeRealIP, srv.VPNDNSMode())
+	}
+
+	var realIPCalls atomic.Int32
+	var fwdCalls atomic.Int32
+
+	realA := netip.MustParseAddr("142.250.185.78")
+	realB := netip.MustParseAddr("142.250.185.79")
+	happIP := netip.MustParseAddr("198.18.0.42")
+
+	srv.SetVPNRealIPFunc(func(_ context.Context, qname string, _ []byte) ([]netip.Addr, uint32, error) {
+		realIPCalls.Add(1)
+		switch qname {
+		case "vpn.example":
+			return []netip.Addr{realA, realB}, 300, nil
+		case "happ.example":
+			return []netip.Addr{happIP}, 60, nil
+		case "fail.example":
+			return nil, 0, errors.New("upstream timeout")
+		case "empty.example":
+			return nil, 30, nil
+		case "fallback.example":
+			return nil, 0, ErrUseFakeIPFallback
+		default:
+			return nil, 0, errors.New("unexpected qname: " + qname)
+		}
+	})
+
+	httpsRData := buildTestHTTPSRData(true, true, true, true)
+	srv.SetForwardFunc(func(_ context.Context, _ policy.Action, qname string, rawQuery []byte) ([]byte, error) {
+		fwdCalls.Add(1)
+		if qname == "fail.example" {
+			return nil, errors.New("forward failed")
+		}
+		var qp dnsmessage.Parser
+		qhdr, _ := qp.Start(rawQuery)
+		qs, _ := qp.AllQuestions()
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: qhdr.ID, Response: true})
+		_ = b.StartQuestions()
+		_ = b.Question(qs[0])
+		_ = b.StartAnswers()
+		_ = b.UnknownResource(dnsmessage.ResourceHeader{
+			Name: qs[0].Name, Type: TypeHTTPS, Class: dnsmessage.ClassINET, TTL: 60,
+		}, dnsmessage.UnknownResource{Type: TypeHTTPS, Data: httpsRData})
+		return b.Finish()
+	})
+
+	var p dnsmessage.Parser
+
+	// 1. ActionBlock -> NXDOMAIN, zero calls to vpnRealIPFn or forwardFn
+	rBlock, err := srv.HandleQuery(context.Background(), makeQuery(t, "blocked.example", dnsmessage.TypeA))
+	if err != nil {
+		t.Fatalf("blocked A: %v", err)
+	}
+	hdr, _ := p.Start(rBlock)
+	if hdr.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("expected NXDOMAIN for blocked.example, got %v", hdr.RCode)
+	}
+	if realIPCalls.Load() != 0 || fwdCalls.Load() != 0 {
+		t.Fatalf("blocked domain must not invoke callbacks: realIP=%d fwd=%d", realIPCalls.Load(), fwdCalls.Load())
+	}
+
+	// 2. ActionVPN TypeA -> real IPs with TTL clamped to 30s
+	rVPN, err := srv.HandleQuery(context.Background(), makeQuery(t, "vpn.example", dnsmessage.TypeA))
+	if err != nil {
+		t.Fatalf("vpn.example A: %v", err)
+	}
+	_, _ = p.Start(rVPN)
+	_, _ = p.AllQuestions()
+	ansVPN, _ := p.AllAnswers()
+	if len(ansVPN) != 2 {
+		t.Fatalf("expected 2 real IP answers, got %d", len(ansVPN))
+	}
+	if ansVPN[0].Header.TTL != VPNRealIPClientMaxTTLSec || ansVPN[1].Header.TTL != VPNRealIPClientMaxTTLSec {
+		t.Fatalf("expected TTL clamped to %d, got %d/%d", VPNRealIPClientMaxTTLSec, ansVPN[0].Header.TTL, ansVPN[1].Header.TTL)
+	}
+	if got := netip.AddrFrom4(ansVPN[0].Body.(*dnsmessage.AResource).A); got != realA {
+		t.Fatalf("expected first IP %v, got %v", realA, got)
+	}
+
+	// 3. ActionVPN TypeA with 198.18.x.y -> TTL clamped to 15s
+	rHapp, err := srv.HandleQuery(context.Background(), makeQuery(t, "happ.example", dnsmessage.TypeA))
+	if err != nil {
+		t.Fatalf("happ.example A: %v", err)
+	}
+	_, _ = p.Start(rHapp)
+	_, _ = p.AllQuestions()
+	ansHapp, _ := p.AllAnswers()
+	if len(ansHapp) != 1 || ansHapp[0].Header.TTL != VPNRealIPHappMaxTTLSec {
+		t.Fatalf("expected 1 answer with TTL=%d for 198.18.x.y, got %+v", VPNRealIPHappMaxTTLSec, ansHapp)
+	}
+
+	// 4. ActionVPN TypeA upstream error -> SERVFAIL (never Fake-IP)
+	rFail, err := srv.HandleQuery(context.Background(), makeQuery(t, "fail.example", dnsmessage.TypeA))
+	if err != nil {
+		t.Fatalf("fail.example A: %v", err)
+	}
+	hdrFail, _ := p.Start(rFail)
+	if hdrFail.RCode != dnsmessage.RCodeServerFailure {
+		t.Fatalf("expected SERVFAIL on upstream error, got %v", hdrFail.RCode)
+	}
+
+	// 5. ActionVPN TypeA empty result -> SERVFAIL
+	rEmpty, err := srv.HandleQuery(context.Background(), makeQuery(t, "empty.example", dnsmessage.TypeA))
+	if err != nil {
+		t.Fatalf("empty.example A: %v", err)
+	}
+	hdrEmpty, _ := p.Start(rEmpty)
+	if hdrEmpty.RCode != dnsmessage.RCodeServerFailure {
+		t.Fatalf("expected SERVFAIL on empty result, got %v", hdrEmpty.RCode)
+	}
+
+	// 6. ActionVPN TypeA ErrUseFakeIPFallback -> cleanly falls back to Fake-IP pool
+	rFallback, err := srv.HandleQuery(context.Background(), makeQuery(t, "fallback.example", dnsmessage.TypeA))
+	if err != nil {
+		t.Fatalf("fallback.example A: %v", err)
+	}
+	_, _ = p.Start(rFallback)
+	_, _ = p.AllQuestions()
+	ansFB, _ := p.AllAnswers()
+	if len(ansFB) != 1 {
+		t.Fatalf("expected 1 Fake-IP answer on ErrUseFakeIPFallback, got %d", len(ansFB))
+	}
+	fbIP := netip.AddrFrom4(ansFB[0].Body.(*dnsmessage.AResource).A)
+	if !pool.Contains(fbIP) {
+		t.Fatalf("expected Fake-IP in pool on ErrUseFakeIPFallback, got %v", fbIP)
+	}
+
+	// 7. ActionVPN TypeHTTPS in realIP mode (!hasVPNIPv6) -> strips ech, ipv4hint, ipv6hint; keeps alpn
+	srv.SetHasVPNIPv6(false)
+	rHTTPS, err := srv.HandleQuery(context.Background(), makeQuery(t, "vpn.example", TypeHTTPS))
+	if err != nil {
+		t.Fatalf("vpn.example HTTPS: %v", err)
+	}
+	_, _ = p.Start(rHTTPS)
+	_, _ = p.AllQuestions()
+	ansH, _ := p.AllAnswers()
+	if len(ansH) != 1 {
+		t.Fatalf("expected 1 sanitized HTTPS answer, got %d", len(ansH))
+	}
+	hKeys := parseSvcParamKeys(t, ansH[0].Body.(*dnsmessage.UnknownResource).Data)
+	if _, ok := hKeys[ipv4HintSvcParamKey]; ok {
+		t.Fatal("HTTPS: ipv4hint should be stripped")
+	}
+	if _, ok := hKeys[echSvcParamKey]; ok {
+		t.Fatal("HTTPS: ech should be stripped")
+	}
+	if _, ok := hKeys[ipv6HintSvcParamKey]; ok {
+		t.Fatal("HTTPS: ipv6hint should be stripped when !hasVPNIPv6")
+	}
+	if string(hKeys[1]) != "\x02h3\x02h2" {
+		t.Fatalf("HTTPS: expected alpn h3,h2 preserved, got %q", hKeys[1])
+	}
+
+	// 8. ActionVPN TypeHTTPS with hasVPNIPv6=true -> keeps ipv6hint and alpn, strips ech and ipv4hint
+	srv.SetHasVPNIPv6(true)
+	rHTTPSv6, err := srv.HandleQuery(context.Background(), makeQuery(t, "vpn.example", TypeHTTPS))
+	if err != nil {
+		t.Fatalf("vpn.example HTTPS v6: %v", err)
+	}
+	_, _ = p.Start(rHTTPSv6)
+	_, _ = p.AllQuestions()
+	ansHv6, _ := p.AllAnswers()
+	if len(ansHv6) != 1 {
+		t.Fatalf("expected 1 sanitized HTTPS answer (v6), got %d", len(ansHv6))
+	}
+	hv6Keys := parseSvcParamKeys(t, ansHv6[0].Body.(*dnsmessage.UnknownResource).Data)
+	if _, ok := hv6Keys[ipv6HintSvcParamKey]; !ok {
+		t.Fatal("HTTPS v6: ipv6hint should be preserved when hasVPNIPv6=true")
+	}
+	if _, ok := hv6Keys[ipv4HintSvcParamKey]; ok {
+		t.Fatal("HTTPS v6: ipv4hint should be stripped")
+	}
+	if _, ok := hv6Keys[echSvcParamKey]; ok {
+		t.Fatal("HTTPS v6: ech should be stripped")
+	}
+
+	// 9. ActionVPN TypeHTTPS forward failure -> NODATA
+	rHTTPSFail, err := srv.HandleQuery(context.Background(), makeQuery(t, "fail.example", TypeHTTPS))
+	if err != nil {
+		t.Fatalf("fail.example HTTPS: %v", err)
+	}
+	hdrHF, _ := p.Start(rHTTPSFail)
+	_, _ = p.AllQuestions()
+	ansHF, _ := p.AllAnswers()
+	if hdrHF.RCode != dnsmessage.RCodeSuccess || len(ansHF) != 0 {
+		t.Fatalf("expected NODATA on HTTPS forward failure, got rcode=%v ans=%d", hdrHF.RCode, len(ansHF))
+	}
+
+	// 10. ActionDirect stays Fake-IP for A and NODATA for HTTPS even in realIP mode
+	realBefore := realIPCalls.Load()
+	fwdBefore := fwdCalls.Load()
+	rDirA, err := srv.HandleQuery(context.Background(), makeQuery(t, "direct.ir", dnsmessage.TypeA))
+	if err != nil {
+		t.Fatalf("direct.ir A: %v", err)
+	}
+	_, _ = p.Start(rDirA)
+	_, _ = p.AllQuestions()
+	ansDirA, _ := p.AllAnswers()
+	if len(ansDirA) != 1 || !pool.Contains(netip.AddrFrom4(ansDirA[0].Body.(*dnsmessage.AResource).A)) {
+		t.Fatalf("expected direct.ir A to remain Fake-IP in realIP mode, got %+v", ansDirA)
+	}
+	rDirH, err := srv.HandleQuery(context.Background(), makeQuery(t, "direct.ir", TypeHTTPS))
+	if err != nil {
+		t.Fatalf("direct.ir HTTPS: %v", err)
+	}
+	hdrDH, _ := p.Start(rDirH)
+	_, _ = p.AllQuestions()
+	ansDH, _ := p.AllAnswers()
+	if hdrDH.RCode != dnsmessage.RCodeSuccess || len(ansDH) != 0 {
+		t.Fatalf("expected direct.ir HTTPS to remain NODATA in realIP mode, got rcode=%v ans=%d", hdrDH.RCode, len(ansDH))
+	}
+	if realIPCalls.Load() != realBefore || fwdCalls.Load() != fwdBefore {
+		t.Fatalf("direct.ir must not invoke vpnRealIPFn or forwardFn for A/HTTPS")
+	}
+}
