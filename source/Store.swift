@@ -87,14 +87,17 @@ final class Store: ObservableObject {
   private var userDisabledAutoEnable = false
   private var lastVPNKindForAutoEnable: ActiveVPNKind = .none
   private var lastThrottledRefreshDate: Date = .distantPast
+  private var applyInFlight = false
+  private var applyPendingDirty = false
 
-  init() {
-    let base = fm.homeDirectoryForCurrentUser.appendingPathComponent(
+  init(appSupportDir customDir: URL? = nil, monitor: Bool = true) {
+    let base = customDir ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(
       "Library/Application Support/DirectRoute3", isDirectory: true)
     self.appSupportDir = base
     self.settingsURL = base.appendingPathComponent("settings.json")
 
     loadAndMigrateSettings()
+    guard monitor else { return }
     startMonitoring()
     Task {
       await LoginItemManager.syncIfNeeded(enabled: settings.launchAtLogin)
@@ -133,7 +136,12 @@ final class Store: ObservableObject {
   }
 
   var enabledRuleCount: Int {
-    activeProfile.rules.filter(\.enabled).count
+    RuleCompiler.effectivelyEnabledRuleIDs(for: activeProfile.rules).count
+  }
+
+  var enabledVPNRuleCount: Int {
+    let effectiveIDs = RuleCompiler.effectivelyEnabledRuleIDs(for: activeProfile.rules)
+    return activeProfile.rules.filter { $0.action == .vpn && effectiveIDs.contains($0.id) }.count
   }
 
   var totalRuleCount: Int {
@@ -548,7 +556,7 @@ final class Store: ObservableObject {
       && (wasOffline || vpnAppeared)
       && !isArmed
       && !busy
-      && (!activeProfile.rules.filter(\.enabled).isEmpty || enabledExcludedAppCount > 0)
+      && (enabledRuleCount > 0 || enabledExcludedAppCount > 0)
     {
       Task { await self.enableSplitting() }
     }
@@ -598,18 +606,31 @@ final class Store: ObservableObject {
       onMenuChange?()
     }
 
-    let enabledRules = activeProfile.rules.filter(\.enabled)
+    let validatedRules = RuleGraphValidator.validate(activeProfile.rules).rules
+    if validatedRules != activeProfile.rules {
+      var updated = activeProfile
+      updated.rules = validatedRules
+      activeProfile = updated
+      saveSettings()
+    }
+    let compiled = RuleCompiler.compile(validatedRules)
     let enabledApps = activeProfile.excludedApps.filter(\.enabled)
-    guard !enabledRules.isEmpty || !enabledApps.isEmpty else {
+    guard !compiled.wireRules.isEmpty || !enabledApps.isEmpty else {
       statusBannerMessage = t(
         "لطفاً ابتدا حداقل یک مقصد یا اپلیکیشن اضافه یا فعال کنید.",
         "Please add or enable at least one destination or excluded app first.")
       return
     }
+    guard compiled.estimatedWireBytes <= DaemonClient.maxFrameBytes - 1024 else {
+      statusBannerMessage = t(
+        "اندازه قوانین فعال از سقف مجاز 1 مگابایت نزدیک یا بیشتر شده است.",
+        "Compiled rules exceed the 1 MiB IPC frame limit.")
+      return
+    }
 
     do {
       let status = try await daemonClient.enable(
-        rules: activeProfile.rules,
+        rules: validatedRules,
         blockDoH: settings.blockDoH,
         strictUnlisted: settings.strictUnlisted,
         strictKillSwitch: settings.strictKillSwitch,
@@ -696,46 +717,62 @@ final class Store: ObservableObject {
       onMenuChange?()
       return
     }
-    let validatedRules = RuleGraphValidator.validate(activeProfile.rules).rules
-    if validatedRules != activeProfile.rules {
-      var updated = activeProfile
-      updated.rules = validatedRules
-      activeProfile = updated
-      saveSettings()
-    }
-    let compiled = RuleCompiler.compile(validatedRules)
-    if compiled.estimatedWireBytes > DaemonClient.maxFrameBytes - 1024 {
-      statusBannerMessage = t(
-        "اندازه قوانین فعال از سقف مجاز ۱ مگابایت نزدیک یا بیشتر شده است.",
-        "Compiled rules exceed the 1 MiB IPC frame limit.")
+    if applyInFlight {
+      applyPendingDirty = true
       return
     }
-    do {
-      let status = try await daemonClient.applyRules(
-        rules: validatedRules,
-        blockDoH: settings.blockDoH,
-        strictKillSwitch: settings.strictKillSwitch,
-        customProxyPort: settings.customProxyPort,
-        customDoHURL: settings.customDoHURL,
-        customDoTHost: settings.customDoTHost,
-        customDoHBootstrapIP: settings.customDoHBootstrapIP,
-        vpnBypassDomains: effectiveVPNBypassDomains,
-        excludedApps: activeProfile.excludedApps
-      )
-      self.daemonStatus = status
-      self.daemonReachable = true
-      self.daemonErrorMessage = status.lastError
-      updateBrowserRefreshNoticeIfNeeded()
-      evaluateDNSPoisoningNotice(fromStatus: status)
-      onMenuChange?()
-    } catch let err as DaemonError {
-      if err.isOffline { daemonReachable = false }
-      statusBannerMessage = err.localizedMessage(fa: fa)
-      evaluateDNSPoisoningNotice(fromStatus: nil)
-    } catch {
-      statusBannerMessage = error.localizedDescription
-      evaluateDNSPoisoningNotice(fromStatus: nil)
-    }
+    applyInFlight = true
+    defer { applyInFlight = false }
+
+    repeat {
+      applyPendingDirty = false
+      guard isArmed else {
+        onMenuChange?()
+        return
+      }
+      let validatedRules = RuleGraphValidator.validate(activeProfile.rules).rules
+      if validatedRules != activeProfile.rules {
+        var updated = activeProfile
+        updated.rules = validatedRules
+        activeProfile = updated
+        saveSettings()
+      }
+      let compiled = RuleCompiler.compile(validatedRules)
+      if compiled.estimatedWireBytes > DaemonClient.maxFrameBytes - 1024 {
+        statusBannerMessage = t(
+          "اندازه قوانین فعال از سقف مجاز 1 مگابایت نزدیک یا بیشتر شده است.",
+          "Compiled rules exceed the 1 MiB IPC frame limit.")
+        return
+      }
+      do {
+        let status = try await daemonClient.applyRules(
+          rules: validatedRules,
+          blockDoH: settings.blockDoH,
+          strictKillSwitch: settings.strictKillSwitch,
+          customProxyPort: settings.customProxyPort,
+          customDoHURL: settings.customDoHURL,
+          customDoTHost: settings.customDoTHost,
+          customDoHBootstrapIP: settings.customDoHBootstrapIP,
+          vpnBypassDomains: effectiveVPNBypassDomains,
+          excludedApps: activeProfile.excludedApps
+        )
+        self.daemonStatus = status
+        self.daemonReachable = true
+        self.daemonErrorMessage = status.lastError
+        updateBrowserRefreshNoticeIfNeeded()
+        evaluateDNSPoisoningNotice(fromStatus: status)
+        onMenuChange?()
+      } catch let err as DaemonError {
+        if err.isOffline { daemonReachable = false }
+        statusBannerMessage = err.localizedMessage(fa: fa)
+        evaluateDNSPoisoningNotice(fromStatus: nil)
+        return
+      } catch {
+        statusBannerMessage = error.localizedDescription
+        evaluateDNSPoisoningNotice(fromStatus: nil)
+        return
+      }
+    } while applyPendingDirty
   }
 
   // MARK: - Rule & Profile Editing
@@ -983,8 +1020,20 @@ final class Store: ObservableObject {
   func setStrictUnlisted(_ value: Bool) {
     settings.strictUnlisted = value
     saveSettings()
+    if !value {
+      statusBannerMessage = nil
+    }
+    onMenuChange?()
     if isArmed {
-      Task { await enableSplitting() }
+      Task {
+        var waited = 0
+        while busy && waited < 40 {
+          try? await Task.sleep(nanoseconds: 50_000_000)
+          waited += 1
+        }
+        guard isArmed else { return }
+        await enableSplitting()
+      }
     }
   }
 
@@ -1239,6 +1288,11 @@ final class Store: ObservableObject {
     if trimmed.hasPrefix("["), let data = trimmed.data(using: .utf8),
       let decoded = try? JSONDecoder().decode([RuleDTO].self, from: data)
     {
+      var usedIDs = Set(updated.rules.map { $0.id.lowercased() })
+      var idRemap: [UUID: UUID] = [:]
+      var newlyAddedIndices: [Int] = []
+      var droppedUnsafeSourceURLs = 0
+
       for item in decoded {
         guard let parsed = RuleTargetNormalizer.parse(item.target, preserveExact: item.kind == .exact),
           !existing.contains(parsed.target),
@@ -1247,9 +1301,34 @@ final class Store: ObservableObject {
           skipped += 1
           continue
         }
+
+        let trimmedID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let assignedID: String
+        if trimmedID.isEmpty || usedIDs.contains(trimmedID.lowercased()) || UUID(uuidString: trimmedID) == nil {
+          assignedID = UUID().uuidString
+          if let oldUUID = UUID(uuidString: trimmedID), let newUUID = UUID(uuidString: assignedID) {
+            idRemap[oldUUID] = newUUID
+          }
+        } else {
+          assignedID = trimmedID
+        }
+        usedIDs.insert(assignedID.lowercased())
+
+        var safeSourceURL: String? = nil
+        if let rawSrc = item.sourceURL, !rawSrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          if let sanitized = URLSanitizer.sanitize(rawSrc)?.sanitized,
+            URLSanitizer.isSafePublicURL(sanitized)
+          {
+            safeSourceURL = sanitized
+          } else {
+            droppedUnsafeSourceURLs += 1
+          }
+        }
+
+        newlyAddedIndices.append(updated.rules.count)
         updated.rules.append(
           RuleDTO(
-            id: item.id,
+            id: assignedID,
             target: parsed.target,
             action: item.action,
             kind: item.kind == .exact ? .exact : parsed.kind,
@@ -1259,15 +1338,27 @@ final class Store: ObservableObject {
             origin: item.origin,
             independentlyPinned: item.independentlyPinned,
             parentRuleIDs: item.parentRuleIDs,
-            sourceURL: item.sourceURL.flatMap { URLSanitizer.sanitize($0)?.sanitized },
+            sourceURL: safeSourceURL,
             dismissedDependencies: item.dismissedDependencies,
             dependencyMetadata: item.dependencyMetadata))
         existing.insert(parsed.target)
         added += 1
       }
+
+      if !idRemap.isEmpty {
+        for idx in newlyAddedIndices {
+          updated.rules[idx].parentRuleIDs = updated.rules[idx].parentRuleIDs.map { idRemap[$0] ?? $0 }
+        }
+      }
+
       updated.rules = RuleGraphValidator.validate(updated.rules).rules
       activeProfile = updated
       saveSettings()
+      if droppedUnsafeSourceURLs > 0 {
+        statusBannerMessage = t(
+          "هشدار: \(droppedUnsafeSourceURLs) نشانی sourceURL نامعتبر یا محلی هنگام درون‌ریزی حذف شد.",
+          "Warning: \(droppedUnsafeSourceURLs) disallowed/local sourceURL value(s) were stripped during import.")
+      }
       Task { await applyRulesIfArmed() }
       return (added, skipped)
     }

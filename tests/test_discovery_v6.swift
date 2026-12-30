@@ -23,19 +23,20 @@ private func checkEqual<T: Equatable>(
 
 @main
 struct DiscoveryV6TestRunner {
-  static func main() throws {
+  static func main() async throws {
     testDomainNormalizerAndBiDi()
     testPSLResolver()
     testDomainClassifierAndRTLFix()
-    testURLSanitizer()
+    testURLSanitizerAndSSRFGuards()
     testRuleGraphValidator()
     testRuleCompilerAndEffectiveEnabled()
     testWireRuleFrameSizeWorstCase()
     try testV5ToV6MigrationAndNewerSchemaRefusal()
-    testStaticScannerHTMLCSSXXEWAF()
+    await testStaticScannerHTMLCSSXXEWAF()
     testOfflineRuleAuditor()
-    testBatchScannerThreeWayDiff()
+    await testBatchScannerThreeWayDiffAndSSRF()
     try testDaemonContractDecoding()
+    await testStoreImportBulkIDDedupAndEffectiveCount()
 
     if failures > 0 {
       fputs("DiscoveryV6Tests: \(failures) check(s) FAILED\n", stderr)
@@ -114,7 +115,7 @@ struct DiscoveryV6TestRunner {
     checkEqual(pay.preselected, false, "payment gateway unchecked by default")
   }
 
-  private static func testURLSanitizer() {
+  private static func testURLSanitizerAndSSRFGuards() {
     let r1 = URLSanitizer.sanitize("https://user:pass@www.rtl-theme.com/category/wp/?order=DESC&token=abc#top")
     checkEqual(r1?.sanitized, "https://www.rtl-theme.com/category/wp/", "strips userinfo, query, fragment")
     checkEqual(r1?.hasHighEntropyToken, false, "normal path not flagged as high entropy")
@@ -131,6 +132,21 @@ struct DiscoveryV6TestRunner {
 
     checkEqual(URLSanitizer.sanitize("file:///etc/passwd"), nil, "rejects non-http(s) scheme")
     checkEqual(URLSanitizer.sanitize("https://evil\u{202E}.com/"), nil, "rejects BiDi URL")
+
+    // SSRF host guards
+    for blocked in [
+      "127.0.0.1", "169.254.169.254", "10.0.0.1", "192.168.1.1", "172.16.0.5",
+      "::1", "[::1]", "fe80::1", "localhost", "api.localhost", "printer.local",
+      "intranet", "127.1", "0177.0.0.1", "2130706433", "",
+    ] {
+      check(URLSanitizer.isDisallowedScanHost(blocked), "rejects disallowed host \(blocked)")
+    }
+    check(!URLSanitizer.isDisallowedScanHost("rtl-theme.com"), "allows public host rtl-theme.com")
+    check(URLSanitizer.isSafePublicURL("https://rtl-theme.com/category/wp/"), "allows public URL")
+    check(!URLSanitizer.isSafePublicURL("http://127.0.0.1:8080/admin"), "rejects loopback URL")
+    check(!URLSanitizer.isSafePublicURL("http://169.254.169.254/latest/meta-data/"), "rejects metadata URL")
+    check(!URLSanitizer.isSafePublicURL("http://localhost/"), "rejects localhost URL")
+    check(!URLSanitizer.isSafePublicURL("http://router.local/"), "rejects .local URL")
   }
 
   private static func testRuleGraphValidator() {
@@ -161,6 +177,26 @@ struct DiscoveryV6TestRunner {
     checkEqual(revalidated.brokenCycles, 0, "re-validation finds 0 cycles")
     checkEqual(revalidated.strippedDanglingEdges, 0, "re-validation finds 0 dangling")
     checkEqual(revalidated.strippedSelfEdges, 0, "re-validation finds 0 self-edges")
+
+    // Orphaned unpinned child whose sole dangling parent edge is stripped MUST be disabled (enabled = false).
+    let orphanedUnpinned = RuleDTO(
+      target: "orphan.example.com",
+      enabled: true,
+      origin: .discoveredAuto,
+      independentlyPinned: false,
+      parentRuleIDs: [UUID()]
+    )
+    let pinnedWithDangling = RuleDTO(
+      target: "pinned-dangling.example.com",
+      enabled: true,
+      origin: .manual,
+      independentlyPinned: true,
+      parentRuleIDs: [UUID()]
+    )
+    let orphanRes = RuleGraphValidator.validate([orphanedUnpinned, pinnedWithDangling])
+    checkEqual(orphanRes.strippedDanglingEdges, 2, "stripped 2 dangling edges")
+    checkEqual(orphanRes.rules[0].enabled, false, "unpinned orphaned child disabled on dangling strip")
+    checkEqual(orphanRes.rules[1].enabled, true, "independentlyPinned child stays enabled on dangling strip")
 
     // Enforce maxRules = 2048
     let many = (0..<2100).map { RuleDTO(target: "host\($0).example.com") }
@@ -222,6 +258,38 @@ struct DiscoveryV6TestRunner {
     let directSub = RuleDTO(target: "api.example.com", action: .direct, kind: .domain)
     let conflictCompile = RuleCompiler.compile([blocker, directSub])
     check(conflictCompile.conflicts.contains(where: { $0.kind == .shadowedByBlock && $0.target == "api.example.com" }), "detects shadowedByBlock conflict")
+
+    // Distinguish .domain vs .wildcard (apex vs subdomain)
+    let exactApexBlock = RuleDTO(target: "site.com", action: .block, kind: .exact)
+    let wildDirect = RuleDTO(target: "*.site.com", action: .direct, kind: .wildcard)
+    let apexVsWild = RuleCompiler.detectConflicts(in: [exactApexBlock, wildDirect])
+    check(!apexVsWild.contains(where: { $0.target == "*.site.com" }), "exact apex block does NOT shadow *.site.com wildcard")
+
+    let wildBlock = RuleDTO(target: "*.site.com", action: .block, kind: .wildcard)
+    let exactApexDirect = RuleDTO(target: "site.com", action: .direct, kind: .exact)
+    let subDirect = RuleDTO(target: "api.site.com", action: .direct, kind: .exact)
+    let wildVsApexSub = RuleCompiler.detectConflicts(in: [wildBlock, exactApexDirect, subDirect])
+    check(!wildVsApexSub.contains(where: { $0.target == "site.com" && $0.kind == .shadowedByBlock }), "wildcard block does NOT shadow apex exact rule")
+    check(wildVsApexSub.contains(where: { $0.target == "api.site.com" && $0.kind == .shadowedByBlock }), "wildcard block shadows subdomain rule")
+
+    let domainDirect = RuleDTO(target: "site.com", action: .direct, kind: .domain)
+    let domainVsWild = RuleCompiler.detectConflicts(in: [domainDirect, wildBlock])
+    check(domainVsWild.contains(where: { $0.target == "site.com" && $0.kind == .shadowedByLongerSuffix }), "domain vs differing wildcard reports shadowedByLongerSuffix")
+
+    // IP / CIDR conflicts and shadowing
+    let blockCIDR = RuleDTO(target: "10.10.0.0/16", action: .block, kind: .cidr)
+    let directIPInCIDR = RuleDTO(target: "10.10.1.5", action: .direct, kind: .ip)
+    let directNarrowCIDR = RuleDTO(target: "10.10.2.0/24", action: .direct, kind: .cidr)
+    let ipConflicts = RuleCompiler.detectConflicts(in: [blockCIDR, directIPInCIDR, directNarrowCIDR])
+    check(ipConflicts.contains(where: { $0.target == "10.10.1.5" && $0.kind == .shadowedByBlock }), "block CIDR shadows contained IP")
+    check(ipConflicts.contains(where: { $0.target == "10.10.2.0/24" && $0.kind == .shadowedByBlock }), "block CIDR shadows narrower CIDR")
+    check(ipConflicts.contains(where: { $0.target == "10.10.0.0/16" && $0.kind == .shadowedByExact }), "CIDR reports shadowedByExact by contained differing IP")
+    check(ipConflicts.contains(where: { $0.target == "10.10.0.0/16" && $0.kind == .shadowedByLongerSuffix }), "CIDR reports shadowedByLongerSuffix by narrower CIDR")
+
+    let dupIP1 = RuleDTO(target: "1.2.3.4", action: .direct, kind: .ip)
+    let dupIP2 = RuleDTO(target: "1.2.3.4", action: .vpn, kind: .ip)
+    let dupIPConflicts = RuleCompiler.detectConflicts(in: [dupIP1, dupIP2])
+    check(dupIPConflicts.contains(where: { $0.kind == .duplicateTargetDifferentAction && $0.target == "1.2.3.4" }), "detects duplicate IP with different action")
   }
 
   private static func testWireRuleFrameSizeWorstCase() {
@@ -291,14 +359,16 @@ struct DiscoveryV6TestRunner {
     let ruleWithPrivate = RuleDTO(
       target: "rtl-theme.com",
       sourceURL: "https://rtl-theme.com/private/path/",
-      dismissedDependencies: ["yektanet.com"]
+      dismissedDependencies: ["yektanet.com"],
+      dependencyMetadata: DependencyMetadata(discoveredVia: "static_scan", riskTier: "dedicatedSisterAsset", lastScannedAt: Date())
     )
     let redacted = ruleWithPrivate.redactedForExport()
     checkEqual(redacted.sourceURL, nil, "redactedForExport clears sourceURL")
     checkEqual(redacted.dismissedDependencies, [], "redactedForExport clears dismissedDependencies")
+    checkEqual(redacted.dependencyMetadata, nil, "redactedForExport clears dependencyMetadata")
   }
 
-  private static func testStaticScannerHTMLCSSXXEWAF() {
+  private static func testStaticScannerHTMLCSSXXEWAF() async {
     let html = """
     <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://evil.invalid/xxe.dtd">
     <html>
@@ -352,6 +422,41 @@ struct DiscoveryV6TestRunner {
     let ok200 = StaticScanner.detectWAF(statusCode: 200, headers: [:], body: "<html><body>Hello</body></html>")
     check(!ok200.suspected, "clean 200 not flagged as WAF")
 
+    // Regression: healthy HTTP 200 with ArvanCloud footer must NOT be flagged as WAF
+    let footer200 = StaticScanner.detectWAF(
+      statusCode: 200,
+      headers: [:],
+      body: "<html><body><footer>Powered by ArvanCloud - اروان کلود</footer></body></html>"
+    )
+    check(!footer200.suspected, "healthy 200 mentioning ArvanCloud in footer is NOT flagged as WAF")
+
+    let arvanChallenge200 = StaticScanner.detectWAF(
+      statusCode: 200,
+      headers: [:],
+      body: "<html><body>ArvanCloud — در حال بررسی مرورگر</body></html>"
+    )
+    check(arvanChallenge200.suspected, "200 with ArvanCloud challenge phrase IS flagged as WAF")
+
+    let cfMitigated200 = StaticScanner.detectWAF(
+      statusCode: 200,
+      headers: ["cf-mitigated": "challenge"],
+      body: "<html></html>"
+    )
+    check(cfMitigated200.suspected, "cf-mitigated challenge header flagged even on 200")
+
+    // SSRF rejection in StaticScanner.scanActiveRoute
+    for badURL in ["http://127.0.0.1/", "http://169.254.169.254/latest/", "http://localhost/", "http://nas.local/"] {
+      var threwDisallowed = false
+      do {
+        _ = try await StaticScanner.scanActiveRoute(url: badURL)
+      } catch StaticScannerError.disallowedHost {
+        threwDisallowed = true
+      } catch {
+        check(false, "unexpected error for \(badURL): \(error)")
+      }
+      check(threwDisallowed, "scanActiveRoute rejects \(badURL) with disallowedHost")
+    }
+
     // Linear CSS lexer speed test on ~500 KiB pathological input
     let bigCSS = String(repeating: "a{color:red;background:url(", count: 18_000)
     let start = DispatchTime.now().uptimeNanoseconds
@@ -367,17 +472,25 @@ struct DiscoveryV6TestRunner {
     let rRtl = RuleDTO(target: "rtl-theme.com", action: .direct, kind: .domain)
     let rRtlCdn = RuleDTO(target: "rtlcdn.com", action: .direct, kind: .domain)
     let rRisky = RuleDTO(target: "arvanstorage.ir", action: .direct, kind: .domain)
+    let rBlockedTracker = RuleDTO(target: "googletagmanager.com", action: .block, kind: .domain)
+    let rVPNTelegram = RuleDTO(target: "t.me", action: .vpn, kind: .domain)
+    let rVPNArvan = RuleDTO(target: "arvanstorage.ir", action: .vpn, kind: .domain)
     let rBlock = RuleDTO(target: "blocked.ir", action: .block, kind: .domain)
     let rShadowed = RuleDTO(target: "sub.blocked.ir", action: .direct, kind: .domain)
 
-    let report = OfflineRuleAuditor.audit([rParent, rSub, rRtl, rRtlCdn, rRisky, rBlock, rShadowed])
+    let report = OfflineRuleAuditor.audit([
+      rParent, rSub, rRtl, rRtlCdn, rRisky, rBlockedTracker, rVPNTelegram, rVPNArvan, rBlock, rShadowed,
+    ])
     check(report.redundantSubdomains.contains(where: { $0.target == "cdn.example.com" }), "detects redundant subdomain")
     check(!report.legacyUnlinkedSiblings.isEmpty, "detects unlinked rtl-theme.com / rtlcdn.com pair")
-    check(report.riskySharedInfraOrTrackers.contains(where: { $0.target == "arvanstorage.ir" }), "detects risky shared infra .domain rule")
+    check(report.riskySharedInfraOrTrackers.contains(where: { $0.target == "arvanstorage.ir" }), "detects risky direct shared infra .domain rule")
+    check(!report.riskySharedInfraOrTrackers.contains(where: { $0.target == "googletagmanager.com" }), "does NOT flag .block tracker as risky")
+    check(!report.riskySharedInfraOrTrackers.contains(where: { $0.target == "t.me" }), "does NOT flag .vpn social as risky")
+    checkEqual(report.riskySharedInfraOrTrackers.filter { $0.target == "arvanstorage.ir" }.count, 1, "flags only .direct arvanstorage.ir, not .vpn")
     check(report.precedenceConflicts.contains(where: { $0.target == "sub.blocked.ir" }), "detects precedence conflict")
   }
 
-  private static func testBatchScannerThreeWayDiff() {
+  private static func testBatchScannerThreeWayDiffAndSSRF() async {
     let parentID = UUID()
     let parent = RuleDTO(id: parentID.uuidString, target: "rtl-theme.com", action: .direct, kind: .domain)
     let existingChild = RuleDTO(
@@ -406,6 +519,32 @@ struct DiscoveryV6TestRunner {
     checkEqual(diff.newCandidates.map(\.suggestedTarget), ["example.ir"], "new candidate discovered")
     checkEqual(diff.existingMatched, ["rtlcdn.com"], "existing child matched")
     checkEqual(diff.unseenKept, ["old-helper.rtl-asset.ir"], "unseen child preserved in unseenKept (never auto-deleted)")
+
+    // SSRF rejection inside BatchScanner
+    let badIPRule = RuleDTO(target: "127.0.0.1", action: .direct, kind: .ip)
+    let badSourceRule = RuleDTO(
+      target: "example.com",
+      action: .direct,
+      kind: .domain,
+      sourceURL: "http://169.254.169.254/latest/"
+    )
+    final class AtomicFlag: @unchecked Sendable {
+      private let lock = NSLock()
+      private var _value = false
+      func set() { lock.lock(); _value = true; lock.unlock() }
+      func get() -> Bool { lock.lock(); defer { lock.unlock() }; return _value }
+    }
+    let handlerInvoked = AtomicFlag()
+    let batchOut = await BatchScanner.scanBatch(
+      rules: [badIPRule, badSourceRule],
+      allRules: [badIPRule, badSourceRule]
+    ) { _ in
+      handlerInvoked.set()
+      return StaticScanner.parseHTML(html: "", finalURL: "https://example.com/")
+    }
+    check(!handlerInvoked.get(), "BatchScanner never calls scanHandler for disallowed hosts or sourceURLs")
+    checkEqual(batchOut.count, 2, "BatchScanner returned results for both rejected rules")
+    check(batchOut.allSatisfy { $0.errorMessage != nil }, "BatchScanner populated errorMessage for rejected rules")
   }
 
   private static func testDaemonContractDecoding() throws {
@@ -492,5 +631,47 @@ struct DiscoveryV6TestRunner {
 
     let stopped = try JSONDecoder().decode(StopCaptureResult.self, from: pollJSON)
     checkEqual(stopped.sessionID, "cap-123", "stop_capture uses PollCaptureResult shape")
+  }
+
+  @MainActor
+  private static func testStoreImportBulkIDDedupAndEffectiveCount() async {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("dr-store-test-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let store = Store(appSupportDir: tmpDir, monitor: false)
+    let existingID = UUID()
+    let disabledParentID = UUID()
+    let hiddenChild = RuleDTO(
+      target: "hidden-child.example.com",
+      action: .direct,
+      enabled: true,
+      origin: .discoveredAuto,
+      independentlyPinned: false,
+      parentRuleIDs: [disabledParentID]
+    )
+    let disabledParent = RuleDTO(id: disabledParentID.uuidString, target: "off-parent.example.com", enabled: false)
+    let existingRule = RuleDTO(id: existingID.uuidString, target: "existing.example.com", action: .direct)
+    store.activeProfile = ProfileModel(name: "Test", rules: [existingRule, disabledParent, hiddenChild])
+
+    // enabledRuleCount must match RuleCompiler.effectivelyEnabledRuleIDs (only existingRule is effective)
+    checkEqual(store.enabledRuleCount, 1, "enabledRuleCount counts only effectively enabled rules")
+    checkEqual(store.enabledVPNRuleCount, 0, "enabledVPNRuleCount is 0 when no .vpn rules enabled")
+
+    // importBulk must regenerate colliding IDs and strip disallowed sourceURL
+    let importJSON = """
+    [
+      { "id": "\(existingID.uuidString)", "target": "imported-a.example.com", "action": "direct", "sourceURL": "http://127.0.0.1/secret" },
+      { "id": "\(existingID.uuidString)", "target": "imported-b.example.com", "action": "vpn", "sourceURL": "https://imported-b.example.com/" }
+    ]
+    """
+    let res = store.importBulk(text: importJSON)
+    checkEqual(res.added, 2, "importBulk added 2 rules")
+    let ids = store.activeProfile.rules.map { $0.id.lowercased() }
+    checkEqual(Set(ids).count, ids.count, "all rule IDs remain unique after importBulk")
+    let importedA = store.activeProfile.rules.first { $0.target == "imported-a.example.com" }
+    let importedB = store.activeProfile.rules.first { $0.target == "imported-b.example.com" }
+    checkEqual(importedA?.sourceURL, nil, "disallowed loopback sourceURL stripped on import")
+    checkEqual(importedB?.sourceURL, "https://imported-b.example.com/", "safe public sourceURL preserved on import")
+    check(store.statusBannerMessage != nil, "warning banner set when unsafe sourceURL stripped")
+    checkEqual(store.enabledVPNRuleCount, 1, "enabledVPNRuleCount updates to 1 after adding .vpn rule")
   }
 }

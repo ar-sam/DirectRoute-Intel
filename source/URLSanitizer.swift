@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct SanitizedURLResult: Equatable, Sendable {
@@ -7,6 +8,66 @@ struct SanitizedURLResult: Equatable, Sendable {
 }
 
 enum URLSanitizer {
+  /// Returns true if the host is disallowed for outbound SSRF-safe scanning:
+  /// raw IP literals (IPv4/IPv6/numeric-obfuscated), `localhost`, `*.localhost`,
+  /// `*.local`, single-label hosts, empty hosts, or hosts with BiDi controls.
+  static func isDisallowedScanHost(_ rawHost: String) -> Bool {
+    let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !trimmed.isEmpty, !DomainNormalizer.containsBiDiControls(trimmed) else {
+      return true
+    }
+
+    var bare = trimmed
+    if bare.hasPrefix("[") && bare.hasSuffix("]") {
+      bare = String(bare.dropFirst().dropLast())
+    }
+    while bare.hasSuffix(".") {
+      bare.removeLast()
+    }
+    guard !bare.isEmpty else { return true }
+
+    if bare == "localhost" || bare.hasSuffix(".localhost") || bare.hasSuffix(".local") {
+      return true
+    }
+
+    // Raw IPv6 (or any colon-bearing host literal)
+    var v6 = in6_addr()
+    if bare.contains(":") || inet_pton(AF_INET6, bare, &v6) == 1 {
+      return true
+    }
+
+    // Raw IPv4 literal
+    var v4 = in_addr()
+    if inet_pton(AF_INET, bare, &v4) == 1 {
+      return true
+    }
+
+    // Numeric/octal/short-form IPv4 literals (e.g. "127.1", "0177.0.0.1", "2130706433")
+    if bare.utf8.allSatisfy({ (48...57).contains($0) || $0 == 46 }) {
+      return true
+    }
+
+    // Hex-only single-label or obfuscated integer literals (e.g. "0x7f000001")
+    let labels = bare.split(separator: ".", omittingEmptySubsequences: false)
+    if labels.count < 2 || labels.contains(where: { $0.isEmpty }) {
+      return true
+    }
+
+    return false
+  }
+
+  /// Returns true if `rawURL` is a valid http/https URL whose host passes `isDisallowedScanHost`.
+  static func isSafePublicURL(_ rawURL: String) -> Bool {
+    let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !DomainNormalizer.containsBiDiControls(trimmed),
+      let components = URLComponents(string: trimmed),
+      let scheme = components.scheme?.lowercased(),
+      scheme == "http" || scheme == "https",
+      let host = components.host
+    else { return false }
+    return !isDisallowedScanHost(host)
+  }
+
   /// Sanitizes a URL to `scheme://host/path`, stripping query, fragment, and userinfo.
   /// Flags high-entropy path segments (JWT, UUID, hex >= 20 chars, long mixed tokens).
   static func sanitize(_ raw: String) -> SanitizedURLResult? {

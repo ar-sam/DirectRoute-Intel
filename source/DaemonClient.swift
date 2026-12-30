@@ -735,6 +735,7 @@ final class DaemonClient: Sendable {
 
   let socketPath: String
   private let ioQueue = DispatchQueue(label: "co.directroute.ipc", qos: .userInitiated)
+  private let controlQueue = DispatchQueue(label: "co.directroute.ipc.control", qos: .userInteractive)
   private let eventQueue = DispatchQueue(label: "co.directroute.ipc.events", qos: .utility)
 
   init(socketPath: String = DaemonClient.defaultSocketPath) {
@@ -896,16 +897,20 @@ final class DaemonClient: Sendable {
     return try await call(
       method: "pause_kill_switch",
       params: PauseKillSwitchParams(durationSeconds: clamped),
-      timeoutSeconds: 6)
+      timeoutSeconds: 6,
+      queue: controlQueue)
   }
 
   func disable() async throws -> DaemonStatus {
-    try await call(method: "disable", params: EmptyParams(), timeoutSeconds: 6)
+    try await call(
+      method: "disable",
+      params: EmptyParams(),
+      timeoutSeconds: 6,
+      queue: controlQueue)
   }
 
   /// Lightweight direct IPC disable used on app quit regardless of cached UI armed state.
-  /// The daemon detaches teardown onto an independent context so a short timeout here
-  /// will not abort route/DNS cleanup mid-way.
+  /// Runs on dedicated high-priority `controlQueue` so probes never block disarm.
   func disarmForQuit(timeoutSeconds: TimeInterval = 5.0) async {
     let payload: Data
     do {
@@ -919,7 +924,7 @@ final class DaemonClient: Sendable {
     let path = self.socketPath
     let clamped = max(0.2, min(timeoutSeconds, 8.0))
     await withCheckedContinuation { continuation in
-      ioQueue.async {
+      controlQueue.async {
         _ = try? Self.sendAndReceive(
           socketPath: path, payload: payload, timeoutSeconds: clamped)
         continuation.resume()
@@ -1006,7 +1011,7 @@ final class DaemonClient: Sendable {
   }
 
   private func preflightFrameSize<P: Encodable>(_ params: P) throws {
-    let req = RPCRequest(id: "preflight", method: "apply_rules", params: params)
+    let req = RPCRequest(id: UUID().uuidString, method: "apply_rules", params: params)
     let encoded = try JSONEncoder().encode(req)
     // Reserve 1 byte for trailing newline delimiter.
     guard encoded.count + 1 <= Self.maxFrameBytes else {
@@ -1054,7 +1059,8 @@ final class DaemonClient: Sendable {
   private func call<P: Encodable & Sendable, R: Decodable & Sendable>(
     method: String,
     params: P,
-    timeoutSeconds: Int
+    timeoutSeconds: Int,
+    queue: DispatchQueue? = nil
   ) async throws -> R {
     let payload: Data
     do {
@@ -1072,8 +1078,9 @@ final class DaemonClient: Sendable {
     }
 
     let path = self.socketPath
+    let targetQueue = queue ?? self.ioQueue
     return try await withCheckedThrowingContinuation { continuation in
-      ioQueue.async {
+      targetQueue.async {
         do {
           let responseData = try Self.sendAndReceive(
             socketPath: path, payload: payload, timeoutSeconds: TimeInterval(timeoutSeconds))

@@ -232,11 +232,12 @@ struct RuleDTO: Codable, Identifiable, Equatable, Sendable {
       try? c.decodeIfPresent(DependencyMetadata.self, forKey: .dependencyMetadata)
   }
 
-  /// Returns a copy with private metadata (`sourceURL`, `dismissedDependencies`) redacted.
+  /// Returns a copy with private metadata (`sourceURL`, `dismissedDependencies`, `dependencyMetadata`) redacted.
   func redactedForExport() -> RuleDTO {
     var copy = self
     copy.sourceURL = nil
     copy.dismissedDependencies = []
+    copy.dependencyMetadata = nil
     return copy
   }
 }

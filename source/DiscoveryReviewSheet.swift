@@ -58,11 +58,13 @@ struct DiscoveryReviewSheet: View {
   @State private var scanStatusText: String?
   @State private var wafWarning: String?
   @State private var htmlTruncated = false
+  @State private var htmlTruncateLimitKiB = 512
   @State private var highEntropyURLWarning = false
   @State private var sameHostStylesheets: [String] = []
   @State private var showDirectProbeWarning = false
   @State private var directProbeUsed = false
   @State private var candidates: [ReviewCandidateItem] = []
+  @State private var pendingDismissedHosts: Set<String> = []
   @State private var excludedExpanded = false
   @State private var activeParentRuleID: String?
 
@@ -78,6 +80,7 @@ struct DiscoveryReviewSheet: View {
   @State private var captureDroppedOverflow = 0
   @State private var captureRevertReason: String?
   @State private var capturePollTask: Task<Void, Never>?
+  @State private var stopCaptureTask: Task<Void, Never>?
 
   // Audit & Batch Scan state
   @State private var auditReport: OfflineAuditReport?
@@ -338,6 +341,18 @@ struct DiscoveryReviewSheet: View {
               )
               .font(.system(size: 10))
               .foregroundColor(.secondary)
+
+              Button(
+                store.t(
+                  "بازنشانی ردشده‌ها (\(p.dismissedDependencies.count))",
+                  "Reset dismissed (\(p.dismissedDependencies.count))"
+                )
+              ) {
+                resetDismissedDependencies(for: p)
+              }
+              .buttonStyle(.borderless)
+              .font(.system(size: 10, weight: .medium))
+              .foregroundColor(.teal)
             }
           }
         }
@@ -386,8 +401,8 @@ struct DiscoveryReviewSheet: View {
           color: .blue,
           icon: "doc.text",
           text: store.t(
-            "پاسخ HTML بیش از ۵۱۲ کیلوبایت بود و برش داده شد.",
-            "HTML response exceeded 512 KiB and was truncated."
+            "پاسخ HTML بیش از \(htmlTruncateLimitKiB) کیلوبایت بود و برش داده شد.",
+            "HTML response exceeded \(htmlTruncateLimitKiB) KiB and was truncated."
           )
         )
       }
@@ -875,6 +890,16 @@ struct DiscoveryReviewSheet: View {
         .font(.system(size: 10))
         .foregroundColor(.secondary)
       }
+
+      Button {
+        dismissCandidate(item)
+      } label: {
+        Image(systemName: "eye.slash")
+          .font(.system(size: 11))
+          .foregroundColor(.secondary)
+      }
+      .buttonStyle(.borderless)
+      .help(store.t("نادیده گرفتن این وابستگی در اسکن‌های بعدی", "Dismiss this dependency in future scans"))
     }
     .padding(.horizontal, 10)
     .padding(.vertical, 6)
@@ -1284,6 +1309,7 @@ struct DiscoveryReviewSheet: View {
     do {
       let result = try await StaticScanner.scanActiveRoute(url: urlString, parentHost: effectiveParentHost)
       wafWarning = result.wafSuspected ? (result.wafReason ?? "WAF") : nil
+      htmlTruncateLimitKiB = 512
       htmlTruncated = result.htmlTruncated
       sameHostStylesheets = result.sameHostStylesheetURLs
       mergeClassifications(result.classifications, source: "static")
@@ -1323,6 +1349,7 @@ struct DiscoveryReviewSheet: View {
         parentHost: effectiveParentHost
       )
       wafWarning = (probe.wafSuspected || parsed.wafSuspected) ? (parsed.wafReason ?? "WAF") : nil
+      htmlTruncateLimitKiB = 384
       htmlTruncated = probe.htmlTruncated
       sameHostStylesheets = parsed.sameHostStylesheetURLs
       mergeClassifications(parsed.classifications, source: "direct")
@@ -1378,6 +1405,11 @@ struct DiscoveryReviewSheet: View {
 
   private func startLiveCapture() async {
     guard let host = effectiveParentHost else { return }
+    // Ensure any previous stop_capture completes before starting a new session so it cannot cancel the new one.
+    if let prevStop = stopCaptureTask {
+      await prevStop.value
+      stopCaptureTask = nil
+    }
     scanError = nil
     captureRevertReason = nil
     captureECHWarning = false
@@ -1399,12 +1431,16 @@ struct DiscoveryReviewSheet: View {
       capturePollTask?.cancel()
       let sid = res.sessionID
       capturePollTask = Task {
+        var consecutiveFailures = 0
+        let maxConsecutiveFailures = 3
         while !Task.isCancelled {
           try? await Task.sleep(nanoseconds: 1_000_000_000)
           if Task.isCancelled { break }
           do {
             let poll = try await store.daemonClient.pollCapture(sessionID: sid)
+            consecutiveFailures = 0
             await MainActor.run {
+              guard self.captureSessionID == sid else { return }
               self.capturePhase = poll.phase
               self.captureBaselineRemaining = poll.baselineRemainingSec
               self.captureRemaining = poll.captureRemainingSec
@@ -1424,7 +1460,23 @@ struct DiscoveryReviewSheet: View {
               }
             }
           } catch {
-            break
+            if Task.isCancelled { break }
+            consecutiveFailures += 1
+            if consecutiveFailures >= maxConsecutiveFailures {
+              let errText = (error as? DaemonError)?.localizedMessage(fa: store.fa) ?? error.localizedDescription
+              await MainActor.run {
+                guard self.captureSessionID == sid else { return }
+                self.captureSessionID = nil
+                self.capturePhase = "idle"
+                self.tempApexActive = false
+                self.tempApexDomain = nil
+                self.scanError = self.store.t(
+                  "ارتباط پایش زنده پس از \(maxConsecutiveFailures) تلاش قطع شد: \(errText)",
+                  "Live capture stopped after \(maxConsecutiveFailures) consecutive poll errors: \(errText)"
+                )
+              }
+              break
+            }
           }
         }
       }
@@ -1450,7 +1502,11 @@ struct DiscoveryReviewSheet: View {
     tempApexActive = false
     tempApexDomain = nil
     let client = store.daemonClient
-    Task {
+    let prevStop = stopCaptureTask
+    stopCaptureTask = Task {
+      if let prevStop {
+        await prevStop.value
+      }
       _ = try? await client.stopCapture(sessionID: sid)
     }
   }
@@ -1529,10 +1585,34 @@ struct DiscoveryReviewSheet: View {
 
   private func selectAllSafe() {
     for idx in candidates.indices {
-      if candidates[idx].classification.tier != .excludedKeepOnVPN {
+      let item = candidates[idx]
+      if item.classification.tier != .excludedKeepOnVPN
+        && !item.coveredByBlock
+        && !item.coveredByVPN
+      {
         candidates[idx].selected = true
       }
     }
+  }
+
+  private func dismissCandidate(_ item: ReviewCandidateItem) {
+    let bare = DomainNormalizer.stripWildcard(item.classification.host)
+    candidates.removeAll { $0.id == item.id }
+    guard !bare.isEmpty else { return }
+    if var p = parentRule {
+      var set = Set(p.dismissedDependencies.map { DomainNormalizer.stripWildcard($0) })
+      set.insert(bare)
+      p.dismissedDependencies = set.sorted()
+      store.updateRule(p)
+    } else {
+      pendingDismissedHosts.insert(bare)
+    }
+  }
+
+  private func resetDismissedDependencies(for rule: RuleDTO) {
+    var updated = rule
+    updated.dismissedDependencies = []
+    store.updateRule(updated)
   }
 
   private func clearAllSelection() {
@@ -1570,7 +1650,8 @@ struct DiscoveryReviewSheet: View {
           dnsMode: parentDNS,
           origin: .manual,
           independentlyPinned: true,
-          sourceURL: sanitizedURL
+          sourceURL: sanitizedURL,
+          dismissedDependencies: pendingDismissedHosts.sorted()
         )
         updated.rules.append(newParent)
         parentIDString = newParent.id
@@ -1585,18 +1666,22 @@ struct DiscoveryReviewSheet: View {
       updated.rules[parentIdx].sourceURL = sanitizedURL
     }
 
-    // Record rejected (unchecked) candidates in parent's dismissedDependencies
-    var dismissedSet = Set(updated.rules[parentIdx].dismissedDependencies.map { DomainNormalizer.stripWildcard($0) })
-    for item in candidates where !item.selected {
-      dismissedSet.insert(DomainNormalizer.stripWildcard(item.classification.host))
+    // Preserve any explicitly dismissed items (never auto-dump unchecked candidates!).
+    if !pendingDismissedHosts.isEmpty {
+      var dismissedSet = Set(updated.rules[parentIdx].dismissedDependencies.map { DomainNormalizer.stripWildcard($0) })
+      dismissedSet.formUnion(pendingDismissedHosts)
+      updated.rules[parentIdx].dismissedDependencies = dismissedSet.sorted()
+      pendingDismissedHosts.removeAll()
     }
-    updated.rules[parentIdx].dismissedDependencies = dismissedSet.sorted()
 
-    // Add selected candidates
+    // Add selected candidates (skipping conflicting .block/.vpn rules with a clear warning).
     let via = directProbeUsed ? "direct_probe" : (stageTab == .liveCapture ? "live_capture" : "static_scan")
+    var skippedConflicts: [String] = []
     for item in candidates where item.selected {
       let target = item.effectiveTarget
       let kind = item.effectiveKind
+      let targetBare = DomainNormalizer.stripWildcard(target)
+
       if let existingIdx = updated.rules.firstIndex(where: {
         $0.target == target && $0.action == parentAction
       }) {
@@ -1605,6 +1690,18 @@ struct DiscoveryReviewSheet: View {
         }
         continue
       }
+
+      let hasConflictingRule = updated.rules.contains { existing in
+        existing.action != parentAction
+          && (existing.action == .block || existing.action == .vpn)
+          && (DomainNormalizer.stripWildcard(existing.target) == targetBare
+            || (existing.kind == .domain && targetBare.hasSuffix("." + existing.target)))
+      }
+      if hasConflictingRule || item.coveredByBlock || item.coveredByVPN {
+        skippedConflicts.append(target)
+        continue
+      }
+
       guard updated.rules.count < AppConstants.maxRules else { break }
       let child = RuleDTO(
         target: target,
@@ -1628,6 +1725,13 @@ struct DiscoveryReviewSheet: View {
     updated.rules = RuleGraphValidator.validate(updated.rules).rules
     store.activeProfile = updated
     store.saveSettings()
+    if !skippedConflicts.isEmpty {
+      let list = skippedConflicts.joined(separator: ", ")
+      store.statusBannerMessage = store.t(
+        "موارد دارای تعارض با قوانین Block/VPN رد شدند و اضافه نشدند: \(list)",
+        "Skipped candidate(s) conflicting with existing Block/VPN rules: \(list)"
+      )
+    }
     Task { await store.applyRulesIfArmed() }
     dismiss()
   }
@@ -1660,6 +1764,7 @@ struct DiscoveryReviewSheet: View {
   private func applyBatchSelections() {
     var updated = store.activeProfile
     let now = Date()
+    var skippedConflicts: [String] = []
 
     for res in batchResults {
       guard let selectedTargets = batchSelectedNewTargets[res.ruleID],
@@ -1672,6 +1777,17 @@ struct DiscoveryReviewSheet: View {
       for cls in diff.newCandidates where selectedTargets.contains(cls.suggestedTarget) {
         guard updated.rules.count < AppConstants.maxRules else { break }
         if updated.rules.contains(where: { $0.target == cls.suggestedTarget && $0.action == parent.action }) {
+          continue
+        }
+        let targetBare = DomainNormalizer.stripWildcard(cls.suggestedTarget)
+        let hasConflict = updated.rules.contains { existing in
+          existing.action != parent.action
+            && (existing.action == .block || existing.action == .vpn)
+            && (DomainNormalizer.stripWildcard(existing.target) == targetBare
+              || (existing.kind == .domain && targetBare.hasSuffix("." + existing.target)))
+        }
+        if hasConflict {
+          skippedConflicts.append(cls.suggestedTarget)
           continue
         }
         updated.rules.append(
@@ -1698,6 +1814,13 @@ struct DiscoveryReviewSheet: View {
     updated.rules = RuleGraphValidator.validate(updated.rules).rules
     store.activeProfile = updated
     store.saveSettings()
+    if !skippedConflicts.isEmpty {
+      let list = skippedConflicts.joined(separator: ", ")
+      store.statusBannerMessage = store.t(
+        "موارد دارای تعارض با قوانین Block/VPN رد شدند و اضافه نشدند: \(list)",
+        "Skipped batch candidate(s) conflicting with existing Block/VPN rules: \(list)"
+      )
+    }
     Task { await store.applyRulesIfArmed() }
     dismiss()
   }

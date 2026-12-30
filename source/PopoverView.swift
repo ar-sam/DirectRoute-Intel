@@ -92,6 +92,41 @@ struct PopoverView: View {
       .background(Color.secondary.opacity(0.08))
       .cornerRadius(10)
 
+      // Strict Unlisted (Allowlist-Only) Active Warning Banner
+      if store.settings.strictUnlisted || (store.daemonReachable && store.daemonStatus.strictUnlisted) {
+        HStack(alignment: .top, spacing: 7) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .font(.system(size: 12))
+            .foregroundColor(.red)
+            .padding(.top, 1)
+          VStack(alignment: .leading, spacing: 5) {
+            Text(
+              store.t(
+                "حالت فقط-لیست‌سفید فعال است: همه سایت‌ها و اپلیکیشن‌های خارج از لیست حتی با VPN متصل مسدود می‌شوند.",
+                "Allowlist-only mode is ON: ALL unlisted websites and apps are blocked even while VPN is connected."
+              )
+            )
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundColor(.red)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+              store.setStrictUnlisted(false)
+            } label: {
+              Text(store.t("خاموش کردن", "Turn Off"))
+                .font(.system(size: 10.5, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .controlSize(.small)
+          }
+          Spacer(minLength: 0)
+        }
+        .padding(9)
+        .background(Color.red.opacity(0.12))
+        .cornerRadius(8)
+      }
+
       // Watchdog VPN Block Alert Banner (R6)
       if store.daemonReachable, let alert = store.daemonStatus.vpnBlockAlert {
         VStack(alignment: .leading, spacing: 7) {
