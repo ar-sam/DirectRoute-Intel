@@ -45,6 +45,7 @@ xcrun --sdk macosx swiftc \
     -O \
     -warnings-as-errors \
     -parse-as-library \
+    -lxml2 \
     "$ROOT"/source/*.swift \
     -o "$APP/Contents/MacOS/DirectRoute"
 

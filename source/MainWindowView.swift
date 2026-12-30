@@ -689,6 +689,15 @@ private struct DestinationsSectionView: View {
   @State private var showImportExport = false
   @State private var showNewProfileAlert = false
   @State private var newProfileName = ""
+  @State private var showDiscoverySheet = false
+  @State private var discoveryInitialURL: String? = nil
+  @State private var discoveryParentRule: RuleDTO? = nil
+  @State private var showAuditSheet = false
+  @State private var expandedParentIDs: Set<String> = []
+  @State private var tempApexActive = false
+  @State private var tempApexDomain: String? = nil
+  @State private var pendingDeleteRule: RuleDTO? = nil
+  @State private var pendingDeleteOrphans: [RuleDTO] = []
 
   private var availableGroups: [String] {
     let groups = Set(store.activeProfile.rules.map(\.group))
@@ -702,6 +711,20 @@ private struct DestinationsSectionView: View {
       let matchesQuery = q.isEmpty || rule.target.lowercased().contains(q)
         || rule.group.lowercased().contains(q)
       return matchesGroup && matchesQuery
+    }
+  }
+
+  private var effectivelyEnabledIDs: Set<String> {
+    RuleCompiler.effectivelyEnabledRuleIDs(for: store.activeProfile.rules)
+  }
+
+  /// Rules shown at top level: hides non-independent children whose parent is also visible
+  /// so they appear strictly 1 level under their parent when expanded.
+  private var topLevelRules: [RuleDTO] {
+    let visibleUUIDs = Set(filteredRules.compactMap { UUID(uuidString: $0.id) })
+    return filteredRules.filter { rule in
+      guard !rule.independentlyPinned, !rule.parentRuleIDs.isEmpty else { return true }
+      return !rule.parentRuleIDs.contains(where: { visibleUUIDs.contains($0) })
     }
   }
 
@@ -752,6 +775,28 @@ private struct DestinationsSectionView: View {
         .help(store.t("ساخت پروفایل جدید", "New profile"))
 
         if store.destinationsTab == .domains {
+          Text("\(store.totalRuleCount) / \(AppConstants.maxRules)")
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .foregroundColor(
+              store.totalRuleCount >= Int(Double(AppConstants.maxRules) * 0.9) ? .orange : .secondary
+            )
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.secondary.opacity(0.09))
+            .cornerRadius(6)
+            .environment(\.layoutDirection, .leftToRight)
+
+          Button {
+            showAuditSheet = true
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: "checklist")
+              Text(store.t("ممیزی و به‌روزرسانی قوانین موجود", "Audit & Upgrade"))
+            }
+            .font(.system(size: 12))
+          }
+          .buttonStyle(.bordered)
+
           Button {
             showImportExport = true
           } label: {
@@ -819,6 +864,38 @@ private struct DestinationsSectionView: View {
           .buttonStyle(.borderedProminent)
           .tint(.teal)
           .disabled(newRuleTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+          Button {
+            discoveryParentRule = nil
+            let trimmed = newRuleTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+            discoveryInitialURL = trimmed.isEmpty ? nil : trimmed
+            showDiscoverySheet = true
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: "sparkles")
+              Text(store.t("افزودن + کشف وابستگی‌ها", "Add + Discover"))
+            }
+            .font(.system(size: 12))
+          }
+          .buttonStyle(.bordered)
+        }
+
+        if tempApexActive {
+          HStack(spacing: 8) {
+            Image(systemName: "record.circle")
+              .foregroundColor(.orange)
+            Text(
+              store.t(
+                "قانون موقت مستقیم برای پایش زنده فعال است: \(tempApexDomain ?? "") (با توقف یا بستن پنجره بازگردانده می‌شود)",
+                "Temporary direct apex active for live capture: \(tempApexDomain ?? "") (auto-reverts on stop or dismiss)"
+              )
+            )
+            .font(.system(size: 11, weight: .medium))
+            Spacer()
+          }
+          .padding(9)
+          .background(Color.orange.opacity(0.12))
+          .cornerRadius(8)
         }
 
         HStack(spacing: 10) {
@@ -991,8 +1068,63 @@ private struct DestinationsSectionView: View {
       } else {
         ScrollView {
           LazyVStack(spacing: 6) {
-            ForEach(filteredRules) { rule in
-              RuleRowView(store: store, rule: rule)
+            let effIDs = effectivelyEnabledIDs
+            let allRules = store.activeProfile.rules
+            ForEach(topLevelRules) { rule in
+              let children = RuleCompiler.directChildren(of: rule.id, in: allRules)
+              let isExpanded = expandedParentIDs.contains(rule.id)
+              VStack(spacing: 4) {
+                RuleRowView(
+                  store: store,
+                  rule: rule,
+                  isChildRow: false,
+                  effectivelyEnabled: effIDs.contains(rule.id),
+                  directChildCount: children.count,
+                  isExpanded: isExpanded,
+                  onToggleExpand: {
+                    if isExpanded {
+                      expandedParentIDs.remove(rule.id)
+                    } else {
+                      expandedParentIDs.insert(rule.id)
+                    }
+                  },
+                  onScanDependencies: {
+                    discoveryParentRule = rule
+                    discoveryInitialURL = rule.sourceURL
+                      ?? "https://\(DomainNormalizer.stripWildcard(rule.target))/"
+                    showDiscoverySheet = true
+                  },
+                  onRequestDelete: {
+                    let orphans = store.unsharedOrphans(deleting: rule.id)
+                    if orphans.isEmpty {
+                      store.deleteRule(id: rule.id)
+                    } else {
+                      pendingDeleteRule = rule
+                      pendingDeleteOrphans = orphans
+                    }
+                  }
+                )
+
+                if isExpanded && !children.isEmpty {
+                  ForEach(children) { child in
+                    RuleRowView(
+                      store: store,
+                      rule: child,
+                      isChildRow: true,
+                      effectivelyEnabled: effIDs.contains(child.id),
+                      directChildCount: 0,
+                      isExpanded: false,
+                      onToggleExpand: {},
+                      onScanDependencies: nil,
+                      onRequestDelete: {
+                        store.deleteRule(id: child.id)
+                      }
+                    )
+                    .padding(.leading, store.fa ? 0 : 28)
+                    .padding(.trailing, store.fa ? 28 : 0)
+                  }
+                }
+              }
             }
           }
           .padding(.vertical, 2)
@@ -1027,6 +1159,80 @@ private struct DestinationsSectionView: View {
     .padding(22)
     .sheet(isPresented: $showImportExport) {
       ImportExportSheet(store: store)
+    }
+    .sheet(isPresented: $showDiscoverySheet) {
+      DiscoveryReviewSheet(
+        store: store,
+        mode: .discover(initialURL: discoveryInitialURL, parentRule: discoveryParentRule),
+        tempApexActive: $tempApexActive,
+        tempApexDomain: $tempApexDomain
+      )
+    }
+    .sheet(isPresented: $showAuditSheet) {
+      DiscoveryReviewSheet(
+        store: store,
+        mode: .audit,
+        tempApexActive: $tempApexActive,
+        tempApexDomain: $tempApexDomain
+      )
+    }
+    .confirmationDialog(
+      store.t(
+        "حذف «\(pendingDeleteRule?.target ?? "")» دارای \(pendingDeleteOrphans.count) وابستگی اختصاصی است",
+        "Deleting \"\(pendingDeleteRule?.target ?? "")\" affects \(pendingDeleteOrphans.count) unshared auto-discovered rule(s)"
+      ),
+      isPresented: Binding(
+        get: { pendingDeleteRule != nil },
+        set: { if !$0 { pendingDeleteRule = nil; pendingDeleteOrphans = [] } }
+      ),
+      titleVisibility: .visible
+    ) {
+      Button(
+        store.t(
+          "حذف والد و \(pendingDeleteOrphans.count) وابستگی اختصاصی",
+          "Delete Parent & \(pendingDeleteOrphans.count) Unshared Children"
+        ),
+        role: .destructive
+      ) {
+        if let parent = pendingDeleteRule {
+          let orphanIDs = Set(pendingDeleteOrphans.map(\.id))
+          var updated = store.activeProfile
+          updated.rules.removeAll { $0.id == parent.id || orphanIDs.contains($0.id) }
+          updated.rules = RuleGraphValidator.validate(updated.rules).rules
+          store.activeProfile = updated
+          store.saveSettings()
+          Task { await store.applyRulesIfArmed() }
+        }
+        pendingDeleteRule = nil
+        pendingDeleteOrphans = []
+      }
+
+      Button(
+        store.t(
+          "فقط حذف والد (نگهداری وابستگی‌ها)",
+          "Delete Parent Only (Keep Children)"
+        )
+      ) {
+        if let parent = pendingDeleteRule {
+          let orphanIDs = Set(pendingDeleteOrphans.map(\.id))
+          var updated = store.activeProfile
+          for idx in updated.rules.indices where orphanIDs.contains(updated.rules[idx].id) {
+            updated.rules[idx].independentlyPinned = true
+          }
+          updated.rules.removeAll { $0.id == parent.id }
+          updated.rules = RuleGraphValidator.validate(updated.rules).rules
+          store.activeProfile = updated
+          store.saveSettings()
+          Task { await store.applyRulesIfArmed() }
+        }
+        pendingDeleteRule = nil
+        pendingDeleteOrphans = []
+      }
+
+      Button(store.t("انصراف", "Cancel"), role: .cancel) {
+        pendingDeleteRule = nil
+        pendingDeleteOrphans = []
+      }
     }
     .alert(store.t("پروفایل جدید", "New Profile"), isPresented: $showNewProfileAlert) {
       TextField(store.t("نام پروفایل", "Profile name"), text: $newProfileName)
@@ -1587,6 +1793,13 @@ private struct DiscoveredAppRowView: View {
 private struct RuleRowView: View {
   @ObservedObject var store: Store
   let rule: RuleDTO
+  var isChildRow: Bool = false
+  var effectivelyEnabled: Bool = true
+  var directChildCount: Int = 0
+  var isExpanded: Bool = false
+  var onToggleExpand: () -> Void = {}
+  var onScanDependencies: (() -> Void)? = nil
+  var onRequestDelete: (() -> Void)? = nil
   @State private var showCDNInfo = false
   @State private var showEditPopover = false
   @State private var editTarget = ""
@@ -1598,6 +1811,30 @@ private struct RuleRowView: View {
 
   var body: some View {
     HStack(spacing: 10) {
+      if !isChildRow && directChildCount > 0 {
+        Button {
+          onToggleExpand()
+        } label: {
+          HStack(spacing: 2) {
+            Image(
+              systemName: isExpanded
+                ? "chevron.down"
+                : (store.fa ? "chevron.left" : "chevron.right")
+            )
+            .font(.system(size: 10, weight: .semibold))
+            Text("\(directChildCount)")
+              .font(.system(size: 9, weight: .semibold, design: .monospaced))
+          }
+          .foregroundColor(.teal)
+          .padding(.horizontal, 4)
+          .padding(.vertical, 2)
+          .background(Color.teal.opacity(0.1))
+          .cornerRadius(4)
+        }
+        .buttonStyle(.plain)
+        .help(store.t("نمایش یا پنهان‌کردن وابستگی‌ها", "Show or hide direct dependencies"))
+      }
+
       Toggle(
         "",
         isOn: Binding(
@@ -1615,8 +1852,21 @@ private struct RuleRowView: View {
 
       Text(rule.target)
         .font(.system(size: 13, design: .monospaced))
+        .lineLimit(1)
+        .truncationMode(.head)
         .textSelection(.enabled)
-        .foregroundColor(rule.enabled ? .primary : .secondary)
+        .foregroundColor(effectivelyEnabled ? .primary : .secondary)
+        .environment(\.layoutDirection, .leftToRight)
+
+      if rule.enabled && !effectivelyEnabled {
+        Text(store.t("والد خاموش", "Parent off"))
+          .font(.system(size: 9, weight: .medium))
+          .padding(.horizontal, 5)
+          .padding(.vertical, 1)
+          .background(Color.secondary.opacity(0.14))
+          .foregroundColor(.secondary)
+          .cornerRadius(4)
+      }
 
       // Kind Badge (Domain + Subdomains / Exact Only / *.Subdomain / IP / CIDR)
       if rule.kind == .domain || rule.kind == .exact {
@@ -1716,6 +1966,22 @@ private struct RuleRowView: View {
       }
       .labelsHidden()
       .frame(width: 102)
+
+      if let onScanDependencies, rule.kind == .domain || rule.kind == .exact {
+        Button {
+          onScanDependencies()
+        } label: {
+          HStack(spacing: 3) {
+            Image(systemName: "sparkle.magnifyingglass")
+              .font(.system(size: 10))
+            Text(store.t("اسکن وابستگی‌ها", "Scan"))
+              .font(.system(size: 10, weight: .medium))
+          }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .help(store.t("کشف وابستگی‌های این دامنه", "Discover dependencies for this rule"))
+      }
 
       Button {
         editTarget = rule.target
@@ -1819,7 +2085,11 @@ private struct RuleRowView: View {
       }
 
       Button {
-        store.deleteRule(id: rule.id)
+        if let onRequestDelete {
+          onRequestDelete()
+        } else {
+          store.deleteRule(id: rule.id)
+        }
       } label: {
         Image(systemName: "trash")
           .foregroundColor(.secondary)

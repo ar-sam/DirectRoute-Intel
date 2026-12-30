@@ -152,4 +152,79 @@ enum L10n {
       )
     }
   }
+
+  // MARK: - v6 Dependency Discovery Labels
+
+  static func riskTierLabel(_ tier: DomainRiskTier, fa: Bool) -> String {
+    switch tier {
+    case .dedicatedSisterAsset:
+      return t(fa, "پیشنهادی (دارایی اختصاصی)", "Recommended (Dedicated Asset)")
+    case .sharedMultiTenantInfra:
+      return t(fa, "نیازمند بررسی (زیرساخت مشترک)", "Needs Review (Shared Infra)")
+    case .paymentGateway:
+      return t(fa, "نیازمند بررسی (درگاه پرداخت)", "Needs Review (Payment Gateway)")
+    case .thirdPartyStandard:
+      return t(fa, "نیازمند بررسی (شخص ثالث)", "Needs Review (Third-Party)")
+    case .excludedKeepOnVPN:
+      return t(fa, "مستثنا (روی VPN بماند)", "Excluded (Keep on VPN)")
+    }
+  }
+
+  static func riskBadgeLabel(_ tier: DomainRiskTier, fa: Bool) -> String {
+    switch tier {
+    case .dedicatedSisterAsset:
+      return t(fa, "اختصاصی", "Dedicated")
+    case .sharedMultiTenantInfra:
+      return t(fa, "زیرساخت مشترک", "Shared Infra")
+    case .paymentGateway:
+      return t(fa, "درگاه پرداخت", "Payment")
+    case .thirdPartyStandard:
+      return t(fa, "شخص ثالث", "Third-Party")
+    case .excludedKeepOnVPN:
+      return t(fa, "VPN", "VPN")
+    }
+  }
+
+  static func discoveryReasonLabel(_ key: String, fa: Bool) -> String {
+    switch key {
+    case "dedicated_sister_asset":
+      return t(fa, "دامنه خواهر اختصاصی سایت والد", "Dedicated sister domain for parent site")
+    case "same_registrable_domain":
+      return t(fa, "هم‌دامنه با سایت والد", "Same registrable domain as parent")
+    case "shared_multi_tenant_infra":
+      return t(fa, "CDN/فضای ابری اشتراکی؛ حالت دقیق توصیه می‌شود", "Shared CDN/cloud; Exact Host recommended")
+    case "payment_gateway":
+      return t(fa, "درگاه پرداخت یا سامانه بانکی", "Payment gateway or banking portal")
+    case "excluded_keep_on_vpn":
+      return t(fa, "شبکه اجتماعی یا ردیاب؛ پیش‌فرض روی VPN می‌ماند", "Social or tracker; kept on VPN by default")
+    default:
+      return t(fa, "وابستگی شخص ثالث", "Third-party dependency")
+    }
+  }
+
+  static func auditFindingLabel(_ kind: AuditFindingKind, fa: Bool) -> String {
+    switch kind {
+    case .redundantSubdomain:
+      return t(fa, "زیردامنه تکراری", "Redundant Subdomain")
+    case .legacyUnlinkedSibling:
+      return t(fa, "دارایی خواهر بدون پیوند", "Unlinked Sister Asset")
+    case .riskySharedInfraOrTracker:
+      return t(fa, "دامنه اشتراکی یا ردیاب پرریسک", "Risky Shared Infra / Tracker")
+    case .precedenceConflict:
+      return t(fa, "تعارض اولویت", "Precedence Conflict")
+    }
+  }
+
+  static func conflictKindLabel(_ kind: RuleConflict.Kind, fa: Bool) -> String {
+    switch kind {
+    case .shadowedByBlock:
+      return t(fa, "پوشش‌داده‌شده توسط قانون مسدود (Block)", "Shadowed by Block rule")
+    case .shadowedByExact:
+      return t(fa, "پوشش‌داده‌شده توسط قانون دقیق (Exact)", "Shadowed by Exact rule")
+    case .shadowedByLongerSuffix:
+      return t(fa, "تحت تأثیر پسوند طولانی‌تر", "Overridden by longer suffix")
+    case .duplicateTargetDifferentAction:
+      return t(fa, "مقصد تکراری با اقدام متفاوت", "Duplicate target with different action")
+    }
+  }
 }
