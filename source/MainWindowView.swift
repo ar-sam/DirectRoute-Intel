@@ -698,6 +698,7 @@ private struct DestinationsSectionView: View {
   @State private var tempApexDomain: String? = nil
   @State private var pendingDeleteRule: RuleDTO? = nil
   @State private var pendingDeleteOrphans: [RuleDTO] = []
+  @State private var showStrictUnlistedAlert = false
 
   private var availableGroups: [String] {
     let groups = Set(store.activeProfile.rules.map(\.group))
@@ -1131,16 +1132,22 @@ private struct DestinationsSectionView: View {
         }
       }
 
-      // Strict Unlisted Footer Option
+      // Strict Unlisted (Allowlist-Only Mode) Footer Option
       HStack {
         Toggle(
           store.t(
-            "مسدود کردن دامنه‌های ناشناخته هنگام قطع VPN (حالت سخت‌گیرانه)",
-            "Fail-closed: block unlisted traffic if VPN drops (Strict Mode)"
+            "مسدودسازی دائمی همه ترافیک خارج از لیست (حالت فقط-لیست‌سفید؛ نیازمند قوانین Force VPN)",
+            "Always block ALL unlisted traffic (allowlist-only mode; requires Force VPN rules)"
           ),
           isOn: Binding(
             get: { store.settings.strictUnlisted },
-            set: { store.setStrictUnlisted($0) }
+            set: { newValue in
+              if newValue && store.enabledVPNRuleCount == 0 {
+                showStrictUnlistedAlert = true
+              } else {
+                store.setStrictUnlisted(newValue)
+              }
+            }
           )
         )
         .font(.system(size: 12))
@@ -1157,6 +1164,28 @@ private struct DestinationsSectionView: View {
       }
     }
     .padding(22)
+    .alert(
+      store.t(
+        "هشدار: حالت فقط-لیست‌سفید بدون قانون Force VPN",
+        "Warning: Allowlist-Only Mode With No Force VPN Rules"
+      ),
+      isPresented: $showStrictUnlistedAlert
+    ) {
+      Button(store.t("رفتن به تنظیمات (Strict Kill-Switch)", "Open Settings (Strict Kill-Switch)")) {
+        store.selectedSection = .compatibility
+      }
+      Button(store.t("فعال‌سازی با مسئولیت خودم", "Enable Anyway"), role: .destructive) {
+        store.setStrictUnlisted(true)
+      }
+      Button(store.t("انصراف", "Cancel"), role: .cancel) {}
+    } message: {
+      Text(
+        store.t(
+          "این گزینه تمام وب‌سایت‌ها و اپلیکیشن‌های خارج از لیست را حتی هنگام اتصال VPN مسدود می‌کند. از آنجا که هیچ قانون فعال Force VPN ندارید، دسترسی به سایر سایت‌ها قطع می‌شود. برای محافظت هنگام قطع VPN، از Strict Kill-Switch در بخش تنظیمات استفاده کنید.",
+          "This option blocks ALL unlisted websites and apps even while your VPN is connected. Because you have zero enabled Force VPN rules, enabling it can cut off access to the rest of the internet. For VPN-drop protection instead, use Strict Kill-Switch in Settings."
+        )
+      )
+    }
     .sheet(isPresented: $showImportExport) {
       ImportExportSheet(store: store)
     }
@@ -3244,6 +3273,35 @@ private struct AdvisoryBannersView: View {
 
   var body: some View {
     Group {
+      if store.settings.strictUnlisted || (store.daemonReachable && store.daemonStatus.strictUnlisted) {
+        HStack(alignment: .center, spacing: 10) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .foregroundColor(.red)
+          Text(
+            store.t(
+              "حالت فقط-لیست‌سفید (strictUnlisted) فعال است: تمام ترافیک خارج از لیست حتی هنگام اتصال VPN مسدود می‌شود.",
+              "Allowlist-only mode (strictUnlisted) is ON: ALL unlisted websites and apps are blocked even while VPN is connected."
+            )
+          )
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundColor(.red)
+          .fixedSize(horizontal: false, vertical: true)
+          Spacer()
+          Button {
+            store.setStrictUnlisted(false)
+          } label: {
+            Text(store.t("خاموش کردن", "Turn Off"))
+              .font(.system(size: 11, weight: .semibold))
+          }
+          .buttonStyle(.borderedProminent)
+          .tint(.red)
+          .controlSize(.small)
+        }
+        .padding(12)
+        .background(Color.red.opacity(0.12))
+        .cornerRadius(10)
+      }
+
       if store.daemonReachable, let alert = store.daemonStatus.vpnBlockAlert {
         VStack(alignment: .leading, spacing: 8) {
           HStack(alignment: .top, spacing: 10) {

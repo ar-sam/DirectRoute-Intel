@@ -51,13 +51,16 @@ enum RuleGraphValidator {
       let selfUUID = UUID(uuidString: rules[i].id)
       var seen = Set<UUID>()
       var cleanedParents: [UUID] = []
+      var strippedForRule = 0
       for pid in rules[i].parentRuleIDs {
         if let selfUUID, pid == selfUUID {
           strippedSelf += 1
+          strippedForRule += 1
           continue
         }
         guard idToIndex[pid] != nil else {
           strippedDangling += 1
+          strippedForRule += 1
           continue
         }
         if seen.insert(pid).inserted {
@@ -65,6 +68,10 @@ enum RuleGraphValidator {
         }
       }
       rules[i].parentRuleIDs = cleanedParents
+      // Safe invariant: never silently auto-enable an unpinned child orphaned by stripping dangling/self edges.
+      if strippedForRule > 0 && !rules[i].independentlyPinned && cleanedParents.isEmpty {
+        rules[i].enabled = false
+      }
     }
 
     // Break cycles in the parent -> child graph (edge: child -> parent for dependency traversal).

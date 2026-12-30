@@ -136,6 +136,27 @@ enum BatchScanner {
     allRules: [RuleDTO],
     scanHandler: @escaping @Sendable (RuleDTO) async throws -> StaticScanResult
   ) async -> BatchScanItemResult {
+    let targetBare = DomainNormalizer.stripWildcard(rule.target)
+    if URLSanitizer.isDisallowedScanHost(targetBare) {
+      return BatchScanItemResult(
+        ruleID: rule.id,
+        target: rule.target,
+        diff: nil,
+        wafSuspected: false,
+        wafReason: nil,
+        errorMessage: "Disallowed scan host: \(targetBare)"
+      )
+    }
+    if let sourceURL = rule.sourceURL, !URLSanitizer.isSafePublicURL(sourceURL) {
+      return BatchScanItemResult(
+        ruleID: rule.id,
+        target: rule.target,
+        diff: nil,
+        wafSuspected: false,
+        wafReason: nil,
+        errorMessage: "Disallowed source URL host"
+      )
+    }
     do {
       let res = try await scanHandler(rule)
       let diff = buildDiff(for: rule, discoveredHosts: res.extractedHosts, allRules: allRules)

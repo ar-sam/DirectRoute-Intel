@@ -90,8 +90,9 @@ enum OfflineRuleAuditor {
       }
     }
 
-    // 3. Risky enabled `.domain` rules targeting shared multi-tenant infra or excluded trackers/socials.
-    for rule in rules where rule.enabled && (rule.kind == .domain || rule.kind == .wildcard) {
+    // 3. Risky enabled `.direct` suffix rules targeting shared multi-tenant infra or excluded trackers/socials.
+    //    Do NOT flag `.block` or `.vpn` rules.
+    for rule in rules where rule.enabled && rule.action == .direct && (rule.kind == .domain || rule.kind == .wildcard) {
       let cls = DomainClassifier.classify(rule.target)
       if cls.tier == .sharedMultiTenantInfra || cls.tier == .excludedKeepOnVPN {
         findings.append(

@@ -21,6 +21,7 @@ struct StaticScanResult: Equatable, Sendable {
 enum StaticScannerError: Error, Equatable, Sendable {
   case invalidURL
   case unsupportedScheme
+  case disallowedHost(String)
   case tooManyRedirects
   case crossHostRedirect
   case httpsDowngrade
@@ -40,20 +41,34 @@ enum StaticScanner {
     "preconnect", "dns-prefetch", "icon", "shortcut", "apple-touch-icon",
   ]
 
-  private static let wafBodySignatures: [(token: String, label: String)] = [
+  /// Concrete challenge signatures that indicate WAF even on HTTP 200.
+  private static let wafStrongBodySignatures: [(token: String, label: String)] = [
     ("checking your browser", "Cloudflare browser check"),
     ("just a moment...", "Cloudflare challenge"),
+    ("just a moment", "Cloudflare challenge"),
     ("attention required! | cloudflare", "Cloudflare block"),
+    ("attention required", "Cloudflare block"),
     ("/cdn-cgi/challenge-platform/", "Cloudflare challenge platform"),
     ("cf-chl-", "Cloudflare JS challenge"),
-    ("arvancloud", "ArvanCloud WAF"),
     ("ar-captcha", "ArvanCloud captcha"),
-    ("اروان کلود", "ArvanCloud WAF"),
     ("در حال بررسی مرورگر", "ArvanCloud browser check"),
   ]
 
+  /// Brand tokens that commonly appear in healthy page footers (e.g. "Powered by ArvanCloud").
+  /// Only treated as WAF when paired with HTTP >= 400 or a concrete challenge phrase.
+  private static let wafBrandBodySignatures: [(token: String, label: String)] = [
+    ("arvancloud", "ArvanCloud WAF"),
+    ("اروان کلود", "ArvanCloud WAF"),
+  ]
+
+  private static let wafChallengePhrases: [String] = [
+    "captcha", "challenge", "verify you are human", "browser check",
+    "access denied", "rate limit", "too many requests", "ddos protection",
+    "کپچا", "چالش", "بررسی مرورگر", "تایید هویت", "دسترسی محدود",
+  ]
+
   /// Scans a URL over the active route using an ephemeral URLSession (no cookies/cache).
-  /// Never performs a direct probe.
+  /// Never performs a direct probe. Rejects raw IPs, localhost, .local, and single-label hosts.
   static func scanActiveRoute(url rawURL: String, parentHost: String? = nil) async throws -> StaticScanResult {
     guard let startURL = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
       let scheme = startURL.scheme?.lowercased(),
@@ -62,6 +77,9 @@ enum StaticScanner {
       !startHost.isEmpty
     else {
       throw StaticScannerError.invalidURL
+    }
+    guard !URLSanitizer.isDisallowedScanHost(startHost) else {
+      throw StaticScannerError.disallowedHost(startHost)
     }
 
     let config = URLSessionConfiguration.ephemeral
@@ -87,9 +105,9 @@ enum StaticScanner {
     var req = URLRequest(url: startURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: requestTimeout)
     req.httpMethod = "GET"
 
-    let (data, response): (Data, URLResponse)
+    let (asyncBytes, response): (URLSession.AsyncBytes, URLResponse)
     do {
-      (data, response) = try await session.data(for: req)
+      (asyncBytes, response) = try await session.bytes(for: req)
     } catch {
       if let redirectErr = delegate.lastRedirectError {
         throw redirectErr
@@ -101,8 +119,24 @@ enum StaticScanner {
       throw StaticScannerError.invalidResponse
     }
 
-    let truncated = data.count > maxBodyBytes
-    let cappedData = truncated ? data.prefix(maxBodyBytes) : data[...]
+    var cappedData = Data()
+    cappedData.reserveCapacity(min(maxBodyBytes, 64 * 1024))
+    var truncated = false
+    do {
+      for try await byte in asyncBytes {
+        if cappedData.count >= maxBodyBytes {
+          truncated = true
+          break
+        }
+        cappedData.append(byte)
+      }
+    } catch {
+      if let redirectErr = delegate.lastRedirectError {
+        throw redirectErr
+      }
+      throw StaticScannerError.networkFailure(error.localizedDescription)
+    }
+
     let bodyString = String(data: cappedData, encoding: .utf8)
       ?? String(data: cappedData, encoding: .isoLatin1)
       ?? ""
@@ -184,14 +218,27 @@ enum StaticScanner {
       if headers["ar-ray"] != nil || headers.keys.contains(where: { $0.hasPrefix("x-ar-") }) {
         return WAFCheckResult(suspected: true, reason: "ArvanCloud HTTP \(statusCode)")
       }
-      for sig in wafBodySignatures where lowerBody.contains(sig.token) {
+      for sig in wafStrongBodySignatures where lowerBody.contains(sig.token) {
+        return WAFCheckResult(suspected: true, reason: "\(sig.label) (HTTP \(statusCode))")
+      }
+      for sig in wafBrandBodySignatures where lowerBody.contains(sig.token) {
         return WAFCheckResult(suspected: true, reason: "\(sig.label) (HTTP \(statusCode))")
       }
       return WAFCheckResult(suspected: true, reason: "HTTP \(statusCode) — possible WAF challenge")
     }
 
-    for sig in wafBodySignatures where lowerBody.contains(sig.token) {
+    for sig in wafStrongBodySignatures where lowerBody.contains(sig.token) {
       return WAFCheckResult(suspected: true, reason: sig.label)
+    }
+
+    let hasChallengePhrase = wafChallengePhrases.contains { lowerBody.contains($0) }
+    if statusCode >= 400 || hasChallengePhrase {
+      for sig in wafBrandBodySignatures where lowerBody.contains(sig.token) {
+        return WAFCheckResult(
+          suspected: true,
+          reason: statusCode >= 400 ? "\(sig.label) (HTTP \(statusCode))" : sig.label
+        )
+      }
     }
 
     return WAFCheckResult(suspected: false, reason: nil)
@@ -508,12 +555,25 @@ enum StaticScanner {
   }
 }
 
-private final class SameHostRedirectDelegate: NSObject, URLSessionTaskDelegate {
+private final class SameHostRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
   private let allowedHost: String
   private let startedWithHTTPS: Bool
   private let maxRedirects: Int
+  private let lock = NSLock()
   private var redirectCount = 0
-  private(set) var lastRedirectError: StaticScannerError?
+  private var _lastRedirectError: StaticScannerError?
+
+  var lastRedirectError: StaticScannerError? {
+    lock.lock()
+    defer { lock.unlock() }
+    return _lastRedirectError
+  }
+
+  private func setRedirectError(_ err: StaticScannerError) {
+    lock.lock()
+    _lastRedirectError = err
+    lock.unlock()
+  }
 
   init(allowedHost: String, startedWithHTTPS: Bool, maxRedirects: Int) {
     self.allowedHost = Self.stripWWW(allowedHost)
@@ -528,9 +588,12 @@ private final class SameHostRedirectDelegate: NSObject, URLSessionTaskDelegate {
     newRequest request: URLRequest,
     completionHandler: @escaping (URLRequest?) -> Void
   ) {
+    lock.lock()
     redirectCount += 1
-    if redirectCount > maxRedirects {
-      lastRedirectError = .tooManyRedirects
+    let exceeded = redirectCount > maxRedirects
+    lock.unlock()
+    if exceeded {
+      setRedirectError(.tooManyRedirects)
       completionHandler(nil)
       return
     }
@@ -538,22 +601,27 @@ private final class SameHostRedirectDelegate: NSObject, URLSessionTaskDelegate {
       let scheme = nextURL.scheme?.lowercased(),
       let nextHost = nextURL.host?.lowercased()
     else {
-      lastRedirectError = .invalidURL
+      setRedirectError(.invalidURL)
       completionHandler(nil)
       return
     }
     if scheme != "http" && scheme != "https" {
-      lastRedirectError = .unsupportedScheme
+      setRedirectError(.unsupportedScheme)
       completionHandler(nil)
       return
     }
     if startedWithHTTPS && scheme == "http" {
-      lastRedirectError = .httpsDowngrade
+      setRedirectError(.httpsDowngrade)
+      completionHandler(nil)
+      return
+    }
+    if URLSanitizer.isDisallowedScanHost(nextHost) {
+      setRedirectError(.disallowedHost(nextHost))
       completionHandler(nil)
       return
     }
     if Self.stripWWW(nextHost) != allowedHost {
-      lastRedirectError = .crossHostRedirect
+      setRedirectError(.crossHostRedirect)
       completionHandler(nil)
       return
     }
