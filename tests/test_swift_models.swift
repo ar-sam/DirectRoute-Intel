@@ -221,7 +221,7 @@ struct SwiftModelsTestRunner {
 
     let reencodedData = try JSONEncoder().encode(decoded)
     let rawObj = try JSONSerialization.jsonObject(with: reencodedData) as? [String: Any]
-    checkEqual(rawObj?["schemaVersion"] as? Int, 5, "re-encoded schemaVersion is 5")
+    checkEqual(rawObj?["schemaVersion"] as? Int, 6, "re-encoded schemaVersion is 6")
     checkEqual(rawObj?["strictUnlisted"] as? Bool, true, "re-encoded strictUnlisted preserved")
     checkEqual(rawObj?["launchAtLogin"] as? Bool, false, "re-encoded launchAtLogin preserved")
     checkEqual(rawObj?["autoEnableOnLaunch"] as? Bool, false, "re-encoded autoEnableOnLaunch preserved")
@@ -470,7 +470,7 @@ struct SwiftModelsTestRunner {
     checkEqual(v4Migrated.profiles[0].excludedApps, [], "v4->v5 defaults excludedApps to empty array")
     let reencoded = try JSONEncoder().encode(v4Migrated)
     let raw = try JSONSerialization.jsonObject(with: reencoded) as? [String: Any]
-    checkEqual(raw?["schemaVersion"] as? Int, 5, "v4->v5 re-encodes schemaVersion as 5")
+    checkEqual(raw?["schemaVersion"] as? Int, 6, "v4->v6 re-encodes schemaVersion as 6")
 
     // ExcludedAppDTO round-trip encoding/decoding
     let dto = ExcludedAppDTO(

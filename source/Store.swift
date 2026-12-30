@@ -61,9 +61,14 @@ final class Store: ObservableObject {
   let verifier = EgressVerifier()
   var onMenuChange: (() -> Void)?
 
+  private var loadedSchemaTooNew = false
+
   private let fm = FileManager.default
   private let appSupportDir: URL
   private let settingsURL: URL
+  private var settingsV5BackupURL: URL {
+    appSupportDir.appendingPathComponent("settings.v5.backup.json")
+  }
   private var pathMonitor: NWPathMonitor?
   private var pathUpdateDebounceTask: Task<Void, Never>?
   private var eventStream: EventStreamHandle?
@@ -216,7 +221,52 @@ final class Store: ObservableObject {
     return nil
   }
 
-  // MARK: - Persistence & v0.6.0 Migration
+  // MARK: - Persistence & v0.6.0 -> v6 Atomic Migration
+
+  /// Writes `data` atomically with `fsync` before renaming into place.
+  nonisolated static func writeFileAtomicallyWithFsync(data: Data, to destination: URL) throws {
+    let dir = destination.deletingLastPathComponent()
+    let tmpURL = dir.appendingPathComponent(".\(destination.lastPathComponent).tmp.\(UUID().uuidString)")
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+    let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+    guard fd >= 0 else {
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    var writeError: Error?
+    data.withUnsafeBytes { rawBuf in
+      guard let base = rawBuf.baseAddress else { return }
+      var sent = 0
+      while sent < rawBuf.count {
+        let n = Darwin.write(fd, base.advanced(by: sent), rawBuf.count - sent)
+        if n > 0 {
+          sent += n
+        } else if n < 0 && errno == EINTR {
+          continue
+        } else {
+          writeError = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+          break
+        }
+      }
+    }
+    if writeError == nil && Darwin.fsync(fd) != 0 {
+      writeError = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    Darwin.close(fd)
+
+    if let writeError {
+      try? fm.removeItem(at: tmpURL)
+      throw writeError
+    }
+
+    if Darwin.rename(tmpURL.path, destination.path) != 0 {
+      let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      try? fm.removeItem(at: tmpURL)
+      throw err
+    }
+    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+  }
 
   private func loadAndMigrateSettings() {
     do {
@@ -233,11 +283,29 @@ final class Store: ObservableObject {
       let rawJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
       let rawSchema = rawJSON?["schemaVersion"] as? Int
 
-      let decoded = try JSONDecoder().decode(AppSettings.self, from: data)
+      // Refuse destructive overwrite if settings file comes from a newer schema version.
+      if let rawSchema, rawSchema > AppSettings.currentSchemaVersion {
+        self.loadedSchemaTooNew = true
+        if let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
+          self.settings = decoded
+        }
+        statusBannerMessage = t(
+          "فایل تنظیمات توسط نسخه جدیدتری (schema \(rawSchema)) ساخته شده است؛ برای جلوگیری از از دست رفتن داده‌ها، بازنویسی خودکار غیرفعال شد.",
+          "Settings file uses a newer schema version (\(rawSchema)); automatic overwrite was disabled to prevent data loss.")
+        return
+      }
+
+      var decoded = try JSONDecoder().decode(AppSettings.self, from: data)
+      for pIdx in decoded.profiles.indices {
+        decoded.profiles[pIdx].rules = RuleGraphValidator.validate(decoded.profiles[pIdx].rules).rules
+      }
       self.settings = decoded
 
       if rawSchema == nil || rawSchema! < AppSettings.currentSchemaVersion {
-        // Persist migrated v5 settings (v1/v2/v3/v4 -> v5)
+        // Atomic v5 (or older) backup with fsync BEFORE writing migrated v6 settings.
+        if !fm.fileExists(atPath: settingsV5BackupURL.path) {
+          try Self.writeFileAtomicallyWithFsync(data: data, to: settingsV5BackupURL)
+        }
         saveSettings()
         if rawSchema == nil || rawSchema! < 3 {
           migrationNotice = t(
@@ -251,6 +319,9 @@ final class Store: ObservableObject {
   }
 
   func saveSettings() {
+    guard !loadedSchemaTooNew else {
+      return
+    }
     do {
       try fm.createDirectory(
         at: appSupportDir, withIntermediateDirectories: true,
@@ -258,8 +329,7 @@ final class Store: ObservableObject {
       let encoder = JSONEncoder()
       encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
       let data = try encoder.encode(settings)
-      try data.write(to: settingsURL, options: .atomic)
-      try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settingsURL.path)
+      try Self.writeFileAtomicallyWithFsync(data: data, to: settingsURL)
     } catch {
       statusBannerMessage = error.localizedDescription
     }
@@ -626,9 +696,23 @@ final class Store: ObservableObject {
       onMenuChange?()
       return
     }
+    let validatedRules = RuleGraphValidator.validate(activeProfile.rules).rules
+    if validatedRules != activeProfile.rules {
+      var updated = activeProfile
+      updated.rules = validatedRules
+      activeProfile = updated
+      saveSettings()
+    }
+    let compiled = RuleCompiler.compile(validatedRules)
+    if compiled.estimatedWireBytes > DaemonClient.maxFrameBytes - 1024 {
+      statusBannerMessage = t(
+        "اندازه قوانین فعال از سقف مجاز ۱ مگابایت نزدیک یا بیشتر شده است.",
+        "Compiled rules exceed the 1 MiB IPC frame limit.")
+      return
+    }
     do {
       let status = try await daemonClient.applyRules(
-        rules: activeProfile.rules,
+        rules: validatedRules,
         blockDoH: settings.blockDoH,
         strictKillSwitch: settings.strictKillSwitch,
         customProxyPort: settings.customProxyPort,
@@ -690,8 +774,10 @@ final class Store: ObservableObject {
     let existing = Set(updated.rules.map(\.target))
     var addedCount = 0
     for item in normalizedTargets where !existing.contains(item.target) {
-      if updated.rules.count >= 512 {
-        quickAddError = t("حداکثر ۵۱۲ قانون در هر پروفایل مجاز است.", "Maximum 512 rules per profile.")
+      if updated.rules.count >= AppConstants.maxRules {
+        quickAddError = t(
+          "حداکثر \(AppConstants.maxRules) قانون در هر پروفایل مجاز است.",
+          "Maximum \(AppConstants.maxRules) rules per profile.")
         return false
       }
       updated.rules.append(
@@ -722,14 +808,21 @@ final class Store: ObservableObject {
     var updated = activeProfile
     guard let idx = updated.rules.firstIndex(where: { $0.id == rule.id }) else { return }
     updated.rules[idx] = rule
+    updated.rules = RuleGraphValidator.validate(updated.rules).rules
     activeProfile = updated
     saveSettings()
     Task { await applyRulesIfArmed() }
   }
 
+  /// Returns non-independently-pinned child rules whose only parent is `ruleID`.
+  func unsharedOrphans(deleting ruleID: String) -> [RuleDTO] {
+    RuleCompiler.unsharedOrphans(deleting: ruleID, in: activeProfile.rules)
+  }
+
   func deleteRule(id: String) {
     var updated = activeProfile
     updated.rules.removeAll { $0.id == id }
+    updated.rules = RuleGraphValidator.validate(updated.rules).rules
     activeProfile = updated
     saveSettings()
     Task { await applyRulesIfArmed() }
@@ -1096,7 +1189,7 @@ final class Store: ObservableObject {
     var updated = activeProfile
     let existing = Set(updated.rules.map(\.target))
     for target in pack.targets where !existing.contains(target) {
-      if updated.rules.count >= 512 { break }
+      if updated.rules.count >= AppConstants.maxRules { break }
       updated.rules.append(
         RuleDTO(target: target, action: .direct, enabled: true, group: pack.groupKey))
     }
@@ -1123,10 +1216,13 @@ final class Store: ObservableObject {
     }.joined(separator: "\n")
   }
 
-  func exportJSON() -> String {
+  func exportJSON(includePrivateMetadata: Bool = false) -> String {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    guard let data = try? encoder.encode(activeProfile.rules) else { return "[]" }
+    let payload = includePrivateMetadata
+      ? activeProfile.rules
+      : activeProfile.rules.map { $0.redactedForExport() }
+    guard let data = try? encoder.encode(payload) else { return "[]" }
     return String(decoding: data, as: UTF8.self)
   }
 
@@ -1146,22 +1242,30 @@ final class Store: ObservableObject {
       for item in decoded {
         guard let parsed = RuleTargetNormalizer.parse(item.target, preserveExact: item.kind == .exact),
           !existing.contains(parsed.target),
-          updated.rules.count < 512
+          updated.rules.count < AppConstants.maxRules
         else {
           skipped += 1
           continue
         }
         updated.rules.append(
           RuleDTO(
+            id: item.id,
             target: parsed.target,
             action: item.action,
             kind: item.kind == .exact ? .exact : parsed.kind,
             enabled: item.enabled,
             group: item.group,
-            dnsMode: item.dnsMode))
+            dnsMode: item.dnsMode,
+            origin: item.origin,
+            independentlyPinned: item.independentlyPinned,
+            parentRuleIDs: item.parentRuleIDs,
+            sourceURL: item.sourceURL.flatMap { URLSanitizer.sanitize($0)?.sanitized },
+            dismissedDependencies: item.dismissedDependencies,
+            dependencyMetadata: item.dependencyMetadata))
         existing.insert(parsed.target)
         added += 1
       }
+      updated.rules = RuleGraphValidator.validate(updated.rules).rules
       activeProfile = updated
       saveSettings()
       Task { await applyRulesIfArmed() }
@@ -1180,7 +1284,7 @@ final class Store: ObservableObject {
         skipped += 1
         continue
       }
-      guard !existing.contains(parsed.target), updated.rules.count < 512 else {
+      guard !existing.contains(parsed.target), updated.rules.count < AppConstants.maxRules else {
         skipped += 1
         continue
       }
