@@ -1,10 +1,13 @@
-# DirectRoute 1.4.0 for Intel macOS 12+
+# DirectRoute 1.4.1 for Intel macOS 12+
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 [فارسی](README-fa.md) · [Technical Audit (FA)](AUDIT-fa.md) · [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases/latest) · [License](LICENSE)
 
 DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling utility built so selected websites, services, and applications (such as Iranian banking portals, government services, and local platforms) bypass your VPN directly over your physical connection, while all other TCP, UDP, DNS, QUIC, and WebRTC traffic remains protected inside your active VPN.
+
+## What's New in v1.4.1 (Hotfix: `SIGILL` Crash on Non-Octet-Aligned CIDRs)
+- **Fixes immediate `SIGILL` crash on Turn On (`RuleCompiler.swift`):** Replaced `UInt8(0xFF << (8 - remBits))` (which shifted on `Int` and trapped with `Not enough bits to represent the passed value` on any CIDR whose prefix length is not a multiple of 8, such as `172.16.0.0/12`, `/20`, `/25`, `/31`, `/60`, `/65`, or `/127`) with `let mask: UInt8 = 0xFF << (8 - remBits)` in both `ParsedIPPrefix.contains` and `maskBytes`. Added `testNonOctetAlignedCIDRs()` covering IPv4/IPv6 non-octet masks and overlap/non-overlap conflict checks. Supersedes `v1.4.0`.
 
 ## What's New in v1.4.0 (Dependency Discovery, Schema v6 Graph, 2048 Rules & `strictUnlisted` Outage Fix)
 - **Hybrid Two-Stage Dependency Discovery (`StaticScanner.swift`, `egress/probe.go`, `capture/session.go`, `DiscoveryReviewSheet.swift`):**
@@ -86,16 +89,16 @@ DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling util
 
 ## Installation & macOS 15–26 Gatekeeper Note
 
-DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.4.0.pkg`. Upgrading from `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x` gracefully disarms the running daemon in `preinstall` before replacing binaries.
+DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.4.1.pkg`. Upgrading from `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x`/`v1.4.0` gracefully disarms the running daemon in `preinstall` before replacing binaries.
 
-1. Verify the SHA-256 checksum of `DirectRoute-1.4.0.pkg`:
+1. Verify the SHA-256 checksum of `DirectRoute-1.4.1.pkg`:
    ```text
-   ee36e8723ef8b83d3a155237f82f786d0405ad8f0b36b0f4075275af4782d70c
+   1e79d84097067c440d19d415cb05a293d118abbd159e949c7f8974d2ad123960
    ```
 2. Because binaries are ad-hoc signed (`codesign --sign - --options runtime`) and the `.pkg` is not Apple-notarized, Gatekeeper on **macOS 15–26** may block double-clicking a downloaded `.pkg`. Install from Terminal after clearing quarantine (or use **System Settings → Privacy & Security → Open Anyway**):
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.4.0.pkg
-   sudo installer -pkg DirectRoute-1.4.0.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.4.1.pkg
+   sudo installer -pkg DirectRoute-1.4.1.pkg -target /
    open /Applications/DirectRoute.app
    ```
 3. To remove DirectRoute completely, use the in-app **Uninstall** button or run `./Uninstall.command`.
@@ -116,7 +119,7 @@ DirectRoute requires administrator privileges **once during installation** via `
   ```
 
 > [!IMPORTANT]
-> **Verification boundary:** Automated shell lint (`6/6`), Go `-p 2 -parallel 2 -race -count=1` tests across all 10 testable packages (`directrouted`, `capture`, `darwin`, `dns`, `egress`, `ipc`, `netcontrol`, `policy`, `router`, `sni` — including O(L) policy differential fuzzing & 2048-rule benchmarks, `ActionVPN` precedence over `tempApexDirect`, CAS token teardown, 12 MiB gzip bomb & SSRF matrix, `defer releaseFake()`, async TCP/QUIC dials, `aCache` cap, `TypeSVCB` sanitization, TXID checks, and Standby probe fallback), Swift `SwiftModelsTests`, `VPNConfigDiscoveryTests`, & `DiscoveryV6Tests` (including non-blocking `strictUnlisted` recovery on `controlQueue`, `v5 -> v6` atomic backup, PSL & `rtlcdn.com` classification, `libxml2` `HTML_PARSE_NONET` & CSS lexer, WAF false-positive fix, auditor & conflict parity), full `swiftc -typecheck -warnings-as-errors -lxml2`, and `DirectRoute-1.4.0.pkg` `CDHash` (`5eac855bcaf9647bfa48d05d9458432b92d36f1b`)/signature/`otool -L` (incl. `/usr/lib/libxml2.2.dylib`)/`plutil`/`newsyslog.d` checks pass in `./tests/run_all.sh`. Package upgrade installation (`sudo installer`) and baseline live VPN egress check (`api.ipify.org`) were verified on the target Intel macOS host; full multi-VPN `tcpdump` capture tests in `tests/verify_live_leaks.sh` require interactive root execution alongside each active VPN client.
+> **Verification boundary:** Automated shell lint (`6/6`), Go `-p 2 -parallel 2 -race -count=1` tests across all 10 testable packages (`directrouted`, `capture`, `darwin`, `dns`, `egress`, `ipc`, `netcontrol`, `policy`, `router`, `sni` — including O(L) policy differential fuzzing & 2048-rule benchmarks, `ActionVPN` precedence over `tempApexDirect`, CAS token teardown, 12 MiB gzip bomb & SSRF matrix, `defer releaseFake()`, async TCP/QUIC dials, `aCache` cap, `TypeSVCB` sanitization, TXID checks, and Standby probe fallback), Swift `SwiftModelsTests`, `VPNConfigDiscoveryTests`, & `DiscoveryV6Tests` (including non-blocking `strictUnlisted` recovery on `controlQueue`, `v5 -> v6` atomic backup, PSL & `rtlcdn.com` classification, `libxml2` `HTML_PARSE_NONET` & CSS lexer, WAF false-positive fix, auditor & conflict parity), full `swiftc -typecheck -warnings-as-errors -lxml2`, and `DirectRoute-1.4.1.pkg` `CDHash` (`d10ee85b9dadece2fae6f891de88e3890c137f56`)/signature/`otool -L` (incl. `/usr/lib/libxml2.2.dylib`)/`plutil`/`newsyslog.d` checks pass in `./tests/run_all.sh`. Package upgrade installation (`sudo installer`) and baseline live VPN egress check (`api.ipify.org`) were verified on the target Intel macOS host; full multi-VPN `tcpdump` capture tests in `tests/verify_live_leaks.sh` require interactive root execution alongside each active VPN client.
 
 ## License
 

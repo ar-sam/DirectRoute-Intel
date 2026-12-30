@@ -39,6 +39,7 @@ struct DiscoveryV6TestRunner {
     try testDaemonContractDecoding()
     await testStoreImportBulkIDDedupAndEffectiveCount()
     try await testStrictUnlistedRecoveryNonBlockingAndHonest()
+    testNonOctetAlignedCIDRs()
 
     if failures > 0 {
       fputs("DiscoveryV6Tests: \(failures) check(s) FAILED\n", stderr)
@@ -871,5 +872,58 @@ struct DiscoveryV6TestRunner {
     checkEqual(store3.settings.strictUnlisted, true, "mismatched daemon ACK keeps UI strictUnlisted true")
     checkEqual(readPersistedStrictUnlisted(from: tmpDir3), true, "mismatched daemon ACK keeps disk strictUnlisted true")
     check(store3.statusBannerMessage != nil, "mismatched daemon ACK surfaces error banner")
+  }
+
+  /// Regression test for SIGILL crash in `RuleCompiler.ParsedIPPrefix` on non-octet-aligned CIDRs
+  /// (e.g. `172.16.0.0/12`, `/20`, `/25`, `/31`, `/60`, `/65`, `/127`) where `UInt8(0xFF << (8 - remBits))`
+  /// previously overflowed `UInt8`.
+  private static func testNonOctetAlignedCIDRs() {
+    let baseCIDRs = [
+      RuleDTO(target: "172.16.0.0/12", action: .direct, kind: .cidr),
+      RuleDTO(target: "192.0.2.0/25", action: .direct, kind: .cidr),
+      RuleDTO(target: "10.20.0.0/20", action: .direct, kind: .cidr),
+      RuleDTO(target: "198.51.100.2/31", action: .direct, kind: .cidr),
+      RuleDTO(target: "2001:db8:abcd::/60", action: .direct, kind: .cidr),
+      RuleDTO(target: "2001:db8:1::/65", action: .direct, kind: .cidr),
+      RuleDTO(target: "2001:db8::2/127", action: .direct, kind: .cidr),
+      // Overlapping narrower rules with opposite action (must detect conflict without trapping)
+      RuleDTO(target: "172.16.5.4", action: .vpn, kind: .ip),
+      RuleDTO(target: "172.20.0.0/14", action: .vpn, kind: .cidr),
+      RuleDTO(target: "192.0.2.10", action: .block, kind: .ip),
+      RuleDTO(target: "2001:db8:abcd:f::1", action: .vpn, kind: .ip),
+      // Non-overlapping outside /12 (must NOT conflict with 172.16.0.0/12)
+      RuleDTO(target: "172.32.0.1", action: .vpn, kind: .ip),
+      RuleDTO(target: "192.0.2.200", action: .vpn, kind: .ip),
+    ]
+    let compiled = RuleCompiler.compile(baseCIDRs)
+    checkEqual(compiled.wireRules.count, baseCIDRs.count, "all non-octet-aligned CIDRs compiled cleanly")
+    check(
+      compiled.conflicts.contains(where: { $0.target == "172.16.0.0/12" && $0.shadowedByTarget == "172.16.5.4" && $0.kind == .shadowedByExact }),
+      "172.16.5.4 inside 172.16.0.0/12 detected as shadowedByExact"
+    )
+    check(
+      compiled.conflicts.contains(where: { $0.target == "172.16.0.0/12" && $0.shadowedByTarget == "172.20.0.0/14" && $0.kind == .shadowedByLongerSuffix }),
+      "172.20.0.0/14 inside 172.16.0.0/12 detected as shadowedByLongerSuffix"
+    )
+    check(
+      compiled.conflicts.contains(where: { $0.target == "192.0.2.10" && $0.shadowedByTarget == "192.0.2.0/25" }) == false,
+      "192.0.2.10 block overrides direct /25 (not shadowed by /25)"
+    )
+    check(
+      compiled.conflicts.contains(where: { $0.target == "192.0.2.0/25" && $0.shadowedByTarget == "192.0.2.10" && $0.kind == .shadowedByExact }),
+      "192.0.2.0/25 direct reports override by 192.0.2.10 block"
+    )
+    check(
+      compiled.conflicts.contains(where: { $0.target == "2001:db8:abcd::/60" && $0.shadowedByTarget == "2001:db8:abcd:f::1" }),
+      "IPv6 /60 detects contained VPN IP"
+    )
+    check(
+      !compiled.conflicts.contains(where: { $0.shadowedByTarget == "172.32.0.1" }),
+      "172.32.0.1 is outside 172.16.0.0/12 and must not conflict"
+    )
+    check(
+      !compiled.conflicts.contains(where: { $0.shadowedByTarget == "192.0.2.200" }),
+      "192.0.2.200 is outside 192.0.2.0/25 and must not conflict"
+    )
   }
 }

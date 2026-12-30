@@ -429,7 +429,7 @@ enum RuleCompiler {
         return false
       }
       if remBits > 0 {
-        let mask = UInt8(0xFF << (8 - remBits))
+        let mask: UInt8 = 0xFF << (8 - remBits)
         if (bytes[fullBytes] & mask) != (other.bytes[fullBytes] & mask) {
           return false
         }
@@ -485,7 +485,7 @@ enum RuleCompiler {
       let remBits = prefixLen % 8
       if fullBytes < out.count {
         if remBits > 0 {
-          let mask = UInt8(0xFF << (8 - remBits))
+          let mask: UInt8 = 0xFF << (8 - remBits)
           out[fullBytes] &= mask
           for i in (fullBytes + 1)..<out.count {
             out[i] = 0
