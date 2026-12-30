@@ -340,3 +340,65 @@ func TestProbeIPv4PreferredAndSSRFInCSS(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeGzipBomb12MiBCappedAndUserAgent(t *testing.T) {
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	// Write 12 MiB (>10 MiB bomb, >> MaxHTMLBytes = 384 KiB).
+	chunk := bytes.Repeat([]byte("Z"), 64*1024)
+	for i := 0; i < 192; i++ {
+		if _, err := gw.Write(chunk); err != nil {
+			t.Fatalf("gzip write: %v", err)
+		}
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	payload := gzBuf.Bytes()
+	header := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(payload))
+	rawResp := append([]byte(header), payload...)
+
+	var gotReq atomic.Value
+	dialFn := func(_ context.Context, _ netip.AddrPort, _ time.Duration) (net.Conn, error) {
+		c, s := net.Pipe()
+		go func() {
+			defer s.Close()
+			buf := make([]byte, 4096)
+			n, _ := s.Read(buf)
+			gotReq.Store(string(buf[:n]))
+			_, _ = s.Write(rawResp)
+		}()
+		return c, nil
+	}
+	resolveFn := func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+
+	p := NewProber(dialFn, resolveFn)
+	res, err := p.ProbeHTML(context.Background(), "http://example.com/")
+	if err != nil {
+		t.Fatalf("ProbeHTML 12 MiB gzip bomb: %v", err)
+	}
+	if !res.HTMLTruncated {
+		t.Fatal("expected HTMLTruncated=true for 12 MiB gzip bomb")
+	}
+	if len(res.HTML) != MaxHTMLBytes {
+		t.Fatalf("expected len(HTML)=%d, got %d", MaxHTMLBytes, len(res.HTML))
+	}
+	reqStr, _ := gotReq.Load().(string)
+	if !strings.Contains(reqStr, "User-Agent: DirectRoute/1.4 Probe\r\n") {
+		t.Fatalf("expected User-Agent DirectRoute/1.4 Probe in request, got %q", reqStr)
+	}
+
+	// Verify uncompressed >10 MiB body is also capped by both pre- and post-decompression limits.
+	bigRaw := bytes.Repeat([]byte("X"), 12<<20)
+	rawUncomp := append([]byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n", len(bigRaw))), bigRaw...)
+	pBig := NewProber(pipeHTTPResponder(t, rawUncomp), resolveFn)
+	resBig, err := pBig.ProbeHTML(context.Background(), "http://example.com/")
+	if err != nil {
+		t.Fatalf("ProbeHTML 12 MiB raw body: %v", err)
+	}
+	if !resBig.HTMLTruncated || len(resBig.HTML) != MaxHTMLBytes {
+		t.Fatalf("expected 12 MiB raw body truncated to %d, got trunc=%v len=%d", MaxHTMLBytes, resBig.HTMLTruncated, len(resBig.HTML))
+	}
+}

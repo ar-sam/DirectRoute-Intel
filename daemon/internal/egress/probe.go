@@ -456,7 +456,7 @@ func (p *Prober) fetchSingleHop(ctx context.Context, u *url.URL, host string, po
 	sb.WriteString(" HTTP/1.1\r\n")
 	sb.WriteString("Host: ")
 	sb.WriteString(hostHdr)
-	sb.WriteString("\r\nUser-Agent: DirectRoute/1.3 Probe\r\n")
+	sb.WriteString("\r\nUser-Agent: DirectRoute/1.4 Probe\r\n")
 	sb.WriteString("Accept: text/html,text/css;q=0.9,*/*;q=0.1\r\n")
 	sb.WriteString("Accept-Encoding: gzip, deflate\r\n")
 	sb.WriteString("Connection: close\r\n\r\n")

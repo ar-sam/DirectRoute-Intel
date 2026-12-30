@@ -240,7 +240,10 @@ func TestTempApexDirectOverlay(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	rules := []Rule{
 		{ID: "b1", Target: "blocked.ir", Action: ActionBlock, Kind: KindExact, Enabled: true},
-		{ID: "v1", Target: "app.ir", Action: ActionVPN, Kind: KindExact, Enabled: true},
+		{ID: "v1", Target: "forced-vpn.ir", Action: ActionVPN, Kind: KindExact, Enabled: true},
+		{ID: "v2", Target: "vpn-dom.ir", Action: ActionVPN, Kind: KindDomain, Enabled: true},
+		{ID: "v3", Target: "*.vpn-wild.ir", Action: ActionVPN, Kind: KindWildcard, Enabled: true},
+		{ID: "v4", Target: "203.0.113.55", Action: ActionVPN, Kind: KindIP, Enabled: true},
 	}
 	eng, err := NewEngine(rules, true)
 	if err != nil {
@@ -252,14 +255,14 @@ func TestTempApexDirectOverlay(t *testing.T) {
 	if err := eng.SetTempApexDirect("app.ir", now.Add(60*time.Second)); err != nil {
 		t.Fatalf("SetTempApexDirect: %v", err)
 	}
-	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionVPN {
-		t.Fatalf("expected inactive overlay with gate down, got %s", got)
+	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionBlock {
+		t.Fatalf("expected inactive overlay with gate down (strictUnlisted -> block), got %s", got)
 	}
 
-	// Gate on (VPN up, no kill switch) -> matches apex ONLY.
+	// Gate on (VPN up, no kill switch) -> matches unlisted apex ONLY.
 	eng.SetTempApexGate(true, false)
 	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionDirect {
-		t.Fatalf("expected tempApexDirect -> direct, got %s", got)
+		t.Fatalf("expected tempApexDirect -> direct for unlisted apex, got %s", got)
 	}
 	if got := eng.Evaluate("www.app.ir", netip.Addr{}); got != ActionBlock {
 		t.Fatalf("expected subdomain not matched by tempApexDirect (strictUnlisted -> block), got %s", got)
@@ -281,26 +284,82 @@ func TestTempApexDirectOverlay(t *testing.T) {
 		t.Fatalf("expected block to beat tempApexDirect, got %s", got)
 	}
 
+	// Explicit ActionVPN rules (exact, domain, wildcard, IP) MUST beat tempApexDirect in BOTH Evaluate and EvaluateExplicit.
+	for _, tc := range []struct {
+		name string
+		host string
+		ip   netip.Addr
+	}{
+		{"exact_vpn", "forced-vpn.ir", netip.Addr{}},
+		{"domain_vpn", "vpn-dom.ir", netip.Addr{}},
+		{"wildcard_vpn", "sub.vpn-wild.ir", netip.Addr{}},
+		{"ip_vpn", "unlisted-apex.ir", netip.MustParseAddr("203.0.113.55")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := eng.SetTempApexDirect(tc.host, now.Add(60*time.Second)); err != nil {
+				t.Fatalf("SetTempApexDirect(%s): %v", tc.host, err)
+			}
+			if got := eng.Evaluate(tc.host, tc.ip); got != ActionVPN {
+				t.Fatalf("Evaluate(%q, %v) = %s, want vpn (must not leak direct)", tc.host, tc.ip, got)
+			}
+			if got, ok := eng.EvaluateExplicit(tc.host, tc.ip); !ok || got != ActionVPN {
+				t.Fatalf("EvaluateExplicit(%q, %v) = (%s, %v), want (vpn, true)", tc.host, tc.ip, got, ok)
+			}
+		})
+	}
+
 	// Kill switch disables overlay immediately.
 	if err := eng.SetTempApexDirect("app.ir", now.Add(60*time.Second)); err != nil {
 		t.Fatalf("SetTempApexDirect: %v", err)
 	}
 	eng.SetTempApexGate(true, true)
-	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionVPN {
+	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionBlock {
 		t.Fatalf("expected killSwitch to suppress overlay, got %s", got)
 	}
 
 	// VPN down disables overlay immediately.
 	eng.SetTempApexGate(false, false)
-	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionVPN {
+	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionBlock {
 		t.Fatalf("expected VPN down to suppress overlay, got %s", got)
 	}
 
 	// Expiry disables overlay immediately.
 	eng.SetTempApexGate(true, false)
 	now = now.Add(61 * time.Second)
-	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionVPN {
+	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionBlock {
 		t.Fatalf("expected expired overlay to stop matching, got %s", got)
+	}
+}
+
+func TestTempApexDirectTokenCAS(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	eng, err := NewEngine(nil, true)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	eng.SetNowFunc(func() time.Time { return now })
+	eng.SetTempApexGate(true, false)
+
+	tokA, err := eng.SetTempApexDirectWithToken("session-a.ir", now.Add(60*time.Second))
+	if err != nil || tokA == 0 {
+		t.Fatalf("SetTempApexDirectWithToken A: tok=%d err=%v", tokA, err)
+	}
+	tokB, err := eng.SetTempApexDirectWithToken("session-b.ir", now.Add(60*time.Second))
+	if err != nil || tokB <= tokA {
+		t.Fatalf("SetTempApexDirectWithToken B: tokB=%d tokA=%d err=%v", tokB, tokA, err)
+	}
+
+	// Clearing token 0 or stale token A must NOT wipe Session B's overlay.
+	eng.ClearTempApexDirectIfToken(0)
+	eng.ClearTempApexDirectIfToken(tokA)
+	if dom, _, active := eng.TempApexDirect(); !active || dom != "session-b.ir" {
+		t.Fatalf("expected session-b.ir intact after stale clear, got dom=%q active=%v", dom, active)
+	}
+
+	// Clearing matching token B removes it cleanly.
+	eng.ClearTempApexDirectIfToken(tokB)
+	if dom, _, active := eng.TempApexDirect(); active || dom != "" {
+		t.Fatalf("expected overlay cleared for matching token B, got dom=%q active=%v", dom, active)
 	}
 }
 
@@ -590,7 +649,7 @@ func TestEvaluateExplicitMatchesTempApexDirectAndRejections(t *testing.T) {
 		t.Fatal("expected control char rejected in SetTempApexDirect")
 	}
 
-	// Active tempApexDirect matches Evaluate AND EvaluateExplicit consistently.
+	// Active tempApexDirect matches Evaluate AND EvaluateExplicit consistently for unlisted apex.
 	if err := eng.SetTempApexDirect("apex.ir", now.Add(60*time.Second)); err != nil {
 		t.Fatalf("SetTempApexDirect: %v", err)
 	}
@@ -607,6 +666,21 @@ func TestEvaluateExplicitMatchesTempApexDirectAndRejections(t *testing.T) {
 	}
 	if got, ok := eng.EvaluateExplicit("blocked.ir", netip.Addr{}); !ok || got != ActionBlock {
 		t.Fatalf("EvaluateExplicit(blocked.ir) = (%s, %v), want (block, true)", got, ok)
+	}
+
+	// Explicit ActionVPN beats tempApexDirect in both Evaluate and EvaluateExplicit.
+	vpnRules := append(rules, Rule{ID: "v1", Target: "vpn-only.ir", Action: ActionVPN, Kind: KindExact, Enabled: true})
+	if err := eng.Update(vpnRules, true); err != nil {
+		t.Fatalf("Update vpnRules: %v", err)
+	}
+	if err := eng.SetTempApexDirect("vpn-only.ir", now.Add(60*time.Second)); err != nil {
+		t.Fatalf("SetTempApexDirect vpn-only.ir: %v", err)
+	}
+	if got := eng.Evaluate("vpn-only.ir", netip.Addr{}); got != ActionVPN {
+		t.Fatalf("Evaluate(vpn-only.ir) = %s, want vpn", got)
+	}
+	if got, ok := eng.EvaluateExplicit("vpn-only.ir", netip.Addr{}); !ok || got != ActionVPN {
+		t.Fatalf("EvaluateExplicit(vpn-only.ir) = (%s, %v), want (vpn, true)", got, ok)
 	}
 }
 

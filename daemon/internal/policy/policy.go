@@ -289,12 +289,14 @@ type snapshot struct {
 type tempApexOverlay struct {
 	domain    string
 	expiresAt time.Time
+	gen       uint64
 }
 
 type Engine struct {
 	snap atomic.Pointer[snapshot]
 
 	tempApex    atomic.Pointer[tempApexOverlay]
+	tempApexGen atomic.Uint64
 	vpnUp       atomic.Bool
 	killSwitch  atomic.Bool
 	nowFuncAtom atomic.Pointer[func() time.Time]
@@ -326,36 +328,64 @@ func (e *Engine) SetNowFunc(fn func() time.Time) {
 }
 
 // SetTempApexDirect installs an ephemeral RAM-only Direct override for a single apex domain.
-// It is checked strictly AFTER Tier 1 (protected local) and Tier 2 (block), and only when
-// VPN is up, strict kill-switch is inactive, and expiresAt is in the future.
+// It is checked strictly AFTER explicit policy rules (Tiers 1-5) and right before the Tier 6
+// default, so it can never preempt an explicit ActionBlock or ActionVPN rule. It applies only
+// when VPN is up, strict kill-switch is inactive, and expiresAt is in the future.
 // Update() never clears or persists this overlay.
 func (e *Engine) SetTempApexDirect(domain string, expiresAt time.Time) error {
+	_, err := e.SetTempApexDirectWithToken(domain, expiresAt)
+	return err
+}
+
+// SetTempApexDirectWithToken installs an ephemeral RAM-only Direct override for a single apex
+// domain and returns its monotonic generation token for CAS-guarded clearing via
+// ClearTempApexDirectIfToken.
+func (e *Engine) SetTempApexDirectWithToken(domain string, expiresAt time.Time) (uint64, error) {
 	if hasControlChar(domain) {
-		return fmt.Errorf("invalid temp apex domain %q: control characters", domain)
+		return 0, fmt.Errorf("invalid temp apex domain %q: control characters", domain)
 	}
 	h := normalizeHost(domain)
 	if !isValidHostname(h) {
-		return fmt.Errorf("invalid temp apex domain %q", domain)
+		return 0, fmt.Errorf("invalid temp apex domain %q", domain)
 	}
 	if IsProtectedLocalHost(h) {
-		return fmt.Errorf("temp apex domain %q is a protected local host", domain)
+		return 0, fmt.Errorf("temp apex domain %q is a protected local host", domain)
 	}
 	if IsKnownDoHHostname(h) {
-		return fmt.Errorf("temp apex domain %q is a known DoH host", domain)
+		return 0, fmt.Errorf("temp apex domain %q is a known DoH host", domain)
 	}
 	if !expiresAt.After(e.now()) {
-		return fmt.Errorf("temp apex expiry must be in the future")
+		return 0, fmt.Errorf("temp apex expiry must be in the future")
 	}
+	gen := e.tempApexGen.Add(1)
 	e.tempApex.Store(&tempApexOverlay{
 		domain:    h,
 		expiresAt: expiresAt,
+		gen:       gen,
 	})
-	return nil
+	return gen, nil
 }
 
-// ClearTempApexDirect removes any active ephemeral RAM-only apex Direct override.
+// ClearTempApexDirect removes any active ephemeral RAM-only apex Direct override unconditionally.
 func (e *Engine) ClearTempApexDirect() {
 	e.tempApex.Store(nil)
+}
+
+// ClearTempApexDirectIfToken removes the active ephemeral RAM-only apex Direct override only if
+// its generation token matches gen (CAS-guarded against Session A/B teardown races).
+func (e *Engine) ClearTempApexDirectIfToken(gen uint64) {
+	if gen == 0 {
+		return
+	}
+	for {
+		ov := e.tempApex.Load()
+		if ov == nil || ov.gen != gen {
+			return
+		}
+		if e.tempApex.CompareAndSwap(ov, nil) {
+			return
+		}
+	}
 }
 
 // SetTempApexGate updates the runtime VPN-up and kill-switch gating flags for tempApexDirect.
@@ -670,10 +700,10 @@ func matchCIDRIP(s *snapshot, ip netip.Addr) (Action, bool) {
 // Precedence:
 // 1. Protected local hosts/IPs (loopback, .local, RFC1918 LAN) -> ActionDirect (never blackholed/intercepted)
 // 2. block rules (exact, domain, wildcard, ip/cidr) -> ActionBlock
-// (ephemeral RAM-only tempApexDirect overlay when active, VPN up, and !killSwitch -> ActionDirect)
 // 3. exact domain (no www folding)
 // 4. domain / *.wildcard (longest suffix wins; domain matches apex + subdomains, wildcard matches subdomains only)
 // 5. ip/cidr (longest prefix wins)
+// (ephemeral RAM-only tempApexDirect overlay when active, VPN up, and !killSwitch -> ActionDirect; never preempts explicit Tier 1-5 rules)
 // 6. default: ActionBlock if strictUnlisted, else ActionVPN
 func (e *Engine) Evaluate(host string, ip netip.Addr) Action {
 	h := normalizeHost(host)
@@ -698,13 +728,6 @@ func (e *Engine) Evaluate(host string, ip netip.Addr) Action {
 		return ActionBlock
 	}
 
-	// Ephemeral RAM-only tempApexDirect overlay (strictly after Tier 1 & Tier 2)
-	if h != "" {
-		if dom, _, active := e.TempApexDirect(); active && h == dom {
-			return ActionDirect
-		}
-	}
-
 	// Tier 3: Exact host match (no www rewriting)
 	if h != "" {
 		if act, ok := s.exactRules[h]; ok {
@@ -726,6 +749,13 @@ func (e *Engine) Evaluate(host string, ip netip.Addr) Action {
 		}
 	}
 
+	// Ephemeral RAM-only tempApexDirect overlay (strictly after explicit Tier 1-5 rules, before Tier 6 default)
+	if h != "" {
+		if dom, _, active := e.TempApexDirect(); active && h == dom {
+			return ActionDirect
+		}
+	}
+
 	// Tier 6: default
 	if s.strictUnlisted {
 		return ActionBlock
@@ -734,8 +764,9 @@ func (e *Engine) Evaluate(host string, ip netip.Addr) Action {
 }
 
 // EvaluateExplicit determines if a destination host and/or IP matches an explicit
-// policy rule (block, active tempApexDirect, exact, domain/wildcard, or ip/cidr),
-// ignoring protected local hosts/IPs and the default/unlisted fallback.
+// policy rule (block, exact, domain/wildcard, or ip/cidr) or an active tempApexDirect
+// overlay (evaluated strictly after explicit Tier 1-5 rules), ignoring protected local
+// hosts/IPs and the default/unlisted fallback.
 func (e *Engine) EvaluateExplicit(host string, ip netip.Addr) (Action, bool) {
 	h := normalizeHost(host)
 	if ip.IsValid() {
@@ -759,13 +790,6 @@ func (e *Engine) EvaluateExplicit(host string, ip netip.Addr) (Action, bool) {
 		return ActionBlock, true
 	}
 
-	// Ephemeral RAM-only tempApexDirect overlay (aligned with Evaluate: strictly after Tier 1 & Tier 2)
-	if h != "" {
-		if dom, _, active := e.TempApexDirect(); active && h == dom {
-			return ActionDirect, true
-		}
-	}
-
 	// Tier 3: Exact host match (no www rewriting)
 	if h != "" {
 		if act, ok := s.exactRules[h]; ok {
@@ -784,6 +808,13 @@ func (e *Engine) EvaluateExplicit(host string, ip netip.Addr) (Action, bool) {
 	if ip.IsValid() {
 		if act, ok := matchCIDRIP(s, ip); ok {
 			return act, true
+		}
+	}
+
+	// Ephemeral RAM-only tempApexDirect overlay (aligned with Evaluate: strictly after explicit Tier 1-5 rules)
+	if h != "" {
+		if dom, _, active := e.TempApexDirect(); active && h == dom {
+			return ActionDirect, true
 		}
 	}
 

@@ -106,6 +106,14 @@ type TempApexController interface {
 	ClearTempApexDirect()
 }
 
+// TokenedTempApexController is an extension of TempApexController providing
+// CAS-guarded overlay clearing so delayed teardown or watchdog calls from an
+// older session can never wipe a newer session's overlay.
+type TokenedTempApexController interface {
+	SetTempApexDirectWithToken(domain string, expiresAt time.Time) (uint64, error)
+	ClearTempApexDirectIfToken(gen uint64)
+}
+
 // StateProvider reports current VPN-up and strictKillSwitch flags for the watchdog.
 type StateProvider func() (vpnUp bool, killSwitch bool)
 
@@ -167,6 +175,7 @@ type sessionState struct {
 	lastTickMono   time.Time
 	tempApexActive bool
 	tempApexDomain string
+	tempApexToken  uint64
 	revertReason   string
 	echWarning     bool
 	dohWarning     bool
@@ -334,7 +343,15 @@ func (m *Manager) Start(cfg StartConfig) (StartResult, error) {
 			vpnUp, killSwitch = m.stateFn()
 		}
 		if vpnUp && !killSwitch {
-			if err := m.tempApex.SetTempApexDirect(host, hardExp); err == nil {
+			if tc, ok := m.tempApex.(TokenedTempApexController); ok {
+				if tok, err := tc.SetTempApexDirectWithToken(host, hardExp); err == nil {
+					ss.tempApexActive = true
+					ss.tempApexDomain = host
+					ss.tempApexToken = tok
+				} else {
+					ss.revertReason = "overlay_rejected"
+				}
+			} else if err := m.tempApex.SetTempApexDirect(host, hardExp); err == nil {
 				ss.tempApexActive = true
 				ss.tempApexDomain = host
 			} else {
@@ -394,8 +411,20 @@ func (m *Manager) Tick() {
 	_ = m.tick()
 }
 
+func (m *Manager) clearTempApex(tok uint64) {
+	if m.tempApex == nil {
+		return
+	}
+	if tc, ok := m.tempApex.(TokenedTempApexController); ok {
+		tc.ClearTempApexDirectIfToken(tok)
+		return
+	}
+	m.tempApex.ClearTempApexDirect()
+}
+
 func (m *Manager) tick() bool {
 	var clearOverlay bool
+	var clearTok uint64
 
 	m.mu.Lock()
 	ss := m.sess
@@ -413,10 +442,10 @@ func (m *Manager) tick() bool {
 	ss.lastTickWall = nowW
 	ss.lastTickMono = nowM
 	if wallDelta-monoDelta > SleepJumpThreshold || monoDelta > SleepJumpThreshold {
-		clearOverlay = m.stopLocked(ss, "sleep_detected")
+		clearTok, clearOverlay = m.stopLocked(ss, "sleep_detected")
 		m.mu.Unlock()
-		if clearOverlay && m.tempApex != nil {
-			m.tempApex.ClearTempApexDirect()
+		if clearOverlay {
+			m.clearTempApex(clearTok)
 		}
 		return true
 	}
@@ -427,18 +456,18 @@ func (m *Manager) tick() bool {
 		// purely passive capture continues when VPN is healthy even if strictKillSwitch pref is true.
 		if ss.tempApexActive {
 			if !vpnUp {
-				clearOverlay = m.stopLocked(ss, "vpn_disconnected")
+				clearTok, clearOverlay = m.stopLocked(ss, "vpn_disconnected")
 				m.mu.Unlock()
-				if clearOverlay && m.tempApex != nil {
-					m.tempApex.ClearTempApexDirect()
+				if clearOverlay {
+					m.clearTempApex(clearTok)
 				}
 				return true
 			}
 			if killSwitch {
-				clearOverlay = m.stopLocked(ss, "strict_kill_switch")
+				clearTok, clearOverlay = m.stopLocked(ss, "strict_kill_switch")
 				m.mu.Unlock()
-				if clearOverlay && m.tempApex != nil {
-					m.tempApex.ClearTempApexDirect()
+				if clearOverlay {
+					m.clearTempApex(clearTok)
 				}
 				return true
 			}
@@ -446,20 +475,20 @@ func (m *Manager) tick() bool {
 	}
 
 	if nowM.Sub(ss.lastPollMono) >= PollSilenceTimeout {
-		clearOverlay = m.stopLocked(ss, "poll_timeout")
+		clearTok, clearOverlay = m.stopLocked(ss, "poll_timeout")
 		m.mu.Unlock()
-		if clearOverlay && m.tempApex != nil {
-			m.tempApex.ClearTempApexDirect()
+		if clearOverlay {
+			m.clearTempApex(clearTok)
 		}
 		return true
 	}
 
 	elapsed := nowM.Sub(ss.startedMono)
 	if elapsed >= HardTTL || elapsed >= ss.baselineDur+ss.captureDur {
-		clearOverlay = m.stopLocked(ss, "ttl_expired")
+		clearTok, clearOverlay = m.stopLocked(ss, "ttl_expired")
 		m.mu.Unlock()
-		if clearOverlay && m.tempApex != nil {
-			m.tempApex.ClearTempApexDirect()
+		if clearOverlay {
+			m.clearTempApex(clearTok)
 		}
 		return true
 	}
@@ -471,16 +500,18 @@ func (m *Manager) tick() bool {
 	return false
 }
 
-func (m *Manager) stopLocked(ss *sessionState, reason string) (cleared bool) {
+func (m *Manager) stopLocked(ss *sessionState, reason string) (tok uint64, cleared bool) {
 	ss.phase = PhaseStopped
 	if ss.tempApexActive {
 		ss.tempApexActive = false
+		tok = ss.tempApexToken
+		ss.tempApexToken = 0
 		cleared = true
 	}
 	if ss.revertReason == "" {
 		ss.revertReason = reason
 	}
-	return cleared
+	return tok, cleared
 }
 
 // Stop terminates the active session immediately and reverts tempApexDirect.
@@ -509,7 +540,7 @@ func (m *Manager) StopSession(sessionID, reason string) (PollResult, error) {
 		m.mu.Unlock()
 		return PollResult{Phase: PhaseStopped, TempApexRevertReason: "session_mismatch", Observations: []Observation{}}, ErrSessionMismatch
 	}
-	clearOverlay := m.stopLocked(ss, reason)
+	clearTok, clearOverlay := m.stopLocked(ss, reason)
 	sw := m.stopWatch
 	wd := m.watchDone
 	m.stopWatch = nil
@@ -520,8 +551,8 @@ func (m *Manager) StopSession(sessionID, reason string) (PollResult, error) {
 	if sw != nil {
 		close(sw)
 	}
-	if clearOverlay && m.tempApex != nil {
-		m.tempApex.ClearTempApexDirect()
+	if clearOverlay {
+		m.clearTempApex(clearTok)
 	}
 	if wd != nil {
 		<-wd
@@ -547,6 +578,7 @@ func (m *Manager) Poll() PollResult {
 // the active session ID. Returns ErrSessionMismatch without modifying state otherwise.
 func (m *Manager) PollSession(sessionID string) (PollResult, error) {
 	var clearOverlay bool
+	var clearTok uint64
 
 	m.mu.Lock()
 	ss := m.sess
@@ -569,14 +601,14 @@ func (m *Manager) PollSession(sessionID string) (PollResult, error) {
 			ss.phase = PhaseCapturing
 		}
 		if elapsed >= HardTTL || elapsed >= ss.baselineDur+ss.captureDur {
-			clearOverlay = m.stopLocked(ss, "ttl_expired")
+			clearTok, clearOverlay = m.stopLocked(ss, "ttl_expired")
 		}
 	}
 	res := m.buildPollLocked(ss)
 	m.mu.Unlock()
 
-	if clearOverlay && m.tempApex != nil {
-		m.tempApex.ClearTempApexDirect()
+	if clearOverlay {
+		m.clearTempApex(clearTok)
 	}
 	return res, nil
 }

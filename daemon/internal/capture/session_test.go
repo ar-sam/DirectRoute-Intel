@@ -12,21 +12,42 @@ type fakeTempApex struct {
 	mu      sync.Mutex
 	domain  string
 	expires time.Time
+	gen     uint64
+	nextGen uint64
 	clears  int
 }
 
 func (f *fakeTempApex) SetTempApexDirect(domain string, expiresAt time.Time) error {
+	_, err := f.SetTempApexDirectWithToken(domain, expiresAt)
+	return err
+}
+
+func (f *fakeTempApex) SetTempApexDirectWithToken(domain string, expiresAt time.Time) (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.nextGen++
+	f.gen = f.nextGen
 	f.domain = domain
 	f.expires = expiresAt
-	return nil
+	return f.gen, nil
 }
 
 func (f *fakeTempApex) ClearTempApexDirect() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.domain = ""
+	f.gen = 0
+	f.clears++
+}
+
+func (f *fakeTempApex) ClearTempApexDirectIfToken(gen uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if gen == 0 || f.gen != gen {
+		return
+	}
+	f.domain = ""
+	f.gen = 0
 	f.clears++
 }
 
@@ -373,5 +394,61 @@ func TestWatchdogLoopExitsWhenTickStopsSession(t *testing.T) {
 	}
 	if dom, clears := apex.snapshot(); dom != "" || clears == 0 {
 		t.Fatalf("expected tempApex cleared, got dom=%q clears=%d", dom, clears)
+	}
+}
+
+func TestSessionATeardownDoesNotClearSessionBOverlay(t *testing.T) {
+	apex := &fakeTempApex{}
+	mgr := NewManager(apex, func() (bool, bool) { return true, false })
+	defer mgr.Close()
+
+	// Start Session A and capture the generation token it installed.
+	resA, err := mgr.Start(StartConfig{
+		TargetHost:     "session-a.ir",
+		BaselineSec:    5,
+		DurationSec:    30,
+		TempApexDirect: true,
+	})
+	if err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	mgr.mu.Lock()
+	tokA, clearedA := mgr.stopLocked(mgr.sess, "delayed_watchdog_a")
+	mgr.mu.Unlock()
+	if !clearedA || tokA == 0 {
+		t.Fatalf("expected Session A to have active token, got tok=%d cleared=%v", tokA, clearedA)
+	}
+
+	// Before Session A's unlocked clearTempApex(tokA) executes, Session B starts.
+	resB, err := mgr.Start(StartConfig{
+		TargetHost:     "session-b.ir",
+		BaselineSec:    5,
+		DurationSec:    30,
+		TempApexDirect: true,
+	})
+	if err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	if resB.SessionID == resA.SessionID || resB.TempApexDomain != "session-b.ir" {
+		t.Fatalf("unexpected Session B result: %+v", resB)
+	}
+
+	// Delayed Session A teardown clears tokA (and stale StopSession for A fails).
+	mgr.clearTempApex(tokA)
+	if _, err := mgr.StopSession(resA.SessionID, "late_stop_a"); err != ErrSessionMismatch {
+		t.Fatalf("expected ErrSessionMismatch for stale Session A stop, got %v", err)
+	}
+
+	// Session B's overlay MUST remain intact.
+	if dom, clears := apex.snapshot(); dom != "session-b.ir" || clears != 0 {
+		t.Fatalf("expected Session B overlay intact after delayed Session A clear, got dom=%q clears=%d", dom, clears)
+	}
+
+	// Stopping Session B cleanly clears Session B's overlay.
+	if _, err := mgr.StopSession(resB.SessionID, "done_b"); err != nil {
+		t.Fatalf("StopSession B: %v", err)
+	}
+	if dom, clears := apex.snapshot(); dom != "" || clears != 1 {
+		t.Fatalf("expected Session B overlay cleared, got dom=%q clears=%d", dom, clears)
 	}
 }

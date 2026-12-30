@@ -34,7 +34,7 @@ const (
 	defaultEgressPath = "/Library/PrivilegedHelperTools/direct-egress"
 	defaultPIDFile    = "/var/run/co.directroute/directrouted.pid"
 	defaultErrLogPath = "/var/log/co.directroute/daemon.err.log"
-	daemonVersion     = "1.3.2"
+	daemonVersion     = "1.4.0"
 	maxPoisonDomains  = 16
 )
 
