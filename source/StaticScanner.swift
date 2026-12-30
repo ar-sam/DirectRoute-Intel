@@ -116,6 +116,7 @@ enum StaticScanner {
     }
 
     guard let http = response as? HTTPURLResponse else {
+      asyncBytes.task.cancel()
       throw StaticScannerError.invalidResponse
     }
 
@@ -124,13 +125,22 @@ enum StaticScanner {
     var truncated = false
     do {
       for try await byte in asyncBytes {
+        if Task.isCancelled {
+          asyncBytes.task.cancel()
+          throw CancellationError()
+        }
         if cappedData.count >= maxBodyBytes {
+          asyncBytes.task.cancel()
           truncated = true
           break
         }
         cappedData.append(byte)
       }
+    } catch is CancellationError {
+      asyncBytes.task.cancel()
+      throw CancellationError()
     } catch {
+      asyncBytes.task.cancel()
       if let redirectErr = delegate.lastRedirectError {
         throw redirectErr
       }
