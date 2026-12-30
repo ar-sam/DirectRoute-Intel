@@ -1,10 +1,20 @@
-# DirectRoute 1.3.2 for Intel macOS 12+
+# DirectRoute 1.4.0 for Intel macOS 12+
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 [فارسی](README-fa.md) · [Technical Audit (FA)](AUDIT-fa.md) · [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases/latest) · [License](LICENSE)
 
 DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling utility built so selected websites, services, and applications (such as Iranian banking portals, government services, and local platforms) bypass your VPN directly over your physical connection, while all other TCP, UDP, DNS, QUIC, and WebRTC traffic remains protected inside your active VPN.
+
+## What's New in v1.4.0 (Dependency Discovery, Schema v6 Graph, 2048 Rules & `strictUnlisted` Outage Fix)
+- **Hybrid Two-Stage Dependency Discovery (`StaticScanner.swift`, `egress/probe.go`, `capture/session.go`, `DiscoveryReviewSheet.swift`):**
+  - **Stage 1 (Static Subresource Pre-Scan):** Extracts runtime resource domains (`script`, `link`, `img`, `source`, `video`, `audio`, `iframe`, `object`, inline `style`, CSS `@import`/`url(...)`) via system `/usr/lib/libxml2.2.dylib` (`HTML_PARSE_NONET`) and a pure-Swift O(N) CSS lexer — ignoring `<a href>` and `form[action]` to prevent social-media/navigation leaks. Defaults to the active route with streaming byte caps (`session.bytes(for:)`, explicit `task.cancel()`, `timeoutIntervalForResource`); offers an explicit, ISP-leak-warned **Probe via Direct connection** RPC (`probe_direct_url` / `probe_direct_same_host_css`) with pinned-IP dialing, full SSRF deny-list (incl. `100.64.0.0/10`, `::ffff:0:0/96`, `64:ff9b::/96`), `Content-Type` allowlist, pre/post-decompression caps (`2 MiB` raw, `384 KiB` HTML, `128 KiB` CSS), UTF-8/NUL sanitization, `768 KiB` JSON budget, `zlib` deflate, and Standby direct DNS fallback.
+  - **Stage 2 (Live Passive Flow Capture):** Dedicated `start_capture` / `poll_capture` / `stop_capture` RPCs (`60s` default window, `15–120s`, `5–8s` baseline subtraction, `512`-domain bounded aggregator, ECH/DoH blind-spot warnings, `session_id` validation, `1s` watchdog). Optional RAM-only `tempApexDirect` overlay with monotonic CAS clear token — strictly evaluated after Tiers 1–5 so it never preempts `ActionBlock` or explicit `ActionVPN` rules. Separates the `strictKillSwitch` preference from an actively engaged kill-switch so passive capture keeps working when VPN is healthy.
+- **Schema v6 Parent/Child Rule Graph & Offline Upgrade (`Models.swift`, `RuleGraphValidator.swift`, `RuleCompiler.swift`, `OfflineRuleAuditor.swift`, `BatchScanner.swift`):** Atomic `v5 -> v6` migration preserving `settings.v5.backup.json` (`fsync` + rename), many-to-many acyclic parent/child tracking compiled flat for the daemon, `sourceURL` sanitized to `scheme://host/path`, `PSLResolver` (+ Iranian private suffixes like `arvanstorage.ir`), 5-tier `DomainClassifier` (separating `rtlcdn.com` dedicated sister assets from multi-tenant shared CDNs), zero-network `OfflineRuleAuditor` (risk flags restricted to `.direct` rules), and active-route `BatchScanner` with 3-way diff keeping unseen dependencies.
+- **2048-Rule O(L) Policy Engine & Stripped `WireRule` IPC (`policy.go`, `ipc/`, `DaemonClient.swift`):** Raises profile cap `512 -> 2048`, replaces linear scans with lock-free `atomic.Pointer` reverse-label suffix maps and prefix-len CIDR maps (`456.7 ns/op`, `0 allocs/op` at `N=2048`), ships stripped `WireRule` payloads (`<= 626.1 KiB` worst-case under `1 MiB`), caps `PopulateResetTargets` deterministically to `64` domains, and adds a dedicated `.userInteractive` `controlQueue` so `disable`/`disarmForQuit`/`pauseKillSwitch` and `strictUnlisted=false` recovery never block behind hung probes.
+- **`strictUnlisted` Outage Fix & Data-Plane Hardening (`MainWindowView.swift`, `PopoverView.swift`, `Store.swift`, `stack.go`, `dns.go`):**
+  - Relabels the mislabeled `strictUnlisted` toggle honestly as **allowlist-only mode** (blocks ALL unlisted traffic even while VPN is connected — use `Strict Kill-Switch` for VPN-drop protection), adds a confirmation alert when `0` Force-VPN rules exist, displays a loud red banner with 1-click **Turn Off** across Overview/Destinations/Popover (dispatched via `controlQueue` bypassing `busy` with honest ACK verification), and logs rate-limited `[WARN]` on `ActionBlock` drops.
+  - Fixes eager `defer releaseFake()` double-release, moves deferred TCP and `QUICAcc` completion dials off `utunReadLoop`, detaches singleflight DNS contexts, caps `aCache` at `2048`, sanitizes `TypeSVCB` (64), verifies UDP DNS TXIDs, fragments `pumpSOCKS5UDPReplies`, degrades `ActionVPN` Real-IP to `ErrUseFakeIPFallback` on explicit `ActionDirect` CIDR collisions, and moves `pfctl` sync outside `DaemonApp.mu`.
 
 ## What's New in v1.3.2 (Browser-Agnostic Real-IP for VPN, RFC 791 UDP/QUIC Fragmentation & Observability)
 - **Browser-Agnostic `ActionVPN` Real-IP DNS Mode (`dns.go`, `main.go`, `ipc/`):** Defaults `vpnDNSMode` to `"realIP"` so default/unlisted public sites (e.g., `chatgpt.com`, `web-sandbox.oaiusercontent.com`) resolve to their real public IPs over `VPNDNS` instead of `100.126.0.0/16` Fake-IPs — eliminating Chromium Local Network Access (LNA) blocks on sandboxed/opaque iframes across Chrome, Safari, Firefox, and Electron without any browser Enterprise policy. Keeps `ActionDirect` on `100.126.0.0/16` Fake-IP for zero shared-CDN collisions, enforces a strict safety filter rejecting Fake-IP/loopback/unspecified/link-local/RFC1918/explicit-`ActionDirect` answers, caps client TTL at `30s` (`15s` with no stale fallback for Happ `198.18.0.0/15`), fails closed with `SERVFAIL` on TUN outage, auto-degrades Proxy-mode VPNs cleanly via `ErrUseFakeIPFallback`, and bounds `vpnDNSCache` at `2048` entries (`GOMEMLIMIT=160MiB`). Reversible anytime via IPC `vpnDNSMode: "fakeIP"`.
@@ -76,16 +86,16 @@ DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling util
 
 ## Installation & macOS 15–26 Gatekeeper Note
 
-DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.3.2.pkg`. Upgrading from `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.0`/`v1.3.1` gracefully disarms the running daemon in `preinstall` before replacing binaries.
+DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.4.0.pkg`. Upgrading from `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x` gracefully disarms the running daemon in `preinstall` before replacing binaries.
 
-1. Verify the SHA-256 checksum of `DirectRoute-1.3.2.pkg`:
+1. Verify the SHA-256 checksum of `DirectRoute-1.4.0.pkg`:
    ```text
-   a7954e8359ecbcba591e731b3b2bab05bb99423a5d5e9e6175abd5e83fec781f
+   ee36e8723ef8b83d3a155237f82f786d0405ad8f0b36b0f4075275af4782d70c
    ```
 2. Because binaries are ad-hoc signed (`codesign --sign - --options runtime`) and the `.pkg` is not Apple-notarized, Gatekeeper on **macOS 15–26** may block double-clicking a downloaded `.pkg`. Install from Terminal after clearing quarantine (or use **System Settings → Privacy & Security → Open Anyway**):
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.3.2.pkg
-   sudo installer -pkg DirectRoute-1.3.2.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.4.0.pkg
+   sudo installer -pkg DirectRoute-1.4.0.pkg -target /
    open /Applications/DirectRoute.app
    ```
 3. To remove DirectRoute completely, use the in-app **Uninstall** button or run `./Uninstall.command`.
@@ -106,7 +116,7 @@ DirectRoute requires administrator privileges **once during installation** via `
   ```
 
 > [!IMPORTANT]
-> **Verification boundary:** Automated shell lint, Go `-p 2 -race` tests across all 9 testable packages (including `ActionVPN` Real-IP mode & anti-leak filter, `TypeHTTPS` `ipv4hint`/`ipv6hint`/`ech` stripping preserving `alpn="h3,h2"`, RFC 791 UDP fragmentation matrix, `effectiveUTUNMTU` clamping, `TelemetrySnapshot`, bounded `vpnDNSCache` cap, `EnsureIfScopeRoutesWithIP` same-name `utun` recreate, `logWarnLocked` rollback, `TunnelHealth` single-flight `probeInFlight`, `DeadVPNIP`, packet-tunnel `.appex` classifier, autonomous transport-only VPN endpoint discovery, excluded-app DNS precedence on UDP/53 & TCP/53, `SIGHUP`/PID file safety, concurrent RPC handoff, `Hook B1`/`B2`, edge-triggered FSM, Watchdog/`pause_kill_switch`, `OP_CANCEL`, orthogonal epochs, and Split Direct DNS), Swift `SwiftModelsTests` & `VPNConfigDiscoveryTests`, full `swiftc -typecheck -warnings-as-errors`, `newsyslog -nvrf`, and `DirectRoute-1.3.2.pkg` `CDHash` (`25f1da88dea349ffc771274d4cdfea9218b1f4d0`)/signature/`otool -L`/`plutil`/`newsyslog.d` checks pass in `./tests/run_all.sh`. Full packet-capture (`sudo`/`tcpdump`) tests in `tests/verify_live_leaks.sh` require interactive root execution on the target host alongside active VPN connections.
+> **Verification boundary:** Automated shell lint (`6/6`), Go `-p 2 -parallel 2 -race -count=1` tests across all 10 testable packages (`directrouted`, `capture`, `darwin`, `dns`, `egress`, `ipc`, `netcontrol`, `policy`, `router`, `sni` — including O(L) policy differential fuzzing & 2048-rule benchmarks, `ActionVPN` precedence over `tempApexDirect`, CAS token teardown, 12 MiB gzip bomb & SSRF matrix, `defer releaseFake()`, async TCP/QUIC dials, `aCache` cap, `TypeSVCB` sanitization, TXID checks, and Standby probe fallback), Swift `SwiftModelsTests`, `VPNConfigDiscoveryTests`, & `DiscoveryV6Tests` (including non-blocking `strictUnlisted` recovery on `controlQueue`, `v5 -> v6` atomic backup, PSL & `rtlcdn.com` classification, `libxml2` `HTML_PARSE_NONET` & CSS lexer, WAF false-positive fix, auditor & conflict parity), full `swiftc -typecheck -warnings-as-errors -lxml2`, and `DirectRoute-1.4.0.pkg` `CDHash` (`5eac855bcaf9647bfa48d05d9458432b92d36f1b`)/signature/`otool -L` (incl. `/usr/lib/libxml2.2.dylib`)/`plutil`/`newsyslog.d` checks pass in `./tests/run_all.sh`. Package upgrade installation (`sudo installer`) and baseline live VPN egress check (`api.ipify.org`) were verified on the target Intel macOS host; full multi-VPN `tcpdump` capture tests in `tests/verify_live_leaks.sh` require interactive root execution alongside each active VPN client.
 
 ## License
 

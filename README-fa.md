@@ -1,10 +1,20 @@
-# DirectRoute نسخهٔ ۱٫۳٫۲ برای مک اینتل (macOS 12+)
+# DirectRoute نسخه 1.4.0 برای مک اینتل (macOS 12+)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-[English](README.md) · [گزارش بررسی فنی](AUDIT-fa.md) · [صفحهٔ انتشار](https://github.com/ar-sam/DirectRoute-Intel/releases/latest) · [مجوز](LICENSE)
+[English](README.md) · [گزارش بررسی فنی](AUDIT-fa.md) · [صفحه انتشار](https://github.com/ar-sam/DirectRoute-Intel/releases/latest) · [مجوز](LICENSE)
 
-DirectRoute یک سامانهٔ بومی تفکیک ترافیک (Split-Tunneling) برای مک اینتل (`x86_64`، macOS 12.0 به بالا) است تا وب‌سایت‌ها، سرویس‌ها و اپلیکیشن‌های انتخابی شما (مانند بانک‌ها، درگاه‌های پرداخت، سامانه‌های دولتی و سایت‌های داخلی) بدون نیاز به قطع VPN، به‌صورت خام از اینترنت اصلی عبور کنند و سایر ترافیک TCP، ‏UDP، ‏DNS، ‏QUIC و WebRTC به‌صورت امن داخل VPN فعال باقی بماند.
+DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling) برای مک اینتل (`x86_64`، macOS 12.0 به بالا) است تا وب‌سایت‌ها، سرویس‌ها و اپلیکیشن‌های انتخابی شما (مانند بانک‌ها، درگاه‌های پرداخت، سامانه‌های دولتی و سایت‌های داخلی) بدون نیاز به قطع VPN، به‌صورت مستقیم از اینترنت اصلی عبور کنند و سایر ترافیک TCP، UDP، DNS، QUIC و WebRTC به‌صورت امن داخل VPN فعال باقی بماند.
+
+## تغییرات کلیدی نسخه 1.4.0 (کشف خودکار وابستگی‌ها، گراف نسخه 6، سقف 2048 قانون و رفع اختلال `strictUnlisted`)
+- **کشف ترکیبی دومرحله‌ای وابستگی‌های وب‌سایت (`StaticScanner.swift`، `egress/probe.go`، `capture/session.go`، `DiscoveryReviewSheet.swift`):**
+  - **مرحله 1 (پیش‌اسکن ایستای منابع):** استخراج دامنه‌های منابع اجرایی (`script`، `link`، `img`، `source`، `video`، `audio`، `iframe`، `object`، `style` و CSS `@import`/`url(...)`) با `/usr/lib/libxml2.2.dylib` (`HTML_PARSE_NONET`) و lexer خطی O(N) بدون اجرای JS و با نادیده‌گرفتن `<a href>` و `form[action]`. مسیر پیش‌فرض از اتصال فعال با خواندن جریانی (`session.bytes(for:)`، لغو صریح `task.cancel()` و `timeoutIntervalForResource`) و گزینه صریح «بررسی با اینترنت مستقیم» (`probe_direct_url` / `probe_direct_same_host_css`) همراه با هشدار نشت ISP، فیلتر کامل SSRF، سقف `2 MiB` پیش از decompression و `384 KiB`/`128 KiB` پس از آن، پاک‌سازی UTF-8، بودجه JSON `768 KiB`، پشتیبانی `zlib` و fallback DNS در حالت Standby.
+  - **مرحله 2 (ثبت زنده اتصال‌ها):** RPCهای `start_capture` / `poll_capture` / `stop_capture` (پنجره پیش‌فرض `60s`، تفریق نویز `5–8s`، سقف `512` دامنه، هشدار ECH/DoH، بررسی `session_id` و watchdog یک‌ثانیه‌ای). لایه موقت `tempApexDirect` فقط در RAM با توکن CAS یکنواخت که پس از اولویت‌های 1 تا 5 بررسی می‌شود تا هرگز بر `ActionBlock` یا `ActionVPN` صریح غلبه نکند؛ جداسازی تنظیم `strictKillSwitch` از وضعیت فعال‌بودن kill-switch تا ثبت منفعل روی VPN سالم متوقف نشود.
+- **گراف والد/فرزند `schemaVersion = 6` و به‌روزرسانی قوانین قدیمی (`Models.swift`، `RuleGraphValidator.swift`، `RuleCompiler.swift`، `OfflineRuleAuditor.swift`، `BatchScanner.swift`):** مهاجرت اتمیک `v5 -> v6` با پشتیبان `settings.v5.backup.json` (`fsync` + rename)، ردیابی چندبه‌چند بدون چرخه با کامپایل تخت برای دیمن، پاک‌سازی `sourceURL` به `scheme://host/path`، `PSLResolver` (+ پسوندهای خصوصی ایران مثل `arvanstorage.ir`)، `DomainClassifier` پنج‌سطحی (تفکیک `rtlcdn.com` اختصاصی از CDN مشترک)، ممیزی آفلاین بدون اینترنت (فقط روی `.direct`) و اسکن دسته‌جمعی با diff سه‌حالته.
+- **موتور O(L) با سقف 2048 قانون و `WireRule` سبک (`policy.go`، `ipc/`، `DaemonClient.swift`):** افزایش سقف از `512` به `2048`، جایگزینی اسکن خطی با نقشه‌های پسوندی معکوس و CIDR (`456.7 ns/op` و `0 allocs/op` روی `N=2048`)، ارسال `WireRule` سبک (بدترین حالت `626.1 KiB` زیر سقف `1 MiB`)، محدودسازی قطعی `PopulateResetTargets` به `64` دامنه و صف کنترلی `.userInteractive` (`controlQueue`) برای `disable`/`disarmForQuit`/`pauseKillSwitch` و خاموش‌کردن فوری `strictUnlisted`.
+- **رفع قطعی `strictUnlisted` و سخت‌سازی مسیر داده (`MainWindowView.swift`، `PopoverView.swift`، `Store.swift`، `stack.go`، `dns.go`):**
+  - اصلاح برچسب گمراه‌کننده `strictUnlisted` به «حالت فقط-لیست‌سفید» (مسدودسازی همه ترافیک خارج از لیست حتی وقتی VPN متصل است)، افزودن دیالوگ تأیید هنگام نبود قانون Force VPN، بنر هشدار قرمز با دکمه یک‌کلیکی خاموش‌کردن در `Overview`/`Destinations`/`Popover` (از روی `controlQueue` بدون توقف پشت `busy` و با تطبیق پاسخ دیمن) و لاگ `[WARN]` محدودشده روی `ActionBlock`.
+  - رفع باگ `defer releaseFake()`، خروج dialهای deferred TCP و `QUICAcc` از `utunReadLoop`، جداسازی context در singleflight DNS، سقف `2048` برای `aCache`، پاک‌سازی `TypeSVCB` (64)، بررسی TXID در پاسخ UDP DNS، تکه‌تکه‌کردن `pumpSOCKS5UDPReplies`، سقوط به `ErrUseFakeIPFallback` روی برخورد CIDR مستقیم و خروج `pfctl` از زیر `DaemonApp.mu`.
 
 ## تغییرات کلیدی نسخهٔ ۱٫۳٫۲ (رفع مشکل `LNA` مرورگرها با `Real-IP`، تکه‌تکه‌کردن `UDP/QUIC` و دیدپذیری خطاها)
 - **حالت `Real-IP` برای `ActionVPN` بدون وابستگی به تنظیمات مرورگر (`dns.go`، `main.go`، `ipc/`):** مقدار پیش‌فرض `vpnDNSMode` روی `"realIP"` قرار گرفت تا دامنه‌های عمومی و `ChatGPT` (`chatgpt.com`، `web-sandbox.oaiusercontent.com`) به‌جای آدرس مصنوعی `100.126.0.0/16`، آی‌پی واقعی عمومی از `VPNDNS` بگیرند و محدودیت `Local Network Access (LNA)` روی کادرهای sandboxed در کروم، سافاری، فایرفاکس و Electron برطرف شود. دامنه‌های `ActionDirect` برای صفر تداخل در CDN مشترک روی `Fake-IP` باقی می‌مانند؛ فیلتر امنیتی ضدنشت، سقف `TTL` (`30s` عمومی / `15s` بدون stale fallback برای `Happ 198.18.0.0/15`)، رفتار `Fail-Closed` (`SERVFAIL`)، سقوط امن `Proxy-mode` به `Fake-IP` و سقف `2048` ورودی برای `vpnDNSCache` اعمال شده است.
@@ -53,16 +63,16 @@ DirectRoute یک سامانهٔ بومی تفکیک ترافیک (Split-Tunnelin
 
 ## نصب و ارتقا (macOS 15 تا 26)
 
-مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بستهٔ `DirectRoute-1.3.2.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.0`/`v1.3.1` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن `disable` می‌کند تا هیچ مسیر یتیمی باقی نماند.
+مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بسته `DirectRoute-1.4.0.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن `disable` می‌کند تا هیچ مسیر یتیمی باقی نماند.
 
-1. مقدار `SHA-256` بستهٔ `DirectRoute-1.3.2.pkg` را بررسی کنید:
+1. مقدار `SHA-256` بسته `DirectRoute-1.4.0.pkg` را بررسی کنید:
    ```text
-   a7954e8359ecbcba591e731b3b2bab05bb99423a5d5e9e6175abd5e83fec781f
+   ee36e8723ef8b83d3a155237f82f786d0405ad8f0b36b0f4075275af4782d70c
    ```
 2. به دلیل امضای محلی (`codesign --sign - --options runtime`)، برای نصب بدون خطای Gatekeeper در **macOS 15 تا 26**:
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.3.2.pkg
-   sudo installer -pkg DirectRoute-1.3.2.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.4.0.pkg
+   sudo installer -pkg DirectRoute-1.4.0.pkg -target /
    open /Applications/DirectRoute.app
    ```
 3. برای حذف کامل، از دکمهٔ **حذف برنامه** در خود اپ یا اجرای `./Uninstall.command` استفاده کنید.
@@ -76,7 +86,7 @@ sudo ./tests/verify_live_leaks.sh --modes "happ-tun happ-proxy openvpn amnezia"
 ```
 
 > [!IMPORTANT]
-> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint، `go test -p 2 -race` روی هر ۹ پکیج Go شامل حالت `Real-IP` برای `ActionVPN`، پاک‌سازی `TypeHTTPS` با حفظ `alpn="h3,h2"`، تکه‌تکه‌کردن `RFC 791` برای `UDP`، `effectiveUTUNMTU`، تله‌متری حذف بی‌صدا، سقف `vpnDNSCache`، بازسازی `-ifscope` هم‌نام `utun`، رفع ددلاک `logWarnLocked`، قفل `probeInFlight` در `TunnelHealth`، `DeadVPNIP`، طبقه‌بندی `packet-tunnel` در `.appex`، کشف امن endpointهای VPN، اولویت DNS اپ‌های مستثنی روی UDP/53 و TCP/53، `SIGHUP`/PID file و هم‌زمانی RPC، آزمون‌های Swift `SwiftModelsTests` و `VPNConfigDiscoveryTests`، `swiftc -typecheck -warnings-as-errors`، `newsyslog -nvrf` و تأیید `CDHash` بستهٔ `DirectRoute-1.3.2.pkg` با مقدار `25f1da88dea349ffc771274d4cdfea9218b1f4d0`) در `./tests/run_all.sh` موفق بوده‌اند. آزمون زندهٔ `tcpdump` در `tests/verify_live_leaks.sh` نیازمند اجرای دستی با `sudo` است.
+> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint `6/6`، `go test -p 2 -parallel 2 -race -count=1` روی هر 10 پکیج Go شامل تست تفاضلی O(L) و بنچمارک 2048 قانون، اولویت `ActionVPN` بر `tempApexDirect`، توکن CAS، بمب gzip `12 MiB` و SSRF، رفع `defer releaseFake()`، dial غیرمسدودکننده TCP/QUIC، سقف `aCache`، پاک‌سازی `TypeSVCB`، بررسی TXID و fallback Standby؛ آزمون‌های Swift `SwiftModelsTests`، `VPNConfigDiscoveryTests` و `DiscoveryV6Tests` شامل بازیابی غیرمسدودکننده `strictUnlisted` روی `controlQueue`، مهاجرت اتمیک `v5 -> v6`، PSL و `rtlcdn.com`، `libxml2` `HTML_PARSE_NONET`، WAF و auditor؛ `swiftc -typecheck -warnings-as-errors -lxml2` و تأیید `CDHash` بسته `DirectRoute-1.4.0.pkg` با مقدار `5eac855bcaf9647bfa48d05d9458432b92d36f1b` و `otool -L` شامل `/usr/lib/libxml2.2.dylib`) در `./tests/run_all.sh` موفق بوده‌اند. نصب بسته (`sudo installer`) و بررسی پایه خروج VPN (`api.ipify.org`) روی ماشین هدف انجام شد؛ آزمون کامل `tcpdump` چند-VPN در `tests/verify_live_leaks.sh` نیازمند اجرای تعاملی با `sudo` کنار هر VPN فعال است.
 
 ## مجوز (License)
 
