@@ -15,9 +15,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"co.directroute/daemon/internal/capture"
 	"co.directroute/daemon/internal/darwin"
+	"co.directroute/daemon/internal/egress"
 	"co.directroute/daemon/internal/logbuf"
 	"co.directroute/daemon/internal/policy"
 )
@@ -34,7 +37,54 @@ type Handler interface {
 const (
 	MaxEventSubscribers = 8
 	eventWriteTimeout   = 2 * time.Second
+
+	MaxProbesPerMinute   = 10
+	MaxCapturesPerMinute = 4
 )
+
+// ProbeHandler is optionally implemented by Handler implementations supporting
+// hardened Stage 1 direct probes (probe_direct_url / probe_direct_same_host_css).
+type ProbeHandler interface {
+	ProbeDirectURL(ctx context.Context, rawURL string) (egress.ProbeResult, error)
+	ProbeDirectSameHostCSS(ctx context.Context, host string, urls []string) (egress.ProbeCSSResult, error)
+}
+
+// CaptureHandler is optionally implemented by Handler implementations supporting
+// Stage 2 passive live capture (start_capture / poll_capture / stop_capture).
+type CaptureHandler interface {
+	StartCapture(ctx context.Context, cfg capture.StartConfig) (capture.StartResult, error)
+	PollCapture(ctx context.Context) capture.PollResult
+	StopCapture(ctx context.Context) capture.PollResult
+}
+
+type slidingRateLimiter struct {
+	mu     sync.Mutex
+	max    int
+	window time.Duration
+	hits   []time.Time
+}
+
+func newSlidingRateLimiter(max int, window time.Duration) *slidingRateLimiter {
+	return &slidingRateLimiter{max: max, window: window}
+}
+
+func (l *slidingRateLimiter) allow(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := now.Add(-l.window)
+	keep := l.hits[:0]
+	for _, t := range l.hits {
+		if t.After(cutoff) {
+			keep = append(keep, t)
+		}
+	}
+	l.hits = keep
+	if len(l.hits) >= l.max {
+		return false
+	}
+	l.hits = append(l.hits, now)
+	return true
+}
 
 // UIActivityHandler is optionally implemented by Handler implementations that
 // adjust background polling cadence based on whether a UI window/popover is open.
@@ -130,6 +180,10 @@ type Server struct {
 
 	subMu sync.Mutex
 	subs  map[*subscriber]struct{}
+
+	probeLimiter   *slidingRateLimiter
+	captureLimiter *slidingRateLimiter
+	probeInFlight  atomic.Bool
 }
 
 func NewServer(socketPath string, authCfg darwin.PeerAuthConfig, handler Handler, logs *logbuf.Buffer) *Server {
@@ -137,12 +191,14 @@ func NewServer(socketPath string, authCfg darwin.PeerAuthConfig, handler Handler
 		socketPath = DefaultSocketPath
 	}
 	return &Server{
-		socketPath: socketPath,
-		authCfg:    authCfg,
-		handler:    handler,
-		logs:       logs,
-		closeCh:    make(chan struct{}),
-		subs:       make(map[*subscriber]struct{}),
+		socketPath:     socketPath,
+		authCfg:        authCfg,
+		handler:        handler,
+		logs:           logs,
+		closeCh:        make(chan struct{}),
+		subs:           make(map[*subscriber]struct{}),
+		probeLimiter:   newSlidingRateLimiter(MaxProbesPerMinute, time.Minute),
+		captureLimiter: newSlidingRateLimiter(MaxCapturesPerMinute, time.Minute),
 	}
 }
 
@@ -413,10 +469,16 @@ func writeJSONLine(conn net.Conn, v any, timeout time.Duration) error {
 	return err
 }
 
-func normalizeRules(in []policy.Rule) ([]policy.Rule, error) {
+func normalizeWireRules(in []WireRule) ([]policy.Rule, error) {
+	if len(in) > MaxRules {
+		return nil, fmt.Errorf("rule count %d exceeds maximum %d", len(in), MaxRules)
+	}
 	out := make([]policy.Rule, 0, len(in))
-	for _, r := range in {
-		nr, err := policy.ValidateAndNormalizeRule(r)
+	for _, w := range in {
+		if len(strings.TrimSpace(w.Target)) > MaxTargetBytes {
+			return nil, fmt.Errorf("rule target exceeds %d bytes", MaxTargetBytes)
+		}
+		nr, err := policy.ValidateAndNormalizeRule(w.ToPolicyRule())
 		if err != nil {
 			return nil, err
 		}
@@ -438,7 +500,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 				return errResp(req.ID, "invalid_params", err.Error())
 			}
 		}
-		rules, err := normalizeRules(p.Rules)
+		rules, err := normalizeWireRules(p.Rules)
 		if err != nil {
 			return errResp(req.ID, "invalid_rules", err.Error())
 		}
@@ -486,7 +548,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 				return errResp(req.ID, "invalid_params", err.Error())
 			}
 		}
-		rules, err := normalizeRules(p.Rules)
+		rules, err := normalizeWireRules(p.Rules)
 		if err != nil {
 			return errResp(req.ID, "invalid_rules", err.Error())
 		}
@@ -580,6 +642,138 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 			ah.HandleAppLifecycleHint(p.PID, p.BundlePath, p.Launched)
 		}
 		return Response{ID: req.ID, OK: true, Result: map[string]bool{"ok": true}}
+
+	case "probe_direct_url":
+		var p ProbeDirectURLParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return errResp(req.ID, "invalid_params", err.Error())
+			}
+		}
+		ph, ok := s.handler.(ProbeHandler)
+		if !ok {
+			return errResp(req.ID, "unsupported", "probe_direct_url is not supported")
+		}
+		if !s.probeLimiter.allow(time.Now()) {
+			if s.logs != nil {
+				s.logs.Warn("audit", "probe_direct_url rate limited")
+			}
+			return errResp(req.ID, "rate_limited", "probe rate limit exceeded (max 10/min)")
+		}
+		if !s.probeInFlight.CompareAndSwap(false, true) {
+			return errResp(req.ID, "probe_busy", "another direct probe is already running")
+		}
+		defer s.probeInFlight.Store(false)
+
+		if s.logs != nil {
+			s.logs.Info("audit", "probe_direct_url requested")
+		}
+		probeCtx, probeCancel := context.WithTimeout(ctx, egress.ProbeTotalTimeout+time.Second)
+		defer probeCancel()
+		res, err := ph.ProbeDirectURL(probeCtx, p.URL)
+		if err != nil {
+			if errors.Is(err, egress.ErrProbeBusy) {
+				return errResp(req.ID, "probe_busy", err.Error())
+			}
+			if errors.Is(err, egress.ErrSSRFBlocked) {
+				if s.logs != nil {
+					s.logs.Warn("audit", "probe_direct_url SSRF blocked: %v", err)
+				}
+				return errResp(req.ID, "ssrf_blocked", err.Error())
+			}
+			return errResp(req.ID, "probe_failed", err.Error())
+		}
+		return Response{ID: req.ID, OK: true, Result: res}
+
+	case "probe_direct_same_host_css":
+		var p ProbeDirectSameHostCSSParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return errResp(req.ID, "invalid_params", err.Error())
+			}
+		}
+		ph, ok := s.handler.(ProbeHandler)
+		if !ok {
+			return errResp(req.ID, "unsupported", "probe_direct_same_host_css is not supported")
+		}
+		if !s.probeLimiter.allow(time.Now()) {
+			if s.logs != nil {
+				s.logs.Warn("audit", "probe_direct_same_host_css rate limited")
+			}
+			return errResp(req.ID, "rate_limited", "probe rate limit exceeded (max 10/min)")
+		}
+		if !s.probeInFlight.CompareAndSwap(false, true) {
+			return errResp(req.ID, "probe_busy", "another direct probe is already running")
+		}
+		defer s.probeInFlight.Store(false)
+
+		if s.logs != nil {
+			s.logs.Info("audit", "probe_direct_same_host_css host=%s count=%d", p.Host, len(p.URLs))
+		}
+		probeCtx, probeCancel := context.WithTimeout(ctx, egress.ProbeTotalTimeout+time.Second)
+		defer probeCancel()
+		res, err := ph.ProbeDirectSameHostCSS(probeCtx, p.Host, p.URLs)
+		if err != nil {
+			if errors.Is(err, egress.ErrProbeBusy) {
+				return errResp(req.ID, "probe_busy", err.Error())
+			}
+			if errors.Is(err, egress.ErrSSRFBlocked) {
+				return errResp(req.ID, "ssrf_blocked", err.Error())
+			}
+			return errResp(req.ID, "probe_failed", err.Error())
+		}
+		return Response{ID: req.ID, OK: true, Result: res}
+
+	case "start_capture":
+		var p StartCaptureParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return errResp(req.ID, "invalid_params", err.Error())
+			}
+		}
+		ch, ok := s.handler.(CaptureHandler)
+		if !ok {
+			return errResp(req.ID, "unsupported", "start_capture is not supported")
+		}
+		if !s.captureLimiter.allow(time.Now()) {
+			if s.logs != nil {
+				s.logs.Warn("audit", "start_capture rate limited")
+			}
+			return errResp(req.ID, "rate_limited", "capture rate limit exceeded (max 4/min)")
+		}
+		if s.logs != nil {
+			s.logs.Info("audit", "start_capture host=%s duration=%d baseline=%d tempApex=%v", p.TargetHost, p.DurationSec, p.BaselineSec, p.TempApexDirect)
+		}
+		res, err := ch.StartCapture(ctx, capture.StartConfig{
+			TargetHost:     p.TargetHost,
+			DurationSec:    p.DurationSec,
+			BaselineSec:    p.BaselineSec,
+			TempApexDirect: p.TempApexDirect,
+		})
+		if err != nil {
+			if errors.Is(err, capture.ErrSessionActive) {
+				return errResp(req.ID, "capture_active", err.Error())
+			}
+			return errResp(req.ID, "capture_failed", err.Error())
+		}
+		return Response{ID: req.ID, OK: true, Result: res}
+
+	case "poll_capture":
+		ch, ok := s.handler.(CaptureHandler)
+		if !ok {
+			return errResp(req.ID, "unsupported", "poll_capture is not supported")
+		}
+		return Response{ID: req.ID, OK: true, Result: ch.PollCapture(ctx)}
+
+	case "stop_capture":
+		ch, ok := s.handler.(CaptureHandler)
+		if !ok {
+			return errResp(req.ID, "unsupported", "stop_capture is not supported")
+		}
+		if s.logs != nil {
+			s.logs.Info("audit", "stop_capture requested")
+		}
+		return Response{ID: req.ID, OK: true, Result: ch.StopCapture(ctx)}
 
 	case "self_uninstall":
 		var p SelfUninstallParams

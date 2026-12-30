@@ -1,8 +1,12 @@
 package policy
 
 import (
+	"fmt"
+	"math/rand"
 	"net/netip"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestRulePrecedenceAndBoundaries(t *testing.T) {
@@ -195,6 +199,374 @@ func TestDNSModeValidationAndLookup(t *testing.T) {
 	}
 	if got := eng.LookupDNSMode("unmatched.org"); got != "" {
 		t.Fatalf("unmatched.org dnsMode = %q, want empty", got)
+	}
+}
+
+func TestMaxRulesLimit(t *testing.T) {
+	rules := make([]Rule, MaxRules)
+	for i := range rules {
+		rules[i] = Rule{
+			ID:      fmt.Sprintf("r%d", i),
+			Target:  fmt.Sprintf("s%d.example.com", i),
+			Action:  ActionDirect,
+			Kind:    KindDomain,
+			Enabled: true,
+		}
+	}
+	eng, err := NewEngine(rules, false)
+	if err != nil {
+		t.Fatalf("expected %d rules to succeed, got %v", MaxRules, err)
+	}
+	if eng.EnabledRuleCount() != MaxRules {
+		t.Fatalf("EnabledRuleCount = %d, want %d", eng.EnabledRuleCount(), MaxRules)
+	}
+
+	tooMany := append(rules, Rule{
+		ID:      "overflow",
+		Target:  "overflow.example.com",
+		Action:  ActionDirect,
+		Kind:    KindDomain,
+		Enabled: true,
+	})
+	if err := eng.Update(tooMany, false); err == nil {
+		t.Fatalf("expected %d rules to be rejected", len(tooMany))
+	}
+	if eng.EnabledRuleCount() != MaxRules {
+		t.Fatalf("failed Update must preserve previous snapshot count %d, got %d", MaxRules, eng.EnabledRuleCount())
+	}
+}
+
+func TestTempApexDirectOverlay(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	rules := []Rule{
+		{ID: "b1", Target: "blocked.ir", Action: ActionBlock, Kind: KindExact, Enabled: true},
+		{ID: "v1", Target: "app.ir", Action: ActionVPN, Kind: KindExact, Enabled: true},
+	}
+	eng, err := NewEngine(rules, true)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	eng.SetNowFunc(func() time.Time { return now })
+
+	// Default gate is false -> inactive even if installed.
+	if err := eng.SetTempApexDirect("app.ir", now.Add(60*time.Second)); err != nil {
+		t.Fatalf("SetTempApexDirect: %v", err)
+	}
+	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionVPN {
+		t.Fatalf("expected inactive overlay with gate down, got %s", got)
+	}
+
+	// Gate on (VPN up, no kill switch) -> matches apex ONLY.
+	eng.SetTempApexGate(true, false)
+	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionDirect {
+		t.Fatalf("expected tempApexDirect -> direct, got %s", got)
+	}
+	if got := eng.Evaluate("www.app.ir", netip.Addr{}); got != ActionBlock {
+		t.Fatalf("expected subdomain not matched by tempApexDirect (strictUnlisted -> block), got %s", got)
+	}
+
+	// Update() must NOT clear tempApexDirect.
+	if err := eng.Update(rules, true); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if dom, _, active := eng.TempApexDirect(); !active || dom != "app.ir" {
+		t.Fatalf("expected overlay to survive Update, got dom=%q active=%v", dom, active)
+	}
+
+	// Tier 2 (block) MUST beat tempApexDirect.
+	if err := eng.SetTempApexDirect("blocked.ir", now.Add(60*time.Second)); err != nil {
+		t.Fatalf("SetTempApexDirect blocked: %v", err)
+	}
+	if got := eng.Evaluate("blocked.ir", netip.Addr{}); got != ActionBlock {
+		t.Fatalf("expected block to beat tempApexDirect, got %s", got)
+	}
+
+	// Kill switch disables overlay immediately.
+	if err := eng.SetTempApexDirect("app.ir", now.Add(60*time.Second)); err != nil {
+		t.Fatalf("SetTempApexDirect: %v", err)
+	}
+	eng.SetTempApexGate(true, true)
+	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionVPN {
+		t.Fatalf("expected killSwitch to suppress overlay, got %s", got)
+	}
+
+	// VPN down disables overlay immediately.
+	eng.SetTempApexGate(false, false)
+	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionVPN {
+		t.Fatalf("expected VPN down to suppress overlay, got %s", got)
+	}
+
+	// Expiry disables overlay immediately.
+	eng.SetTempApexGate(true, false)
+	now = now.Add(61 * time.Second)
+	if got := eng.Evaluate("app.ir", netip.Addr{}); got != ActionVPN {
+		t.Fatalf("expected expired overlay to stop matching, got %s", got)
+	}
+}
+
+// referenceLinearEvaluate mirrors the original linear-scan Engine implementation for differential testing.
+func referenceLinearEvaluate(rules []Rule, strictUnlisted bool, host string, ip netip.Addr) Action {
+	h := normalizeHost(host)
+	if ip.IsValid() {
+		ip = ip.Unmap()
+	}
+	if IsProtectedLocalHost(h) || IsProtectedLocalIP(ip) {
+		return ActionDirect
+	}
+
+	type refW struct {
+		host, suffix string
+		matchApex    bool
+		action       Action
+	}
+	type refC struct {
+		prefix netip.Prefix
+		action Action
+	}
+	blockExact := map[string]struct{}{}
+	var blockWild []string
+	var blockPfx []netip.Prefix
+	exact := map[string]Action{}
+	var wild []refW
+	var cidrs []refC
+
+	for _, raw := range rules {
+		if !raw.Enabled {
+			continue
+		}
+		r, err := ValidateAndNormalizeRule(raw)
+		if err != nil {
+			continue
+		}
+		switch r.Kind {
+		case KindExact:
+			if r.Action == ActionBlock {
+				blockExact[r.Target] = struct{}{}
+			} else if prev, ok := exact[r.Target]; !ok || (prev == ActionDirect && r.Action == ActionVPN) {
+				exact[r.Target] = r.Action
+			}
+		case KindDomain:
+			suf := "." + r.Target
+			if r.Action == ActionBlock {
+				blockExact[r.Target] = struct{}{}
+				blockWild = append(blockWild, suf)
+			} else {
+				wild = append(wild, refW{host: r.Target, suffix: suf, matchApex: true, action: r.Action})
+			}
+		case KindWildcard:
+			suf := strings.TrimPrefix(r.Target, "*")
+			if r.Action == ActionBlock {
+				blockWild = append(blockWild, suf)
+			} else {
+				wild = append(wild, refW{suffix: suf, matchApex: false, action: r.Action})
+			}
+		case KindIP:
+			a := netip.MustParseAddr(r.Target).Unmap()
+			p := netip.PrefixFrom(a, a.BitLen()).Masked()
+			if r.Action == ActionBlock {
+				blockPfx = append(blockPfx, p)
+			} else {
+				cidrs = append(cidrs, refC{prefix: p, action: r.Action})
+			}
+		case KindCIDR:
+			p := netip.MustParsePrefix(r.Target).Masked()
+			if r.Action == ActionBlock {
+				blockPfx = append(blockPfx, p)
+			} else {
+				cidrs = append(cidrs, refC{prefix: p, action: r.Action})
+			}
+		}
+	}
+
+	if h != "" {
+		if _, ok := blockExact[h]; ok {
+			return ActionBlock
+		}
+		for _, suf := range blockWild {
+			if strings.HasSuffix(h, suf) && len(h) > len(suf) {
+				return ActionBlock
+			}
+		}
+	}
+	if ip.IsValid() {
+		for _, p := range blockPfx {
+			if p.Contains(ip) {
+				return ActionBlock
+			}
+		}
+	}
+	if h != "" {
+		if act, ok := exact[h]; ok {
+			return act
+		}
+	}
+	if h != "" {
+		bestLen := 0
+		var bestAct Action
+		matched := false
+		for _, w := range wild {
+			hit := (w.matchApex && h == w.host) || (strings.HasSuffix(h, w.suffix) && len(h) > len(w.suffix))
+			if hit {
+				if !matched || len(w.suffix) > bestLen {
+					bestLen = len(w.suffix)
+					bestAct = w.action
+					matched = true
+				} else if len(w.suffix) == bestLen && bestAct == ActionDirect && w.action == ActionVPN {
+					bestAct = ActionVPN
+				}
+			}
+		}
+		if matched {
+			return bestAct
+		}
+	}
+	if ip.IsValid() {
+		bestBits := -1
+		var bestAct Action
+		matched := false
+		for _, c := range cidrs {
+			if c.prefix.Contains(ip) {
+				bits := c.prefix.Bits()
+				if !matched || bits > bestBits {
+					bestBits = bits
+					bestAct = c.action
+					matched = true
+				} else if bits == bestBits && bestAct == ActionDirect && c.action == ActionVPN {
+					bestAct = ActionVPN
+				}
+			}
+		}
+		if matched {
+			return bestAct
+		}
+	}
+	if strictUnlisted {
+		return ActionBlock
+	}
+	return ActionVPN
+}
+
+func TestDifferentialVsReferenceLinear(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	actions := []Action{ActionDirect, ActionVPN, ActionBlock}
+	baseDomains := []string{"a.ir", "b.a.ir", "c.b.a.ir", "shop.com", "cdn.shop.com", "tie.ir", "x.y.z.org"}
+	prefixes := []string{"5.6.0.0/16", "5.6.7.0/24", "5.6.7.8/32", "2001:db8::/32", "2001:db8:1::/48"}
+
+	for trial := 0; trial < 200; trial++ {
+		n := rng.Intn(40) + 1
+		rules := make([]Rule, 0, n)
+		for i := 0; i < n; i++ {
+			act := actions[rng.Intn(len(actions))]
+			enabled := rng.Intn(10) > 1
+			var kind Kind
+			var target string
+			switch rng.Intn(5) {
+			case 0:
+				kind = KindExact
+				target = baseDomains[rng.Intn(len(baseDomains))]
+			case 1:
+				kind = KindDomain
+				target = baseDomains[rng.Intn(len(baseDomains))]
+			case 2:
+				kind = KindWildcard
+				target = "*." + baseDomains[rng.Intn(len(baseDomains))]
+			case 3:
+				kind = KindCIDR
+				target = prefixes[rng.Intn(len(prefixes))]
+			case 4:
+				kind = KindIP
+				if rng.Intn(2) == 0 {
+					target = "5.6.7.8"
+				} else {
+					target = "2001:db8:1::1"
+				}
+			}
+			rules = append(rules, Rule{
+				ID:      fmt.Sprintf("t%d-%d", trial, i),
+				Target:  target,
+				Action:  act,
+				Kind:    kind,
+				Enabled: enabled,
+			})
+		}
+
+		strict := rng.Intn(2) == 0
+		eng, err := NewEngine(rules, strict)
+		if err != nil {
+			t.Fatalf("trial %d NewEngine: %v", trial, err)
+		}
+
+		testHosts := append(append([]string(nil), baseDomains...), "sub.c.b.a.ir", "www.shop.com", "notshop.com", "localhost", "printer.local", "")
+		testIPs := []netip.Addr{{}, netip.MustParseAddr("5.6.7.8"), netip.MustParseAddr("5.6.7.9"), netip.MustParseAddr("5.6.8.1"), netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("192.168.1.1"), netip.MustParseAddr("2001:db8:1::1"), netip.MustParseAddr("2001:db8:2::1")}
+
+		for _, h := range testHosts {
+			for _, ip := range testIPs {
+				got := eng.Evaluate(h, ip)
+				want := referenceLinearEvaluate(rules, strict, h, ip)
+				if got != want {
+					t.Fatalf("trial %d Evaluate(%q, %v) = %s, want %s (strict=%v)", trial, h, ip, got, want, strict)
+				}
+			}
+		}
+	}
+}
+
+func makeBenchRules2048() []Rule {
+	rules := make([]Rule, 0, MaxRules)
+	for i := 0; i < 1600; i++ {
+		rules = append(rules, Rule{
+			ID:      fmt.Sprintf("d%d", i),
+			Target:  fmt.Sprintf("site%d.example%d.ir", i, i%50),
+			Action:  ActionDirect,
+			Kind:    KindDomain,
+			Enabled: true,
+		})
+	}
+	for i := 0; i < 248; i++ {
+		rules = append(rules, Rule{
+			ID:      fmt.Sprintf("w%d", i),
+			Target:  fmt.Sprintf("*.cdn%d.net", i),
+			Action:  ActionDirect,
+			Kind:    KindWildcard,
+			Enabled: true,
+		})
+	}
+	for i := 0; i < 200; i++ {
+		rules = append(rules, Rule{
+			ID:      fmt.Sprintf("c%d", i),
+			Target:  fmt.Sprintf("185.%d.0.0/16", i%250),
+			Action:  ActionDirect,
+			Kind:    KindCIDR,
+			Enabled: true,
+		})
+	}
+	return rules
+}
+
+func BenchmarkEvaluate2048(b *testing.B) {
+	rules := makeBenchRules2048()
+	eng, err := NewEngine(rules, false)
+	if err != nil {
+		b.Fatalf("NewEngine: %v", err)
+	}
+	ip := netip.MustParseAddr("185.42.1.2")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = eng.Evaluate("api.sub.site1234.example34.ir", ip)
+	}
+}
+
+func BenchmarkUpdate2048(b *testing.B) {
+	rules := makeBenchRules2048()
+	eng, err := NewEngine(nil, false)
+	if err != nil {
+		b.Fatalf("NewEngine: %v", err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := eng.Update(rules, false); err != nil {
+			b.Fatalf("Update: %v", err)
+		}
 	}
 }
 

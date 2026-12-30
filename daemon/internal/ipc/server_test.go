@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"co.directroute/daemon/internal/capture"
 	"co.directroute/daemon/internal/darwin"
+	"co.directroute/daemon/internal/egress"
 	"co.directroute/daemon/internal/logbuf"
 	"co.directroute/daemon/internal/policy"
 )
@@ -535,4 +537,173 @@ func TestExcludedAppsAndLifecycleHintIPC(t *testing.T) {
 		t.Fatalf("expected nil ExcludedApps when omitted by older client, got %#v", h.lastOpts.ExcludedApps)
 	}
 	h.optionsMockHandler.mu.Unlock()
+}
+
+type discoveryMockHandler struct {
+	mockHandler
+	mu            sync.Mutex
+	lastRules     []policy.Rule
+	captureActive bool
+	probeBlock    chan struct{}
+	probeStarted  chan struct{}
+}
+
+func (d *discoveryMockHandler) Enable(_ context.Context, rules []policy.Rule, blockDoH, strict bool) (DaemonStatus, error) {
+	d.mu.Lock()
+	d.lastRules = rules
+	d.mu.Unlock()
+	return d.mockHandler.Enable(context.Background(), rules, blockDoH, strict)
+}
+
+func (d *discoveryMockHandler) ApplyRules(_ context.Context, rules []policy.Rule, blockDoH bool) (DaemonStatus, error) {
+	d.mu.Lock()
+	d.lastRules = rules
+	d.mu.Unlock()
+	return d.mockHandler.ApplyRules(context.Background(), rules, blockDoH)
+}
+
+func (d *discoveryMockHandler) ProbeDirectURL(_ context.Context, rawURL string) (egress.ProbeResult, error) {
+	if d.probeStarted != nil {
+		select {
+		case d.probeStarted <- struct{}{}:
+		default:
+		}
+	}
+	if d.probeBlock != nil {
+		<-d.probeBlock
+	}
+	return egress.ProbeResult{FinalURL: rawURL, StatusCode: 200}, nil
+}
+
+func (d *discoveryMockHandler) ProbeDirectSameHostCSS(_ context.Context, _ string, urls []string) (egress.ProbeCSSResult, error) {
+	return egress.ProbeCSSResult{Stylesheets: make([]egress.StylesheetResult, len(urls))}, nil
+}
+
+func (d *discoveryMockHandler) StartCapture(_ context.Context, cfg capture.StartConfig) (capture.StartResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.captureActive {
+		return capture.StartResult{}, capture.ErrSessionActive
+	}
+	d.captureActive = true
+	return capture.StartResult{SessionID: "cap-test", Phase: capture.PhaseBaseline, TempApexActive: cfg.TempApexDirect, TempApexDomain: cfg.TargetHost}, nil
+}
+
+func (d *discoveryMockHandler) PollCapture(_ context.Context) capture.PollResult {
+	return capture.PollResult{SessionID: "cap-test", Phase: capture.PhaseCapturing, Observations: []capture.Observation{}}
+}
+
+func (d *discoveryMockHandler) StopCapture(_ context.Context) capture.PollResult {
+	d.mu.Lock()
+	d.captureActive = false
+	d.mu.Unlock()
+	return capture.PollResult{SessionID: "cap-test", Phase: capture.PhaseStopped, Observations: []capture.Observation{}}
+}
+
+func TestIPCWireRuleDefaultsAndLimits(t *testing.T) {
+	logs := logbuf.New(50)
+	h := &discoveryMockHandler{mockHandler: mockHandler{logs: logs}}
+	authCfg, err := darwin.ParsePinnedCDHash("DEV_UNPINNED", true)
+	if err != nil {
+		t.Fatalf("authCfg: %v", err)
+	}
+	dir, err := os.MkdirTemp("", "drw")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "w.sock")
+	srv := NewServer(sock, authCfg, h, logs)
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	// Stripped WireRule without "enabled" MUST default enabled = true.
+	r1 := sendRPC(t, sock, []byte(`{"id":"w1","method":"apply_rules","params":{"rules":[{"target":"rtl-theme.com","kind":"domain","action":"direct","dnsMode":"localDHCP"},{"target":"off.ir","kind":"exact","action":"direct","enabled":false}],"blockDoH":true}}`+"\n"))
+	if !r1.OK {
+		t.Fatalf("stripped WireRule apply_rules failed: %+v", r1)
+	}
+	h.mu.Lock()
+	if len(h.lastRules) != 2 || !h.lastRules[0].Enabled || h.lastRules[0].DNSMode != "localDHCP" || h.lastRules[1].Enabled {
+		t.Fatalf("unexpected decoded WireRules: %+v", h.lastRules)
+	}
+	h.mu.Unlock()
+
+	// MaxTargetBytes (253) exceeded -> rejected.
+	longHost := string(bytes.Repeat([]byte("a"), MaxTargetBytes+1)) + ".ir"
+	rLong := sendRPC(t, sock, []byte(`{"id":"w2","method":"apply_rules","params":{"rules":[{"target":"`+longHost+`","kind":"domain","action":"direct"}],"blockDoH":true}}`+"\n"))
+	if rLong.OK || rLong.Error == nil || rLong.Error.Code != "invalid_rules" {
+		t.Fatalf("expected invalid_rules for >253 byte target, got %+v", rLong)
+	}
+
+	// MaxRules (2048) exceeded -> rejected.
+	rules2049 := make([]WireRule, MaxRules+1)
+	for i := range rules2049 {
+		rules2049[i] = WireRule{Target: "example.com", Kind: policy.KindDomain, Action: policy.ActionDirect}
+	}
+	payload, _ := json.Marshal(map[string]any{"id": "w3", "method": "apply_rules", "params": map[string]any{"rules": rules2049, "blockDoH": true}})
+	rOver := sendRPC(t, sock, append(payload, '\n'))
+	if rOver.OK || rOver.Error == nil || rOver.Error.Code != "invalid_rules" {
+		t.Fatalf("expected invalid_rules for 2049 rules, got %+v", rOver)
+	}
+}
+
+func TestIPCProbeAndCaptureRateLimits(t *testing.T) {
+	logs := logbuf.New(50)
+	h := &discoveryMockHandler{mockHandler: mockHandler{logs: logs}}
+	authCfg, err := darwin.ParsePinnedCDHash("DEV_UNPINNED", true)
+	if err != nil {
+		t.Fatalf("authCfg: %v", err)
+	}
+	dir, err := os.MkdirTemp("", "drr")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "r.sock")
+	srv := NewServer(sock, authCfg, h, logs)
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	// Probe rate limit: 10 allowed, 11th rejected.
+	for i := 0; i < MaxProbesPerMinute; i++ {
+		resp := sendRPC(t, sock, []byte(`{"id":"p","method":"probe_direct_url","params":{"url":"https://example.com/"}}`+"\n"))
+		if !resp.OK {
+			t.Fatalf("probe %d failed unexpectedly: %+v", i, resp)
+		}
+	}
+	rLim := sendRPC(t, sock, []byte(`{"id":"p11","method":"probe_direct_url","params":{"url":"https://example.com/"}}`+"\n"))
+	if rLim.OK || rLim.Error == nil || rLim.Error.Code != "rate_limited" {
+		t.Fatalf("expected rate_limited on 11th probe, got %+v", rLim)
+	}
+
+	// Capture: active conflict + 4/min rate limit.
+	c1 := sendRPC(t, sock, []byte(`{"id":"c1","method":"start_capture","params":{"target_host":"rtl-theme.com"}}`+"\n"))
+	if !c1.OK {
+		t.Fatalf("start_capture 1 failed: %+v", c1)
+	}
+	cConflict := sendRPC(t, sock, []byte(`{"id":"c2","method":"start_capture","params":{"target_host":"other.com"}}`+"\n"))
+	if cConflict.OK || cConflict.Error == nil || cConflict.Error.Code != "capture_active" {
+		t.Fatalf("expected capture_active on concurrent start, got %+v", cConflict)
+	}
+	if resp := sendRPC(t, sock, []byte(`{"id":"poll","method":"poll_capture","params":{}}`+"\n")); !resp.OK {
+		t.Fatalf("poll_capture failed: %+v", resp)
+	}
+	if resp := sendRPC(t, sock, []byte(`{"id":"stop","method":"stop_capture","params":{}}`+"\n")); !resp.OK {
+		t.Fatalf("stop_capture failed: %+v", resp)
+	}
+	// Remaining 2 allowed starts within 1 min (we already used 2: c1 and cConflict).
+	for i := 0; i < 2; i++ {
+		if resp := sendRPC(t, sock, []byte(`{"id":"c","method":"start_capture","params":{"target_host":"rtl-theme.com"}}`+"\n")); !resp.OK {
+			t.Fatalf("start_capture %d failed: %+v", i+3, resp)
+		}
+		_ = sendRPC(t, sock, []byte(`{"id":"stop","method":"stop_capture","params":{}}`+"\n"))
+	}
+	cLim := sendRPC(t, sock, []byte(`{"id":"c5","method":"start_capture","params":{"target_host":"rtl-theme.com"}}`+"\n"))
+	if cLim.OK || cLim.Error == nil || cLim.Error.Code != "rate_limited" {
+		t.Fatalf("expected rate_limited on 5th capture start, got %+v", cLim)
+	}
 }

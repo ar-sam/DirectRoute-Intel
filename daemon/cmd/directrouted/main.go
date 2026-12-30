@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"co.directroute/daemon/internal/capture"
 	"co.directroute/daemon/internal/darwin"
 	"co.directroute/daemon/internal/dns"
 	"co.directroute/daemon/internal/egress"
@@ -70,6 +71,8 @@ type DaemonApp struct {
 	sm        *netcontrol.StateMachine
 
 	egressCli  *egress.Client
+	prober     *egress.Prober
+	captureMgr *capture.Manager
 	utunFile   *os.File
 	utunName   string
 	appTracker *darwin.AppTracker
@@ -178,6 +181,38 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 		}
 	}
 
+	app.prober = egress.NewProber(
+		func(ctx context.Context, dst netip.AddrPort, timeout time.Duration) (net.Conn, error) {
+			return directDialAdapter{app: app}.DialTCPDirect(ctx, dst, timeout)
+		},
+		func(ctx context.Context, host string) ([]netip.Addr, error) {
+			app.mu.Lock()
+			dnsSrv := app.dnsSrv
+			app.mu.Unlock()
+			if dnsSrv == nil {
+				return nil, errors.New("direct DNS resolver unavailable")
+			}
+			return dnsSrv.ResolveDirectA(ctx, host)
+		},
+	)
+	app.captureMgr = capture.NewManager(app.policy, func() (bool, bool) {
+		if app.sm == nil {
+			return false, true
+		}
+		_, enabled, snap, _, _, _, _, _ := app.sm.Snapshot()
+		app.mu.Lock()
+		transitioning := app.vpnTransitioning
+		app.mu.Unlock()
+		proxyPort := 0
+		if snap.ActiveVPN.ProxyPort != nil {
+			proxyPort = *snap.ActiveVPN.ProxyPort
+		}
+		vpnUp := enabled && !transitioning && (snap.VPNIfIndex > 0 || proxyPort > 0)
+		ks := app.sm.StrictKillSwitch()
+		app.policy.SetTempApexGate(vpnUp, ks)
+		return vpnUp, ks
+	})
+
 	routes.SetLogger(func(level, component, format string, args ...any) {
 		switch level {
 		case "ERROR":
@@ -193,6 +228,15 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 	app.sm.SetOnTransitionChange(func(transitioning bool, snap netcontrol.Snapshot) {
 		app.mu.Lock()
 		app.vpnTransitioning = transitioning
+		if transitioning {
+			app.policy.SetTempApexGate(false, app.sm.StrictKillSwitch())
+		} else {
+			proxyPort := 0
+			if snap.ActiveVPN.ProxyPort != nil {
+				proxyPort = *snap.ActiveVPN.ProxyPort
+			}
+			app.policy.SetTempApexGate(snap.VPNIfIndex > 0 || proxyPort > 0, app.sm.StrictKillSwitch())
+		}
 		dnsSrv := app.dnsSrv
 		rtr := app.rtr
 		if dnsSrv != nil {
@@ -318,6 +362,18 @@ func (a *DaemonApp) buildRouteTargetLocked(snap netcontrol.Snapshot, blockDoH bo
 		OnVPNDataplaneSuccess: func() {
 			a.sm.RecordVPNRXSuccess()
 		},
+		OnFlowObserved: func(obs router.FlowObservation) {
+			if a.captureMgr != nil {
+				a.captureMgr.Record(capture.FlowEvent{
+					Domain:       obs.Domain,
+					Source:       obs.Source,
+					Action:       obs.Action,
+					FailureKind:  obs.FailureKind,
+					HasECH:       obs.HasECH,
+					DoHSuspected: obs.DoHSuspected,
+				})
+			}
+		},
 	}
 }
 
@@ -398,6 +454,16 @@ func (a *DaemonApp) wireDNSCallbacksLocked(dnsSrv *dns.Server) {
 	if dnsSrv == nil {
 		return
 	}
+	dnsSrv.SetOnQuery(func(qname string, action policy.Action, dohSuspected bool) {
+		if a.captureMgr != nil {
+			a.captureMgr.Record(capture.FlowEvent{
+				Domain:       qname,
+				Source:       capture.SourceDNS,
+				Action:       string(action),
+				DoHSuspected: dohSuspected,
+			})
+		}
+	})
 	dnsSrv.SetVPNRealIPFunc(func(ctx context.Context, qname string, _ []byte) ([]netip.Addr, uint32, error) {
 		_, _, snap, _, _, _, _, _ := a.sm.Snapshot()
 		a.mu.Lock()
@@ -1135,7 +1201,59 @@ func (a *DaemonApp) SelfUninstall(ctx context.Context, removeUserData bool) (ipc
 	return ipc.DaemonUninstallResult{Uninstalled: true, Message: &msg}, nil
 }
 
+func (a *DaemonApp) ProbeDirectURL(ctx context.Context, rawURL string) (egress.ProbeResult, error) {
+	if a.prober == nil {
+		return egress.ProbeResult{}, errors.New("direct prober unavailable")
+	}
+	return a.prober.ProbeHTML(ctx, rawURL)
+}
+
+func (a *DaemonApp) ProbeDirectSameHostCSS(ctx context.Context, host string, urls []string) (egress.ProbeCSSResult, error) {
+	if a.prober == nil {
+		return egress.ProbeCSSResult{}, errors.New("direct prober unavailable")
+	}
+	return a.prober.ProbeSameHostCSS(ctx, host, urls)
+}
+
+func (a *DaemonApp) StartCapture(_ context.Context, cfg capture.StartConfig) (capture.StartResult, error) {
+	if a.captureMgr == nil {
+		return capture.StartResult{}, errors.New("capture manager unavailable")
+	}
+	_, enabled, snap, _, _, _, _, _ := a.sm.Snapshot()
+	a.mu.Lock()
+	transitioning := a.vpnTransitioning
+	a.mu.Unlock()
+	proxyPort := 0
+	if snap.ActiveVPN.ProxyPort != nil {
+		proxyPort = *snap.ActiveVPN.ProxyPort
+	}
+	vpnUp := enabled && !transitioning && (snap.VPNIfIndex > 0 || proxyPort > 0)
+	a.policy.SetTempApexGate(vpnUp, a.sm.StrictKillSwitch())
+	return a.captureMgr.Start(cfg)
+}
+
+func (a *DaemonApp) PollCapture(_ context.Context) capture.PollResult {
+	if a.captureMgr == nil {
+		return capture.PollResult{Phase: capture.PhaseIdle, Observations: []capture.Observation{}}
+	}
+	return a.captureMgr.Poll()
+}
+
+func (a *DaemonApp) StopCapture(_ context.Context) capture.PollResult {
+	if a.captureMgr == nil {
+		return capture.PollResult{Phase: capture.PhaseIdle, Observations: []capture.Observation{}}
+	}
+	return a.captureMgr.Stop("stopped_by_user")
+}
+
 func (a *DaemonApp) Close(ctx context.Context) {
+	if a.captureMgr != nil {
+		a.captureMgr.Close()
+	}
+	if a.prober != nil {
+		a.prober.Close()
+	}
+	a.policy.ClearTempApexDirect()
 	a.appBroadcastMu.Lock()
 	if a.appBroadcastTimer != nil {
 		a.appBroadcastTimer.Stop()

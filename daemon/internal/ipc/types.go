@@ -8,7 +8,38 @@ import (
 const (
 	DefaultSocketPath = "/var/run/co.directroute/control.sock"
 	MaxFrameBytes     = 1 << 20 // 1 MiB
+	MaxRules          = policy.MaxRules
+	MaxTargetBytes    = policy.MaxTargetBytes
 )
+
+// WireRule supports both full RuleDTO objects and stripped wire rules
+// (target, kind, action, optional dnsMode) for fitting up to 2048 rules under 1 MiB.
+// When Enabled is omitted in JSON, it defaults to true so stripped rules are never dropped.
+type WireRule struct {
+	ID      string        `json:"id,omitempty"`
+	Target  string        `json:"target"`
+	Action  policy.Action `json:"action"`
+	Kind    policy.Kind   `json:"kind"`
+	Enabled *bool         `json:"enabled,omitempty"`
+	Group   string        `json:"group,omitempty"`
+	DNSMode string        `json:"dnsMode,omitempty"`
+}
+
+func (w WireRule) ToPolicyRule() policy.Rule {
+	enabled := true
+	if w.Enabled != nil {
+		enabled = *w.Enabled
+	}
+	return policy.Rule{
+		ID:      w.ID,
+		Target:  w.Target,
+		Action:  w.Action,
+		Kind:    w.Kind,
+		Enabled: enabled,
+		Group:   w.Group,
+		DNSMode: w.DNSMode,
+	}
+}
 
 type ActiveVPNKind string
 
@@ -118,7 +149,7 @@ type DaemonUninstallResult struct {
 }
 
 type EnableParams struct {
-	Rules                []policy.Rule    `json:"rules"`
+	Rules                []WireRule       `json:"rules"`
 	BlockDoH             bool             `json:"blockDoH"`
 	StrictUnlisted       bool             `json:"strictUnlisted"`
 	StrictKillSwitch     *bool            `json:"strictKillSwitch,omitempty"`
@@ -132,7 +163,7 @@ type EnableParams struct {
 }
 
 type ApplyRulesParams struct {
-	Rules                []policy.Rule    `json:"rules"`
+	Rules                []WireRule       `json:"rules"`
 	BlockDoH             bool             `json:"blockDoH"`
 	StrictKillSwitch     *bool            `json:"strictKillSwitch,omitempty"`
 	CustomProxyPort      *int             `json:"customProxyPort,omitempty"`
@@ -142,6 +173,22 @@ type ApplyRulesParams struct {
 	VPNBypassDomains     []string         `json:"vpnBypassDomains,omitempty"`
 	ExcludedApps         []ExcludedAppDTO `json:"excludedApps,omitempty"`
 	VPNDNSMode           *string          `json:"vpnDNSMode,omitempty"`
+}
+
+type ProbeDirectURLParams struct {
+	URL string `json:"url"`
+}
+
+type ProbeDirectSameHostCSSParams struct {
+	Host string   `json:"host"`
+	URLs []string `json:"urls"`
+}
+
+type StartCaptureParams struct {
+	TargetHost     string `json:"target_host"`
+	DurationSec    int    `json:"duration_sec"`
+	BaselineSec    int    `json:"baseline_sec"`
+	TempApexDirect bool   `json:"temp_apex_direct"`
 }
 
 type PauseKillSwitchParams struct {

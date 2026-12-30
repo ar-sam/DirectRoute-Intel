@@ -1694,6 +1694,7 @@ type Server struct {
 
 	hasPhysicalIPv6 atomic.Bool
 	hasVPNIPv6      atomic.Bool
+	onQuery         atomic.Pointer[func(qname string, action policy.Action, dohSuspected bool)]
 	restrictedState atomic.Bool // true during Grace / FailClosed (adaptive Fake-IP TTL = 1s)
 
 	mu                         sync.Mutex
@@ -1770,6 +1771,16 @@ func (s *Server) SetHasPhysicalIPv6(v bool) {
 
 func (s *Server) SetHasVPNIPv6(v bool) {
 	s.hasVPNIPv6.Store(v)
+}
+
+// SetOnQuery installs an optional non-blocking hook notified with each DNS QNAME
+// (never CNAME targets) for Stage 2 passive live capture.
+func (s *Server) SetOnQuery(fn func(qname string, action policy.Action, dohSuspected bool)) {
+	if fn == nil {
+		s.onQuery.Store(nil)
+		return
+	}
+	s.onQuery.Store(&fn)
 }
 
 func (s *Server) Start(listenAddr string) error {
@@ -1884,6 +1895,13 @@ func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, direc
 	}
 
 	qname := strings.TrimSuffix(strings.ToLower(q.Name.String()), ".")
+	if fn := s.onQuery.Load(); fn != nil && *fn != nil && qname != "" {
+		act := policy.ActionVPN
+		if s.policy != nil {
+			act = s.policy.Evaluate(qname, netip.Addr{})
+		}
+		(*fn)(qname, act, IsKnownDoHHostname(qname))
+	}
 
 	if directRealIP && !policy.IsProtectedLocalHost(qname) {
 		// Decision 1 precedence: explicit Block and explicit VPN rules override
