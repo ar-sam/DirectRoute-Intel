@@ -57,7 +57,7 @@ final class Store: ObservableObject {
   @Published var discoveredVPNBypassDomains: [String] = []
   @Published var vpnBypassError: String?
 
-  let daemonClient = DaemonClient()
+  let daemonClient: DaemonClient
   let verifier = EgressVerifier()
   var onMenuChange: (() -> Void)?
 
@@ -89,8 +89,14 @@ final class Store: ObservableObject {
   private var lastThrottledRefreshDate: Date = .distantPast
   private var applyInFlight = false
   private var applyPendingDirty = false
+  private var strictUnlistedRequestSeq: UInt64 = 0
 
-  init(appSupportDir customDir: URL? = nil, monitor: Bool = true) {
+  init(
+    appSupportDir customDir: URL? = nil,
+    monitor: Bool = true,
+    daemonClient: DaemonClient = DaemonClient()
+  ) {
+    self.daemonClient = daemonClient
     let base = customDir ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(
       "Library/Application Support/DirectRoute3", isDirectory: true)
     self.appSupportDir = base
@@ -1018,22 +1024,143 @@ final class Store: ObservableObject {
   }
 
   func setStrictUnlisted(_ value: Bool) {
-    settings.strictUnlisted = value
-    saveSettings()
+    let needsDaemonSync = isArmed || (!value && daemonReachable && daemonStatus.strictUnlisted)
+    guard needsDaemonSync else {
+      settings.strictUnlisted = value
+      saveSettings()
+      if !value {
+        statusBannerMessage = nil
+      }
+      onMenuChange?()
+      return
+    }
+
     if !value {
       statusBannerMessage = nil
     }
-    onMenuChange?()
-    if isArmed {
-      Task {
-        var waited = 0
-        while busy && waited < 40 {
-          try? await Task.sleep(nanoseconds: 50_000_000)
-          waited += 1
-        }
-        guard isArmed else { return }
-        await enableSplitting()
+    let previousValue = settings.strictUnlisted
+    Task {
+      await syncStrictUnlisted(value, previousValue: previousValue)
+    }
+  }
+
+  /// Syncs `strictUnlisted` with the daemon. Turning OFF (`false`) bypasses `busy`
+  /// and dispatches immediately on `controlQueue` so recovery cannot stall behind
+  /// slow `ioQueue` probes. Disk/UI are only updated after daemon confirmation.
+  func syncStrictUnlisted(_ value: Bool, previousValue: Bool) async {
+    strictUnlistedRequestSeq &+= 1
+    let seq = strictUnlistedRequestSeq
+    defer { onMenuChange?() }
+
+    if value && busy {
+      statusBannerMessage = t(
+        "عملیات دیگری در حال انجام است؛ تغییر حالت strictUnlisted اعمال نشد.",
+        "Another operation is in progress; strictUnlisted was not enabled.")
+      return
+    }
+
+    let validatedRules = RuleGraphValidator.validate(activeProfile.rules).rules
+    if validatedRules != activeProfile.rules {
+      var updated = activeProfile
+      updated.rules = validatedRules
+      activeProfile = updated
+      saveSettings()
+    }
+    let compiled = RuleCompiler.compile(validatedRules)
+    let enabledApps = activeProfile.excludedApps.filter(\.enabled)
+    if value && compiled.wireRules.isEmpty && enabledApps.isEmpty {
+      statusBannerMessage = t(
+        "لطفاً ابتدا حداقل یک مقصد یا اپلیکیشن اضافه یا فعال کنید.",
+        "Please add or enable at least one destination or excluded app first.")
+      return
+    }
+    guard compiled.estimatedWireBytes <= DaemonClient.maxFrameBytes - 1024 else {
+      statusBannerMessage = t(
+        "اندازه قوانین فعال از سقف مجاز 1 مگابایت نزدیک یا بیشتر شده است.",
+        "Compiled rules exceed the 1 MiB IPC frame limit.")
+      return
+    }
+
+    do {
+      let status: DaemonStatus
+      if !value {
+        status = try await daemonClient.enableOnControlQueue(
+          rules: validatedRules,
+          blockDoH: settings.blockDoH,
+          strictUnlisted: false,
+          strictKillSwitch: settings.strictKillSwitch,
+          customProxyPort: settings.customProxyPort,
+          customDoHURL: settings.customDoHURL,
+          customDoTHost: settings.customDoTHost,
+          customDoHBootstrapIP: settings.customDoHBootstrapIP,
+          vpnBypassDomains: effectiveVPNBypassDomains,
+          excludedApps: activeProfile.excludedApps
+        )
+      } else {
+        status = try await daemonClient.enable(
+          rules: validatedRules,
+          blockDoH: settings.blockDoH,
+          strictUnlisted: true,
+          strictKillSwitch: settings.strictKillSwitch,
+          customProxyPort: settings.customProxyPort,
+          customDoHURL: settings.customDoHURL,
+          customDoTHost: settings.customDoTHost,
+          customDoHBootstrapIP: settings.customDoHBootstrapIP,
+          vpnBypassDomains: effectiveVPNBypassDomains,
+          excludedApps: activeProfile.excludedApps
+        )
       }
+      self.daemonStatus = status
+      self.daemonReachable = true
+      self.daemonErrorMessage = status.lastError
+      guard seq == strictUnlistedRequestSeq else { return }
+
+      if status.strictUnlisted == value {
+        settings.strictUnlisted = value
+        saveSettings()
+        if !value {
+          statusBannerMessage = nil
+        }
+      } else {
+        settings.strictUnlisted = status.strictUnlisted
+        saveSettings()
+        statusBannerMessage = t(
+          "سرویس پس‌زمینه تغییر حالت strictUnlisted را اعمال نکرد (وضعیت فعلی: \(status.strictUnlisted ? "روشن" : "خاموش")).",
+          "The background service did not apply the strictUnlisted change (still \(status.strictUnlisted ? "ON" : "OFF")).")
+      }
+      if isArmed {
+        updateBrowserRefreshNoticeIfNeeded()
+        evaluateDNSPoisoningNotice(fromStatus: status)
+      } else {
+        evaluateDNSPoisoningNotice(fromStatus: nil)
+      }
+    } catch let err as DaemonError {
+      if err.isOffline { daemonReachable = false }
+      guard seq == strictUnlistedRequestSeq else { return }
+      let honestValue = (daemonReachable && (daemonStatus.enabled || daemonStatus.state == .armed))
+        ? daemonStatus.strictUnlisted
+        : previousValue
+      if settings.strictUnlisted != honestValue {
+        settings.strictUnlisted = honestValue
+        saveSettings()
+      }
+      statusBannerMessage = t(
+        "خطا در به‌روزرسانی strictUnlisted روی سرویس پس‌زمینه: \(err.localizedMessage(fa: fa))",
+        "Failed to update strictUnlisted on the background service: \(err.localizedMessage(fa: fa))")
+      evaluateDNSPoisoningNotice(fromStatus: nil)
+    } catch {
+      guard seq == strictUnlistedRequestSeq else { return }
+      let honestValue = (daemonReachable && (daemonStatus.enabled || daemonStatus.state == .armed))
+        ? daemonStatus.strictUnlisted
+        : previousValue
+      if settings.strictUnlisted != honestValue {
+        settings.strictUnlisted = honestValue
+        saveSettings()
+      }
+      statusBannerMessage = t(
+        "خطا در به‌روزرسانی strictUnlisted روی سرویس پس‌زمینه: \(error.localizedDescription)",
+        "Failed to update strictUnlisted on the background service: \(error.localizedDescription)")
+      evaluateDNSPoisoningNotice(fromStatus: nil)
     }
   }
 

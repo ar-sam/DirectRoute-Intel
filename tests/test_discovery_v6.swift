@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 private var failures = 0
@@ -37,6 +38,7 @@ struct DiscoveryV6TestRunner {
     await testBatchScannerThreeWayDiffAndSSRF()
     try testDaemonContractDecoding()
     await testStoreImportBulkIDDedupAndEffectiveCount()
+    try await testStrictUnlistedRecoveryNonBlockingAndHonest()
 
     if failures > 0 {
       fputs("DiscoveryV6Tests: \(failures) check(s) FAILED\n", stderr)
@@ -673,5 +675,201 @@ struct DiscoveryV6TestRunner {
     checkEqual(importedB?.sourceURL, "https://imported-b.example.com/", "safe public sourceURL preserved on import")
     check(store.statusBannerMessage != nil, "warning banner set when unsafe sourceURL stripped")
     checkEqual(store.enabledVPNRuleCount, 1, "enabledVPNRuleCount updates to 1 after adding .vpn rule")
+  }
+
+  /// Minimal multi-connection AF_UNIX JSON-line mock daemon for IPC queue & error tests.
+  private final class MockDaemonServer: @unchecked Sendable {
+    let socketPath: String
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var stopped = false
+    private let handler: @Sendable (String) -> String
+
+    init(handler: @escaping @Sendable (String) -> String) throws {
+      self.socketPath = "/tmp/dr-strict-\(UUID().uuidString.prefix(8)).sock"
+      self.handler = handler
+      unlink(socketPath)
+
+      let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+      guard fd >= 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      }
+      self.listenFD = fd
+
+      var addr = sockaddr_un()
+      addr.sun_family = sa_family_t(AF_UNIX)
+      let pathBytes = Array(socketPath.utf8)
+      withUnsafeMutableBytes(of: &addr.sun_path) { rawPtr in
+        rawPtr.initializeMemory(as: UInt8.self, repeating: 0)
+        for (i, b) in pathBytes.enumerated() {
+          rawPtr[i] = b
+        }
+      }
+      let addrLen = socklen_t(MemoryLayout.offset(of: \sockaddr_un.sun_path)! + pathBytes.count + 1)
+      let bindRes = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+          Darwin.bind(fd, sa, addrLen)
+        }
+      }
+      guard bindRes == 0, Darwin.listen(fd, 8) == 0 else {
+        Darwin.close(fd)
+        unlink(socketPath)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      }
+
+      let server = self
+      DispatchQueue.global(qos: .userInitiated).async {
+        while true {
+          let clientFD = Darwin.accept(fd, nil, nil)
+          if clientFD < 0 {
+            if server.isStopped() { break }
+            continue
+          }
+          DispatchQueue.global(qos: .userInitiated).async {
+            defer { Darwin.close(clientFD) }
+            var reqBuf = Data()
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            while true {
+              let n = Darwin.read(clientFD, &chunk, chunk.count)
+              if n > 0 {
+                reqBuf.append(contentsOf: chunk[0..<n])
+                if reqBuf.contains(0x0A) { break }
+              } else {
+                break
+              }
+            }
+            let reqStr = String(decoding: reqBuf, as: UTF8.self)
+            let resp = server.handler(reqStr) + "\n"
+            let respBytes = Array(resp.utf8)
+            respBytes.withUnsafeBufferPointer { buf in
+              guard let base = buf.baseAddress else { return }
+              var sent = 0
+              while sent < buf.count {
+                let w = Darwin.write(clientFD, base.advanced(by: sent), buf.count - sent)
+                if w > 0 { sent += w } else { break }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    private func isStopped() -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return stopped
+    }
+
+    func stop() {
+      lock.lock()
+      stopped = true
+      lock.unlock()
+      Darwin.close(listenFD)
+      unlink(socketPath)
+    }
+  }
+
+  private static func readPersistedStrictUnlisted(from dir: URL) -> Bool? {
+    let url = dir.appendingPathComponent("settings.json")
+    guard let data = try? Data(contentsOf: url),
+      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return nil }
+    return obj["strictUnlisted"] as? Bool
+  }
+
+  @MainActor
+  private static func testStrictUnlistedRecoveryNonBlockingAndHonest() async throws {
+    // 1. Recovery OFF bypasses both store.busy == true and a blocked ioQueue probe.
+    let tmpDir1 = FileManager.default.temporaryDirectory.appendingPathComponent("dr-strict-a-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir1) }
+
+    let probeStarted = DispatchSemaphore(value: 0)
+    let releaseProbe = DispatchSemaphore(value: 0)
+    let server1 = try MockDaemonServer { req in
+      if req.contains("\"probe_direct_url\"") {
+        probeStarted.signal()
+        _ = releaseProbe.wait(timeout: .now() + 2.0)
+        return "{\"id\":\"1\",\"ok\":true,\"result\":{\"final_url\":\"https://example.com/\",\"resolved_ip\":\"1.1.1.1\",\"status_code\":200,\"content_type\":\"text/html\",\"waf_suspected\":false,\"html\":\"\",\"html_truncated\":false}}"
+      }
+      return "{\"id\":\"2\",\"ok\":true,\"result\":{\"state\":\"armed\",\"enabled\":true,\"strictUnlisted\":false}}"
+    }
+    defer {
+      releaseProbe.signal()
+      server1.stop()
+    }
+
+    let client1 = DaemonClient(socketPath: server1.socketPath)
+    let store1 = Store(appSupportDir: tmpDir1, monitor: false, daemonClient: client1)
+    store1.activeProfile = ProfileModel(name: "Test", rules: [RuleDTO(target: "example.com", action: .direct)])
+    store1.settings.strictUnlisted = true
+    store1.saveSettings()
+    store1.daemonReachable = true
+    store1.daemonStatus.enabled = true
+    store1.daemonStatus.state = .armed
+    store1.daemonStatus.strictUnlisted = true
+    store1.busy = true
+
+    let probeTask = Task {
+      _ = try? await client1.probeDirectURL(url: "https://example.com/")
+    }
+    let started: Bool = await withCheckedContinuation { continuation in
+      DispatchQueue.global(qos: .userInitiated).async {
+        continuation.resume(returning: probeStarted.wait(timeout: .now() + 2.0) == .success)
+      }
+    }
+    check(started, "probe_direct_url entered mock server and holds ioQueue")
+
+    let startTime = Date()
+    await store1.syncStrictUnlisted(false, previousValue: true)
+    let elapsed = Date().timeIntervalSince(startTime)
+    releaseProbe.signal()
+    await probeTask.value
+
+    check(elapsed < 1.0, "strictUnlisted OFF bypassed busy & blocked ioQueue (elapsed=\(elapsed)s)")
+    checkEqual(store1.settings.strictUnlisted, false, "settings.strictUnlisted updated to false after daemon ACK")
+    checkEqual(readPersistedStrictUnlisted(from: tmpDir1), false, "persisted settings.json updated to false")
+    checkEqual(store1.daemonStatus.strictUnlisted, false, "daemonStatus.strictUnlisted updated to false")
+
+    // 2. Remote error while armed keeps UI/disk honest and surfaces error.
+    let tmpDir2 = FileManager.default.temporaryDirectory.appendingPathComponent("dr-strict-b-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir2) }
+    let server2 = try MockDaemonServer { _ in
+      return "{\"id\":\"1\",\"ok\":false,\"error\":{\"code\":\"rejected\",\"message\":\"policy rejected\"}}"
+    }
+    defer { server2.stop() }
+    let store2 = Store(appSupportDir: tmpDir2, monitor: false, daemonClient: DaemonClient(socketPath: server2.socketPath))
+    store2.activeProfile = ProfileModel(name: "Test", rules: [RuleDTO(target: "example.com", action: .direct)])
+    store2.settings.strictUnlisted = true
+    store2.saveSettings()
+    store2.daemonReachable = true
+    store2.daemonStatus.enabled = true
+    store2.daemonStatus.state = .armed
+    store2.daemonStatus.strictUnlisted = true
+
+    await store2.syncStrictUnlisted(false, previousValue: true)
+    checkEqual(store2.settings.strictUnlisted, true, "remote error keeps UI strictUnlisted true")
+    checkEqual(readPersistedStrictUnlisted(from: tmpDir2), true, "remote error keeps disk strictUnlisted true")
+    check(store2.statusBannerMessage?.contains("policy rejected") == true, "remote error surfaced in statusBannerMessage")
+
+    // 3. Mismatched daemon status (ok:true but strictUnlisted still true) keeps UI/disk honest.
+    let tmpDir3 = FileManager.default.temporaryDirectory.appendingPathComponent("dr-strict-c-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir3) }
+    let server3 = try MockDaemonServer { _ in
+      return "{\"id\":\"1\",\"ok\":true,\"result\":{\"state\":\"armed\",\"enabled\":true,\"strictUnlisted\":true}}"
+    }
+    defer { server3.stop() }
+    let store3 = Store(appSupportDir: tmpDir3, monitor: false, daemonClient: DaemonClient(socketPath: server3.socketPath))
+    store3.activeProfile = ProfileModel(name: "Test", rules: [RuleDTO(target: "example.com", action: .direct)])
+    store3.settings.strictUnlisted = true
+    store3.saveSettings()
+    store3.daemonReachable = true
+    store3.daemonStatus.enabled = true
+    store3.daemonStatus.state = .armed
+    store3.daemonStatus.strictUnlisted = true
+
+    await store3.syncStrictUnlisted(false, previousValue: true)
+    checkEqual(store3.settings.strictUnlisted, true, "mismatched daemon ACK keeps UI strictUnlisted true")
+    checkEqual(readPersistedStrictUnlisted(from: tmpDir3), true, "mismatched daemon ACK keeps disk strictUnlisted true")
+    check(store3.statusBannerMessage != nil, "mismatched daemon ACK surfaces error banner")
   }
 }

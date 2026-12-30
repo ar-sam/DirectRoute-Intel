@@ -871,6 +871,61 @@ final class DaemonClient: Sendable {
     vpnBypassDomains: [String]? = nil,
     excludedApps: [ExcludedAppDTO]? = nil
   ) async throws -> DaemonStatus {
+    try await sendEnable(
+      rules: rules,
+      blockDoH: blockDoH,
+      strictUnlisted: strictUnlisted,
+      strictKillSwitch: strictKillSwitch,
+      customProxyPort: customProxyPort,
+      customDoHURL: customDoHURL,
+      customDoTHost: customDoTHost,
+      customDoHBootstrapIP: customDoHBootstrapIP,
+      vpnBypassDomains: vpnBypassDomains,
+      excludedApps: excludedApps,
+      queue: ioQueue)
+  }
+
+  /// Dispatches `enable` on the dedicated high-priority `controlQueue` so recovery
+  /// actions (such as turning `strictUnlisted` OFF) never stall behind slow `ioQueue` probes.
+  func enableOnControlQueue(
+    rules: [RuleDTO],
+    blockDoH: Bool,
+    strictUnlisted: Bool,
+    strictKillSwitch: Bool? = nil,
+    customProxyPort: Int? = nil,
+    customDoHURL: String? = nil,
+    customDoTHost: String? = nil,
+    customDoHBootstrapIP: String? = nil,
+    vpnBypassDomains: [String]? = nil,
+    excludedApps: [ExcludedAppDTO]? = nil
+  ) async throws -> DaemonStatus {
+    try await sendEnable(
+      rules: rules,
+      blockDoH: blockDoH,
+      strictUnlisted: strictUnlisted,
+      strictKillSwitch: strictKillSwitch,
+      customProxyPort: customProxyPort,
+      customDoHURL: customDoHURL,
+      customDoTHost: customDoTHost,
+      customDoHBootstrapIP: customDoHBootstrapIP,
+      vpnBypassDomains: vpnBypassDomains,
+      excludedApps: excludedApps,
+      queue: controlQueue)
+  }
+
+  private func sendEnable(
+    rules: [RuleDTO],
+    blockDoH: Bool,
+    strictUnlisted: Bool,
+    strictKillSwitch: Bool?,
+    customProxyPort: Int?,
+    customDoHURL: String?,
+    customDoTHost: String?,
+    customDoHBootstrapIP: String?,
+    vpnBypassDomains: [String]?,
+    excludedApps: [ExcludedAppDTO]?,
+    queue: DispatchQueue
+  ) async throws -> DaemonStatus {
     let cleanedBypass = (vpnBypassDomains?.isEmpty == false) ? vpnBypassDomains : nil
     let compiled = RuleCompiler.compile(rules)
     let params = EnableParams(
@@ -889,7 +944,8 @@ final class DaemonClient: Sendable {
     return try await call(
       method: "enable",
       params: params,
-      timeoutSeconds: 8)
+      timeoutSeconds: 8,
+      queue: queue)
   }
 
   func pauseKillSwitch(durationSeconds: Int = 60) async throws -> DaemonStatus {
