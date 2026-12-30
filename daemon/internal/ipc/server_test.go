@@ -707,3 +707,82 @@ func TestIPCProbeAndCaptureRateLimits(t *testing.T) {
 		t.Fatalf("expected rate_limited on 5th capture start, got %+v", cLim)
 	}
 }
+
+type sessionMockHandler struct {
+	discoveryMockHandler
+	mgr *capture.Manager
+}
+
+func (s *sessionMockHandler) StartCapture(_ context.Context, cfg capture.StartConfig) (capture.StartResult, error) {
+	return s.mgr.Start(cfg)
+}
+
+func (s *sessionMockHandler) PollCapture(_ context.Context) capture.PollResult {
+	return s.mgr.Poll()
+}
+
+func (s *sessionMockHandler) PollCaptureSession(_ context.Context, sessionID string) (capture.PollResult, error) {
+	return s.mgr.PollSession(sessionID)
+}
+
+func (s *sessionMockHandler) StopCapture(_ context.Context) capture.PollResult {
+	return s.mgr.Stop("stopped_by_user")
+}
+
+func (s *sessionMockHandler) StopCaptureSession(_ context.Context, sessionID string) (capture.PollResult, error) {
+	return s.mgr.StopSession(sessionID, "stopped_by_user")
+}
+
+func TestIPCCaptureSessionIDValidationAndLogSanitization(t *testing.T) {
+	logs := logbuf.New(50)
+	mgr := capture.NewManager(nil, func() (bool, bool) { return true, false })
+	defer mgr.Close()
+	h := &sessionMockHandler{discoveryMockHandler: discoveryMockHandler{mockHandler: mockHandler{logs: logs}}, mgr: mgr}
+	authCfg, err := darwin.ParsePinnedCDHash("DEV_UNPINNED", true)
+	if err != nil {
+		t.Fatalf("authCfg: %v", err)
+	}
+	dir, err := os.MkdirTemp("", "drsid")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "s.sock")
+	srv := NewServer(sock, authCfg, h, logs)
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Stop()
+
+	st := sendRPC(t, sock, []byte(`{"id":"1","method":"start_capture","params":{"target_host":"example.ir","baseline_sec":5,"duration_sec":30}}`+"\n"))
+	if !st.OK {
+		t.Fatalf("start_capture failed: %+v", st)
+	}
+	resMap := st.Result.(map[string]any)
+	sid := resMap["session_id"].(string)
+
+	// Wrong session_id must fail with session_mismatch without stopping active session.
+	badPoll := sendRPC(t, sock, []byte(`{"id":"2","method":"poll_capture","params":{"session_id":"cap-stale"}}`+"\n"))
+	if badPoll.OK || badPoll.Error == nil || badPoll.Error.Code != "session_mismatch" {
+		t.Fatalf("expected session_mismatch on poll_capture, got %+v", badPoll)
+	}
+	badStop := sendRPC(t, sock, []byte(`{"id":"3","method":"stop_capture","params":{"session_id":"cap-stale"}}`+"\n"))
+	if badStop.OK || badStop.Error == nil || badStop.Error.Code != "session_mismatch" {
+		t.Fatalf("expected session_mismatch on stop_capture, got %+v", badStop)
+	}
+	if !mgr.IsActive() {
+		t.Fatal("stale stop_capture must not stop active session")
+	}
+
+	okPoll := sendRPC(t, sock, []byte(`{"id":"4","method":"poll_capture","params":{"session_id":"`+sid+`"}}`+"\n"))
+	if !okPoll.OK {
+		t.Fatalf("matching poll_capture failed: %+v", okPoll)
+	}
+	okStop := sendRPC(t, sock, []byte(`{"id":"5","method":"stop_capture","params":{"session_id":"`+sid+`"}}`+"\n"))
+	if !okStop.OK {
+		t.Fatalf("matching stop_capture failed: %+v", okStop)
+	}
+	if sanitizeLogField("foo\r\nbar\x00baz") != "foobarbaz" {
+		t.Fatalf("sanitizeLogField failed: %q", sanitizeLogField("foo\r\nbar\x00baz"))
+	}
+}

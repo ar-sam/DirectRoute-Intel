@@ -2,8 +2,11 @@ package egress
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -12,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestIsBlockedProbeIP(t *testing.T) {
@@ -213,5 +217,126 @@ func TestProbeSameHostCSSValidation(t *testing.T) {
 	}
 	if _, err := p.ProbeSameHostCSS(context.Background(), "example.com", six); err == nil {
 		t.Fatal("expected >5 CSS files to be rejected")
+	}
+}
+
+func TestProbeContentTypeAllowlistAndDeflateZlib(t *testing.T) {
+	resolveFn := func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+
+	// Binary Content-Type rejected.
+	binResp := []byte("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\n\x01\x02\x03\x04")
+	pBin := NewProber(pipeHTTPResponder(t, binResp), resolveFn)
+	if _, err := pBin.ProbeHTML(context.Background(), "http://example.com/"); err == nil || !strings.Contains(err.Error(), "content-type") {
+		t.Fatalf("expected binary content-type rejection, got %v", err)
+	}
+
+	// Image Content-Type rejected.
+	imgResp := []byte("HTTP/1.1 200 OK\r\nContent-Type: image/png; charset=binary\r\nContent-Length: 4\r\n\r\nPNG!")
+	pImg := NewProber(pipeHTTPResponder(t, imgResp), resolveFn)
+	if _, err := pImg.ProbeHTML(context.Background(), "http://example.com/"); err == nil || !strings.Contains(err.Error(), "content-type") {
+		t.Fatalf("expected image/png rejection, got %v", err)
+	}
+
+	// zlib-wrapped deflate accepted.
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	_, _ = zw.Write([]byte("<html>zlib</html>"))
+	_ = zw.Close()
+	zResp := append([]byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: deflate\r\nContent-Length: %d\r\n\r\n", zbuf.Len())), zbuf.Bytes()...)
+	pZ := NewProber(pipeHTTPResponder(t, zResp), resolveFn)
+	resZ, err := pZ.ProbeHTML(context.Background(), "http://example.com/")
+	if err != nil || resZ.HTML != "<html>zlib</html>" {
+		t.Fatalf("expected zlib deflate decoded, got res=%+v err=%v", resZ, err)
+	}
+
+	// raw deflate accepted via fallback.
+	var fbuf bytes.Buffer
+	fw, _ := flate.NewWriter(&fbuf, flate.DefaultCompression)
+	_, _ = fw.Write([]byte("<html>raw</html>"))
+	_ = fw.Close()
+	fResp := append([]byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: deflate\r\nContent-Length: %d\r\n\r\n", fbuf.Len())), fbuf.Bytes()...)
+	pF := NewProber(pipeHTTPResponder(t, fResp), resolveFn)
+	resF, err := pF.ProbeHTML(context.Background(), "http://example.com/")
+	if err != nil || resF.HTML != "<html>raw</html>" {
+		t.Fatalf("expected raw deflate decoded, got res=%+v err=%v", resF, err)
+	}
+}
+
+func TestProbeSanitizeUTF8NullAndJSONBudget(t *testing.T) {
+	resolveFn := func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+
+	// 384 KiB of '<' expands 6x when JSON-escaped (\u003c) and contains NUL + invalid UTF-8.
+	body := append([]byte("a\x00\xffb"), bytes.Repeat([]byte("<"), MaxHTMLBytes-4)...)
+	raw := append([]byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n", len(body))), body...)
+	p := NewProber(pipeHTTPResponder(t, raw), resolveFn)
+	res, err := p.ProbeHTML(context.Background(), "http://example.com/")
+	if err != nil {
+		t.Fatalf("ProbeHTML: %v", err)
+	}
+	if strings.ContainsRune(res.HTML, '\x00') {
+		t.Fatal("expected NUL bytes stripped")
+	}
+	if !utf8.ValidString(res.HTML) {
+		t.Fatal("expected valid UTF-8 HTML")
+	}
+	if !res.HTMLTruncated {
+		t.Fatal("expected HTMLTruncated=true when JSON-encoded size exceeds budget")
+	}
+	encoded, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if len(encoded) > MaxJSONBudgetBytes {
+		t.Fatalf("JSON size %d exceeds MaxJSONBudgetBytes %d", len(encoded), MaxJSONBudgetBytes)
+	}
+}
+
+func TestProbeIPv4PreferredAndSSRFInCSS(t *testing.T) {
+	var dialed []netip.Addr
+	resolveFn := func(_ context.Context, _ string) ([]netip.Addr, error) {
+		// IPv6 returned first, IPv4 second — prober must prefer IPv4 first.
+		return []netip.Addr{
+			netip.MustParseAddr("2606:4700:4700::1111"),
+			netip.MustParseAddr("93.184.216.34"),
+		}, nil
+	}
+	dialFn := func(_ context.Context, dst netip.AddrPort, _ time.Duration) (net.Conn, error) {
+		dialed = append(dialed, dst.Addr())
+		c, s := net.Pipe()
+		go func() {
+			defer s.Close()
+			buf := make([]byte, 4096)
+			_, _ = s.Read(buf)
+			_, _ = s.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nok"))
+		}()
+		return c, nil
+	}
+	p := NewProber(dialFn, resolveFn)
+	res, err := p.ProbeHTML(context.Background(), "http://example.com/")
+	if err != nil {
+		t.Fatalf("ProbeHTML: %v", err)
+	}
+	if len(dialed) == 0 || dialed[0] != netip.MustParseAddr("93.184.216.34") || res.ResolvedIP != "93.184.216.34" {
+		t.Fatalf("expected IPv4 preferred first, dialed=%v resolved=%s", dialed, res.ResolvedIP)
+	}
+
+	// ProbeSameHostCSS must return ErrSSRFBlocked (not silently continue).
+	pSSRF := NewProber(dialFn, func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	})
+	if _, err := pSSRF.ProbeSameHostCSS(context.Background(), "example.com", []string{"http://example.com/a.css"}); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("expected ErrSSRFBlocked from ProbeSameHostCSS, got %v", err)
+	}
+
+	// Space/tab in request URI rejected.
+	pSpace := NewProber(dialFn, resolveFn)
+	for _, bad := range []string{"http://example.com/a b", "http://example.com/?q=a b", "http://example.com/?q=a\tb"} {
+		if _, err := pSpace.ProbeHTML(context.Background(), bad); !errors.Is(err, ErrInvalidProbeURL) {
+			t.Fatalf("expected ErrInvalidProbeURL for %q, got %v", bad, err)
+		}
 	}
 }

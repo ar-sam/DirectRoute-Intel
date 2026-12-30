@@ -16,6 +16,7 @@ import (
 	"co.directroute/daemon/internal/darwin"
 	"co.directroute/daemon/internal/dns"
 	"co.directroute/daemon/internal/ipc"
+	"co.directroute/daemon/internal/netcontrol"
 	"co.directroute/daemon/internal/policy"
 )
 
@@ -340,5 +341,74 @@ func TestIsValidVPNRealIPFilter(t *testing.T) {
 		if got := isValidVPNRealIP(netip.MustParseAddr(tc.ip), fakePrefix, pol); got != tc.want {
 			t.Errorf("isValidVPNRealIP(%s) = %v, want %v", tc.ip, got, tc.want)
 		}
+	}
+
+	ok, directRej := classifyVPNRealIP(netip.MustParseAddr("203.0.113.10"), fakePrefix, pol)
+	if ok || !directRej {
+		t.Fatalf("expected explicit ActionDirect IP -> (false, true), got (%v, %v)", ok, directRej)
+	}
+	ok, directRej = classifyVPNRealIP(netip.MustParseAddr("127.0.0.1"), fakePrefix, pol)
+	if ok || directRej {
+		t.Fatalf("expected loopback -> (false, false), got (%v, %v)", ok, directRej)
+	}
+}
+
+func TestEnableStrictUnlistedAllowlistWarning(t *testing.T) {
+	app, err := NewDaemonApp("", UninstallPaths{})
+	if err != nil {
+		t.Fatalf("NewDaemonApp: %v", err)
+	}
+	defer app.Close(context.Background())
+
+	rules := []policy.Rule{
+		{ID: "d1", Target: "digikala.com", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true},
+	}
+	_, _ = app.Enable(context.Background(), rules, true, true)
+	defer app.Disable(context.Background())
+
+	found := false
+	for _, e := range app.logs.Tail(50) {
+		if e.Level == "WARN" && e.Component == "policy" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("expected [WARN] log when strictUnlisted=true with rules and zero ActionVPN rules")
+	}
+}
+
+func TestTempApexGateStateSeparatesPrefFromEngaged(t *testing.T) {
+	app, err := NewDaemonApp("", UninstallPaths{})
+	if err != nil {
+		t.Fatalf("NewDaemonApp: %v", err)
+	}
+	defer app.Close(context.Background())
+
+	app.sm.SetStrictKillSwitch(true)
+	healthySnap := netcontrol.Snapshot{VPNIfIndex: 5}
+
+	// Healthy VPN + strictKillSwitch pref = true -> kill-switch is NOT actively engaged.
+	vpnUp, ksEngaged := app.tempApexGateState(true, false, healthySnap)
+	if !vpnUp || ksEngaged {
+		t.Fatalf("expected healthy VPN with strictKillSwitch pref -> (true, false), got (%v, %v)", vpnUp, ksEngaged)
+	}
+
+	// Transitioning -> kill-switch IS engaged.
+	vpnUp, ksEngaged = app.tempApexGateState(true, true, healthySnap)
+	if vpnUp || !ksEngaged {
+		t.Fatalf("expected transitioning -> (false, true), got (%v, %v)", vpnUp, ksEngaged)
+	}
+
+	// VPN down -> kill-switch IS engaged.
+	vpnUp, ksEngaged = app.tempApexGateState(true, false, netcontrol.Snapshot{})
+	if vpnUp || !ksEngaged {
+		t.Fatalf("expected vpn down -> (false, true), got (%v, %v)", vpnUp, ksEngaged)
+	}
+
+	// Standby (enabled=false) -> kill-switch IS engaged when pref is true.
+	vpnUp, ksEngaged = app.tempApexGateState(false, false, healthySnap)
+	if vpnUp || !ksEngaged {
+		t.Fatalf("expected disabled -> (false, true), got (%v, %v)", vpnUp, ksEngaged)
 	}
 }

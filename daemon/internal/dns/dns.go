@@ -23,11 +23,15 @@ import (
 )
 
 const (
-	TypeHTTPS           dnsmessage.Type = 65
-	ipv4HintSvcParamKey uint16          = 4
-	echSvcParamKey      uint16          = 5
-	ipv6HintSvcParamKey uint16          = 6
-	fakeIPTTLSec        uint32          = 5
+	TypeSVCB                dnsmessage.Type = 64
+	TypeHTTPS               dnsmessage.Type = 65
+	ipv4HintSvcParamKey     uint16          = 4
+	echSvcParamKey          uint16          = 5
+	ipv6HintSvcParamKey     uint16          = 6
+	fakeIPTTLSec            uint32          = 5
+	maxACacheEntries                        = 2048
+	maxConcurrentDNSQueries                 = 64
+	dnsBlockWarnInterval                    = 5 * time.Second
 
 	VPNDNSModeFakeIP string = "fakeIP"
 	VPNDNSModeRealIP string = "realIP"
@@ -210,29 +214,10 @@ func IsKnownDoHBootstrapIP(ip netip.Addr) bool {
 	return ok
 }
 
-var knownDoHHostnames = []string{
-	"dns.google",
-	"dns.quad9.net",
-	"cloudflare-dns.com",
-	"chrome.cloudflare-dns.com",
-	"mozilla.cloudflare-dns.com",
-	"doh.opendns.com",
-	"dns.adguard-dns.com",
-}
-
 // IsKnownDoHHostname returns true if host matches a known public DoH endpoint hostname
 // (exact or subdomain) so browsers fall back to system DNS when BlockDoH is enabled.
 func IsKnownDoHHostname(host string) bool {
-	h := normalizeDomain(host)
-	if h == "" {
-		return false
-	}
-	for _, dom := range knownDoHHostnames {
-		if h == dom || strings.HasSuffix(h, "."+dom) {
-			return true
-		}
-	}
-	return false
+	return policy.IsKnownDoHHostname(host)
 }
 
 // StripHTTPSSvcParams parses RFC 9460 SVCB/HTTPS RDATA:
@@ -301,7 +286,7 @@ func StripECHFromHTTPSData(rdata []byte) ([]byte, bool) {
 }
 
 // StripHTTPSSvcParamsFromWireResponse rewrites raw DNS wire responses to strip
-// requested SvcParams (ipv4hint, ipv6hint, ech) from any HTTPS (Type 65) answer records.
+// requested SvcParams (ipv4hint, ipv6hint, ech) from any HTTPS (Type 65) or SVCB (Type 64) answer records.
 func StripHTTPSSvcParamsFromWireResponse(raw []byte, stripIPv4Hint, stripIPv6Hint, stripECH bool) ([]byte, error) {
 	var p dnsmessage.Parser
 	hdr, err := p.Start(raw)
@@ -319,7 +304,7 @@ func StripHTTPSSvcParamsFromWireResponse(raw []byte, stripIPv4Hint, stripIPv6Hin
 
 	anyChanged := false
 	for i := range ans {
-		if ans[i].Header.Type == TypeHTTPS {
+		if ans[i].Header.Type == TypeHTTPS || ans[i].Header.Type == TypeSVCB {
 			if unk, ok := ans[i].Body.(*dnsmessage.UnknownResource); ok {
 				cleaned, did := StripHTTPSSvcParams(unk.Data, stripIPv4Hint, stripIPv6Hint, stripECH)
 				if did {
@@ -347,20 +332,38 @@ func StripHTTPSSvcParamsFromWireResponse(raw []byte, stripIPv4Hint, stripIPv6Hin
 		return raw, err
 	}
 	for _, r := range ans {
+		var rerr error
 		switch body := r.Body.(type) {
 		case *dnsmessage.AResource:
-			_ = b.AResource(r.Header, *body)
+			rerr = b.AResource(r.Header, *body)
 		case *dnsmessage.AAAAResource:
-			_ = b.AAAAResource(r.Header, *body)
+			rerr = b.AAAAResource(r.Header, *body)
 		case *dnsmessage.CNAMEResource:
-			_ = b.CNAMEResource(r.Header, *body)
+			rerr = b.CNAMEResource(r.Header, *body)
 		case *dnsmessage.TXTResource:
-			_ = b.TXTResource(r.Header, *body)
+			rerr = b.TXTResource(r.Header, *body)
+		case *dnsmessage.NSResource:
+			rerr = b.NSResource(r.Header, *body)
+		case *dnsmessage.PTRResource:
+			rerr = b.PTRResource(r.Header, *body)
+		case *dnsmessage.MXResource:
+			rerr = b.MXResource(r.Header, *body)
+		case *dnsmessage.SRVResource:
+			rerr = b.SRVResource(r.Header, *body)
 		case *dnsmessage.UnknownResource:
-			_ = b.UnknownResource(r.Header, *body)
+			rerr = b.UnknownResource(r.Header, *body)
+		default:
+			return raw, fmt.Errorf("unsupported rr type %d during svc param strip", r.Header.Type)
+		}
+		if rerr != nil {
+			return raw, rerr
 		}
 	}
-	return b.Finish()
+	out, err := b.Finish()
+	if err != nil {
+		return raw, err
+	}
+	return out, nil
 }
 
 // StripECHFromWireResponse rewrites raw DNS wire responses to strip ECH (SvcParam 5)
@@ -1080,12 +1083,54 @@ func (r *PhysicalDoHResolver) cacheRealA(qname string, ips []netip.Addr, minTTL 
 	if r.aCache == nil {
 		r.aCache = make(map[string]aCacheEntry)
 	}
-	r.aCache[qname] = aCacheEntry{
+	r.setACacheLocked(qname, aCacheEntry{
 		ips:        cp,
 		expiresAt:  now.Add(ttl),
 		staleUntil: now.Add(ttl + staleIfErrorTTL),
-	}
+	}, now)
 	r.mu.Unlock()
+}
+
+// setACacheLocked inserts ent into r.aCache while enforcing maxACacheEntries with
+// expired-first / oldest-expiry eviction. Caller must hold r.mu.
+func (r *PhysicalDoHResolver) setACacheLocked(key string, ent aCacheEntry, now time.Time) {
+	if _, exists := r.aCache[key]; !exists && len(r.aCache) >= maxACacheEntries {
+		// 1. Evict fully stale entries first.
+		for k, cur := range r.aCache {
+			if !now.Before(cur.staleUntil) {
+				delete(r.aCache, k)
+			}
+		}
+		// 2. Evict expired entries if still full.
+		if len(r.aCache) >= maxACacheEntries {
+			for k, cur := range r.aCache {
+				if !now.Before(cur.expiresAt) {
+					delete(r.aCache, k)
+				}
+			}
+		}
+		// 3. Evict oldest expiry if still full.
+		if len(r.aCache) >= maxACacheEntries {
+			var (
+				victimKey string
+				victimEnt aCacheEntry
+				hasVictim bool
+			)
+			for k, cur := range r.aCache {
+				if !hasVictim ||
+					cur.expiresAt.Before(victimEnt.expiresAt) ||
+					(cur.expiresAt.Equal(victimEnt.expiresAt) && cur.staleUntil.Before(victimEnt.staleUntil)) {
+					victimKey = k
+					victimEnt = cur
+					hasVictim = true
+				}
+			}
+			if hasVictim {
+				delete(r.aCache, victimKey)
+			}
+		}
+	}
+	r.aCache[key] = ent
 }
 
 func rewriteDNSID(resp []byte, id uint16) []byte {
@@ -1166,26 +1211,41 @@ func (r *PhysicalDoHResolver) ResolveDirectWithMode(ctx context.Context, wireQue
 		r.inflight[cacheKey] = call
 		r.mu.Unlock()
 
-		resp, ips, minTTL, err := r.resolveUncachedWithMode(ctx, qname, cacheKey, isTypeA, dnsMode, wireQuery)
-		call.resp = resp
-		call.ips = ips
-		call.minTTL = minTTL
-		call.err = err
+		// Run the shared upstream lookup on a detached bounded context so a single
+		// cancelled caller never aborts the query for waiting singleflight followers.
+		budget := r.totalBudget
+		if budget <= 0 {
+			budget = defaultResolveBudget
+		}
+		go func() {
+			sharedCtx, sharedCancel := context.WithTimeout(context.Background(), budget)
+			defer sharedCancel()
+			resp, ips, minTTL, err := r.resolveUncachedWithMode(sharedCtx, qname, cacheKey, isTypeA, dnsMode, wireQuery)
+			call.resp = resp
+			call.ips = ips
+			call.minTTL = minTTL
+			call.err = err
 
-		r.mu.Lock()
-		delete(r.inflight, cacheKey)
-		close(call.done)
-		r.mu.Unlock()
+			r.mu.Lock()
+			delete(r.inflight, cacheKey)
+			close(call.done)
+			r.mu.Unlock()
+		}()
 
-		if err != nil {
-			if hasStale && !errors.Is(err, ErrDNSSinkholed) {
+		select {
+		case <-call.done:
+			if call.err == nil && len(call.resp) > 0 {
+				return call.resp, nil
+			}
+			if hasStale && !errors.Is(call.err, ErrDNSSinkholed) {
 				if staleWire, serr := buildAResponseMulti(hdr, q, staleEnt.ips, staleServeTTLSec); serr == nil {
 					return staleWire, nil
 				}
 			}
-			return nil, err
+			return nil, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		return resp, nil
 	}
 
 	resp, _, _, err := r.resolveUncachedWithMode(ctx, qname, cacheKey, isTypeA, dnsMode, wireQuery)
@@ -1705,12 +1765,15 @@ type Server struct {
 	autonomousVPNBypassDomains map[string]struct{}
 	autonomousVPNBypassIPs     map[netip.Addr]struct{}
 	learnedVPNBypass           *LearnedVPNBypassSet
-	lastDNSFlush     time.Time
-	flushDNSFn       func()
-	nowFn            func() time.Time
-	udpConn          net.PacketConn
-	tcpLn            net.Listener
-	wg               sync.WaitGroup
+	lastDNSFlush               time.Time
+	lastBlockWarn              time.Time
+	blockDropCount             uint64
+	flushDNSFn                 func()
+	nowFn                      func() time.Time
+	udpConn                    net.PacketConn
+	tcpLn                      net.Listener
+	querySem                   chan struct{}
+	wg                         sync.WaitGroup
 }
 
 func NewServer(pol *policy.Engine, pool *FakeIPPool, upstream UpstreamResolver, logs *logbuf.Buffer) *Server {
@@ -1724,7 +1787,30 @@ func NewServer(pol *policy.Engine, pool *FakeIPPool, upstream UpstreamResolver, 
 		logs:             logs,
 		vpnDNSMode:       VPNDNSModeFakeIP,
 		learnedVPNBypass: NewLearnedVPNBypassSet(learnedVPNBypassMaxEntries, learnedVPNBypassTTL),
+		querySem:         make(chan struct{}, maxConcurrentDNSQueries),
 	}
+}
+
+func (s *Server) warnBlockDrop(qname string) {
+	if s.logs == nil {
+		return
+	}
+	now := time.Now()
+	if s.nowFn != nil {
+		now = s.nowFn()
+	}
+	s.mu.Lock()
+	s.blockDropCount++
+	if !s.lastBlockWarn.IsZero() && now.Sub(s.lastBlockWarn) < dnsBlockWarnInterval {
+		s.mu.Unlock()
+		return
+	}
+	total := s.blockDropCount
+	s.lastBlockWarn = now
+	s.mu.Unlock()
+
+	strict := s.policy != nil && s.policy.StrictUnlisted()
+	s.logs.Warn("dns", "[WARN] blocked DNS query domain=%s strictUnlisted=%v total_blocked=%d", qname, strict, total)
 }
 
 // SetForwardFunc registers an optional callback used to forward non-A/AAAA/HTTPS record types
@@ -1828,8 +1914,16 @@ func (s *Server) serveUDP(pc net.PacketConn) {
 		if err != nil {
 			return
 		}
+		select {
+		case s.querySem <- struct{}{}:
+		default:
+			continue
+		}
 		pkt := append([]byte(nil), buf[:n]...)
+		s.wg.Add(1)
 		go func(q []byte, dst net.Addr) {
+			defer s.wg.Done()
+			defer func() { <-s.querySem }()
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			resp, err := s.HandleQuery(ctx, q)
@@ -1847,7 +1941,16 @@ func (s *Server) serveTCP(ln net.Listener) {
 		if err != nil {
 			return
 		}
+		select {
+		case s.querySem <- struct{}{}:
+		default:
+			_ = conn.Close()
+			continue
+		}
+		s.wg.Add(1)
 		go func(c net.Conn) {
+			defer s.wg.Done()
+			defer func() { <-s.querySem }()
 			defer c.Close()
 			_ = c.SetDeadline(time.Now().Add(4 * time.Second))
 			var lenBuf [2]byte
@@ -1895,11 +1998,11 @@ func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, direc
 	}
 
 	qname := strings.TrimSuffix(strings.ToLower(q.Name.String()), ".")
+	act := policy.ActionVPN
+	if s.policy != nil {
+		act = s.policy.Evaluate(qname, netip.Addr{})
+	}
 	if fn := s.onQuery.Load(); fn != nil && *fn != nil && qname != "" {
-		act := policy.ActionVPN
-		if s.policy != nil {
-			act = s.policy.Evaluate(qname, netip.Addr{})
-		}
 		(*fn)(qname, act, IsKnownDoHHostname(qname))
 	}
 
@@ -1908,11 +2011,12 @@ func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, direc
 		// excluded-app direct real-IP resolution.
 		forceVPN := false
 		if s.policy != nil {
-			if act, explicit := s.policy.EvaluateExplicit(qname, netip.Addr{}); explicit {
-				if act == policy.ActionBlock {
+			if expAct, explicit := s.policy.EvaluateExplicit(qname, netip.Addr{}); explicit {
+				if expAct == policy.ActionBlock {
+					s.warnBlockDrop(qname)
 					return buildEmptyResponse(hdr, q, dnsmessage.RCodeNameError)
 				}
-				if act == policy.ActionVPN {
+				if expAct == policy.ActionVPN {
 					forceVPN = true
 				}
 			}
@@ -1964,10 +2068,9 @@ func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, direc
 		return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
 	}
 
-	act := s.policy.Evaluate(qname, netip.Addr{})
-
 	switch act {
 	case policy.ActionBlock:
+		s.warnBlockDrop(qname)
 		return buildEmptyResponse(hdr, q, dnsmessage.RCodeNameError)
 
 	case policy.ActionDirect, policy.ActionVPN:
@@ -2028,7 +2131,7 @@ func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, direc
 				return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
 			}
 			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
-		case TypeHTTPS:
+		case TypeHTTPS, TypeSVCB:
 			if act == policy.ActionVPN {
 				s.mu.Lock()
 				mode := s.vpnDNSMode
@@ -2042,7 +2145,7 @@ func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, direc
 					}
 				}
 			}
-			// Return NODATA for HTTPS (Type 65) so clients cannot negotiate ECH or use unrouted hints.
+			// Return NODATA for HTTPS (Type 65) / SVCB (Type 64) so clients cannot negotiate ECH or use unrouted hints.
 			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
 		default:
 			// Forward non-A/AAAA/HTTPS record types (TXT, SRV, MX, CNAME, PTR, CAA, SVCB) to matched upstream.

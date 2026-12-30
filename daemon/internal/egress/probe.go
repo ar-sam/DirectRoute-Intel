@@ -2,13 +2,17 @@ package egress
 
 import (
 	"bufio"
+	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,17 +21,20 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	MaxRedirects      = 3
-	MaxHTMLBytes      = 384 << 10 // 384 KiB after decompression
-	MaxTotalCSSBytes  = 128 << 10 // 128 KiB total across all CSS files after decompression
-	MaxCSSFiles       = 5
-	MaxHeaderBytes    = 64 << 10 // 64 KiB
-	ProbeTotalTimeout = 10 * time.Second
-	ProbeTLSTimeout   = 5 * time.Second
-	ProbeHdrTimeout   = 4 * time.Second
+	MaxRedirects          = 3
+	MaxHTMLBytes          = 384 << 10 // 384 KiB after decompression
+	MaxTotalCSSBytes      = 128 << 10 // 128 KiB total across all CSS files after decompression
+	MaxRawCompressedBytes = 2 << 20   // 2 MiB raw wire cap BEFORE decompression
+	MaxJSONBudgetBytes    = 768 << 10 // 768 KiB hard JSON-encoded cap (under 1 MiB IPC frame limit)
+	MaxCSSFiles           = 5
+	MaxHeaderBytes        = 64 << 10 // 64 KiB
+	ProbeTotalTimeout     = 10 * time.Second
+	ProbeTLSTimeout       = 5 * time.Second
+	ProbeHdrTimeout       = 4 * time.Second
 )
 
 var (
@@ -160,8 +167,8 @@ func isAllowedRedirectHost(origHost, nextHost string) bool {
 }
 
 func validateProbeURL(raw string) (*url.URL, string, uint16, error) {
-	if raw == "" || hasControlChar(raw) {
-		return nil, "", 0, fmt.Errorf("%w: empty or control characters", ErrInvalidProbeURL)
+	if raw == "" || hasControlChar(raw) || strings.ContainsAny(raw, " \t") {
+		return nil, "", 0, fmt.Errorf("%w: empty, whitespace, or control characters", ErrInvalidProbeURL)
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -230,53 +237,141 @@ func (p *Prober) Close() {
 	p.mu.Unlock()
 }
 
-func (p *Prober) resolveAndValidate(ctx context.Context, host string) (netip.Addr, error) {
+func (p *Prober) resolveAndValidate(ctx context.Context, host string) ([]netip.Addr, error) {
 	if p.resolveFn == nil {
-		return netip.Addr{}, errors.New("direct DNS resolver unavailable")
+		return nil, errors.New("direct DNS resolver unavailable")
 	}
 	ips, err := p.resolveFn(ctx, host)
 	if err != nil || len(ips) == 0 {
 		if err == nil {
 			err = errors.New("no IP addresses resolved")
 		}
-		return netip.Addr{}, err
+		return nil, err
 	}
+	v4 := make([]netip.Addr, 0, len(ips))
+	v6 := make([]netip.Addr, 0, len(ips))
 	for _, rawIP := range ips {
 		ip := rawIP.Unmap()
 		if IsBlockedProbeIP(ip) {
-			return netip.Addr{}, fmt.Errorf("%w: %s resolved to %s", ErrSSRFBlocked, host, ip)
+			return nil, fmt.Errorf("%w: %s resolved to %s", ErrSSRFBlocked, host, ip)
+		}
+		if ip.Is4() {
+			v4 = append(v4, ip)
+		} else {
+			v6 = append(v6, ip)
 		}
 	}
-	return ips[0].Unmap(), nil
+	// Prefer IPv4 first so IPv4-only physical interfaces never fail on IPv6 ips[0].
+	return append(v4, v6...), nil
 }
 
-func isWAFSuspected(status int, hdr http.Header) bool {
-	if status == http.StatusForbidden || status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+func isAllowedContentType(rawCT string) bool {
+	ct := strings.TrimSpace(rawCT)
+	if ct == "" {
 		return true
 	}
-	if hdr.Get("Cf-Mitigated") != "" || strings.EqualFold(hdr.Get("Server"), "arvancloud") {
-		if status >= 400 {
-			return true
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		mediaType = strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
+	}
+	switch mediaType {
+	case "", "text/html", "application/xhtml+xml", "text/css", "text/plain":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeText(s string) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	if strings.IndexByte(s, 0) >= 0 {
+		s = strings.ReplaceAll(s, "\x00", "")
+	}
+	return s
+}
+
+func jsonEncodedLen(s string) int {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return len(s) * 6
+	}
+	return len(b)
+}
+
+func truncateToJSONBudget(s string, maxJSONBytes int) (string, bool) {
+	if maxJSONBytes <= 2 {
+		return "", len(s) > 0
+	}
+	if jsonEncodedLen(s) <= maxJSONBytes {
+		return s, false
+	}
+	lo, hi := 0, len(s)
+	best := 0
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		for mid > 0 && mid < len(s) && !utf8.RuneStart(s[mid]) {
+			mid--
+		}
+		if mid < lo {
+			break
+		}
+		if jsonEncodedLen(s[:mid]) <= maxJSONBytes {
+			best = mid
+			lo = mid + 1
+			for lo < len(s) && !utf8.RuneStart(s[lo]) {
+				lo++
+			}
+		} else {
+			hi = mid - 1
 		}
 	}
-	return false
+	return s[:best], true
+}
+
+type recordingReader struct {
+	r   io.Reader
+	buf bytes.Buffer
+	cap int
+}
+
+func (rr *recordingReader) Read(p []byte) (int, error) {
+	n, err := rr.r.Read(p)
+	if n > 0 && rr.buf.Len() < rr.cap {
+		rem := rr.cap - rr.buf.Len()
+		if rem > n {
+			rem = n
+		}
+		rr.buf.Write(p[:rem])
+	}
+	return n, err
 }
 
 func readBodyLimited(resp *http.Response, limit int64) (string, bool, error) {
-	var r io.Reader = resp.Body
+	// Cap raw wire bytes BEFORE decompression so zero-output streams cannot stall the probe.
+	rawLimited := io.LimitReader(resp.Body, MaxRawCompressedBytes)
+	var r io.Reader = rawLimited
 	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 	switch enc {
 	case "gzip":
-		gr, err := gzip.NewReader(resp.Body)
+		gr, err := gzip.NewReader(rawLimited)
 		if err != nil {
 			return "", false, err
 		}
 		defer gr.Close()
 		r = gr
 	case "deflate":
-		fr := flate.NewReader(resp.Body)
-		defer fr.Close()
-		r = fr
+		// Support RFC 1950 zlib framing with raw DEFLATE (RFC 1951) fallback.
+		rec := &recordingReader{r: rawLimited, cap: 64}
+		zr, zerr := zlib.NewReader(rec)
+		if zerr == nil {
+			defer zr.Close()
+			r = zr
+		} else {
+			replay := io.MultiReader(bytes.NewReader(rec.buf.Bytes()), rawLimited)
+			fr := flate.NewReader(replay)
+			defer fr.Close()
+			r = fr
+		}
 	case "", "identity":
 	default:
 		// Unsupported encoding; do not attempt to decode.
@@ -293,7 +388,19 @@ func readBodyLimited(resp *http.Response, limit int64) (string, bool, error) {
 	if truncated {
 		b = b[:limit]
 	}
-	return string(b), truncated, nil
+	return sanitizeText(string(b)), truncated, nil
+}
+
+func isWAFSuspected(status int, hdr http.Header) bool {
+	if status == http.StatusForbidden || status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+		return true
+	}
+	if hdr.Get("Cf-Mitigated") != "" || strings.EqualFold(hdr.Get("Server"), "arvancloud") {
+		if status >= 400 {
+			return true
+		}
+	}
+	return false
 }
 
 type limitedHeaderConn struct {
@@ -334,9 +441,9 @@ func (p *Prober) fetchSingleHop(ctx context.Context, u *url.URL, host string, po
 	if reqURI == "" {
 		reqURI = "/"
 	}
-	if hasControlChar(reqURI) {
+	if hasControlChar(reqURI) || strings.ContainsAny(reqURI, " \t") {
 		_ = conn.Close()
-		return nil, fmt.Errorf("%w: control chars in path", ErrInvalidProbeURL)
+		return nil, fmt.Errorf("%w: invalid chars in path", ErrInvalidProbeURL)
 	}
 	hostHdr := host
 	if (strings.EqualFold(u.Scheme, "http") && port != 80) || (strings.EqualFold(u.Scheme, "https") && port != 443) {
@@ -446,11 +553,28 @@ func (p *Prober) fetchWithRedirects(ctx context.Context, rawURL string, limit in
 	wasHTTPS := strings.EqualFold(curURL.Scheme, "https")
 
 	for hop := 0; hop <= MaxRedirects; hop++ {
-		ip, rerr := p.resolveAndValidate(ctx, curHost)
+		ips, rerr := p.resolveAndValidate(ctx, curHost)
 		if rerr != nil {
 			return "", netip.Addr{}, nil, "", false, rerr
 		}
-		hresp, ferr := p.fetchSingleHop(ctx, curURL, curHost, curPort, ip)
+		var (
+			ip    netip.Addr
+			hresp *http.Response
+			ferr  error
+		)
+		for _, cand := range ips {
+			if ctx.Err() != nil {
+				return "", netip.Addr{}, nil, "", false, ctx.Err()
+			}
+			hresp, ferr = p.fetchSingleHop(ctx, curURL, curHost, curPort, cand)
+			if ferr == nil {
+				ip = cand
+				break
+			}
+			if errors.Is(ferr, ErrInvalidProbeURL) {
+				return "", netip.Addr{}, nil, "", false, ferr
+			}
+		}
 		if ferr != nil {
 			return "", netip.Addr{}, nil, "", false, ferr
 		}
@@ -494,6 +618,12 @@ func (p *Prober) fetchWithRedirects(ctx context.Context, rawURL string, limit in
 			continue
 		}
 
+		ct := hresp.Header.Get("Content-Type")
+		if !isAllowedContentType(ct) {
+			_ = hresp.Body.Close()
+			return "", netip.Addr{}, nil, "", false, fmt.Errorf("disallowed content-type %q", ct)
+		}
+
 		b, trunc, berr := readBodyLimited(hresp, limit)
 		_ = hresp.Body.Close()
 		if berr != nil {
@@ -519,15 +649,25 @@ func (p *Prober) ProbeHTML(ctx context.Context, rawURL string) (ProbeResult, err
 	if err != nil {
 		return ProbeResult{}, err
 	}
-	return ProbeResult{
-		FinalURL:      finalURL,
+	res := ProbeResult{
+		FinalURL:      sanitizeText(finalURL),
 		ResolvedIP:    ip.String(),
 		StatusCode:    resp.StatusCode,
-		ContentType:   resp.Header.Get("Content-Type"),
+		ContentType:   sanitizeText(resp.Header.Get("Content-Type")),
 		WAFSuspected:  isWAFSuspected(resp.StatusCode, resp.Header),
-		HTML:          body,
 		HTMLTruncated: trunc,
-	}, nil
+	}
+	metaBytes, _ := json.Marshal(res)
+	budget := MaxJSONBudgetBytes - len(metaBytes)
+	if budget < 2 {
+		budget = 2
+	}
+	trimmed, jsonTrunc := truncateToJSONBudget(body, budget)
+	res.HTML = trimmed
+	if jsonTrunc {
+		res.HTMLTruncated = true
+	}
+	return res, nil
 }
 
 // ProbeSameHostCSS fetches up to 5 stylesheets strictly matching the pinned host,
@@ -565,18 +705,33 @@ func (p *Prober) ProbeSameHostCSS(ctx context.Context, pinnedHost string, rawURL
 
 	out := make([]StylesheetResult, 0, len(rawURLs))
 	remaining := int64(MaxTotalCSSBytes)
+	jsonUsed := 32 // {"stylesheets":[]}
 	for _, raw := range rawURLs {
-		if remaining <= 0 {
+		if remaining <= 0 || jsonUsed >= MaxJSONBudgetBytes {
 			break
 		}
 		finalURL, _, _, body, trunc, err := p.fetchWithRedirects(pctx, raw, remaining, host)
 		if err != nil {
+			if errors.Is(err, ErrSSRFBlocked) {
+				return ProbeCSSResult{}, err
+			}
 			continue
 		}
 		remaining -= int64(len(body))
+		cleanURL := sanitizeText(finalURL)
+		entryOverhead := jsonEncodedLen(cleanURL) + 64
+		avail := MaxJSONBudgetBytes - jsonUsed - entryOverhead
+		if avail <= 2 {
+			break
+		}
+		trimmed, jsonTrunc := truncateToJSONBudget(body, avail)
+		if jsonTrunc {
+			trunc = true
+		}
+		jsonUsed += entryOverhead + jsonEncodedLen(trimmed)
 		out = append(out, StylesheetResult{
-			URL:       finalURL,
-			Content:   body,
+			URL:       cleanURL,
+			Content:   trimmed,
 			Truncated: trunc,
 		})
 	}

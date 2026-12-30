@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,6 +58,7 @@ const (
 	epermRetryTimeout         = 3 * time.Second
 	MaxUDPFlowsPerExcludedApp = 512
 	MaxExcludedAppTCPInflight = 128
+	maxConcurrentTCPDials     = 128
 	maxConcurrentUDPDials     = 64
 	maxPendingUDPPackets      = 16
 	minEffectiveUTUNMTU       = 1280
@@ -634,6 +636,7 @@ type Router struct {
 	appTracker *darwin.AppTracker
 
 	egressAppSem chan struct{}
+	tcpDialSem   chan struct{}
 	udpDialSem   chan struct{}
 
 	targetMu    sync.RWMutex
@@ -687,6 +690,7 @@ type Router struct {
 	utunWriteErrTotal  atomic.Uint64
 	utunWriteEMSGSIZE  atomic.Uint64
 	utunWriteENOBUFS   atomic.Uint64
+	tcpDialSemDrops    atomic.Uint64
 	udpDialSemDrops    atomic.Uint64
 	udpPendingPktDrops atomic.Uint64
 	udpNATFullDrops    atomic.Uint64
@@ -738,6 +742,7 @@ func NewRouter(
 		vpnRealIPDomains: newVPNRealIPDomainLRU(vpnRealIPDomainCap, vpnRealIPDomainTTL),
 		janitorWakeC:     make(chan struct{}, 1),
 		egressAppSem:     make(chan struct{}, MaxExcludedAppTCPInflight),
+		tcpDialSem:       make(chan struct{}, maxConcurrentTCPDials),
 		udpDialSem:       make(chan struct{}, maxConcurrentUDPDials),
 		ctx:              ctx,
 		cancel:           cancel,
@@ -1641,9 +1646,10 @@ func (r *Router) PopulateResetTargets(rules []policy.Rule) {
 	domains := make([]string, 0, len(domainSet))
 	for d := range domainSet {
 		domains = append(domains, d)
-		if len(domains) >= maxResetTargetDomains {
-			break
-		}
+	}
+	sort.Strings(domains)
+	if len(domains) > maxResetTargetDomains {
+		domains = domains[:maxResetTargetDomains]
 	}
 
 	r.wg.Add(1)
@@ -2383,20 +2389,21 @@ func (r *Router) handleTCPForward(req *tcp.ForwarderRequest) {
 		req.Complete(false)
 
 		r.wg.Add(1)
-		go func() {
+		go func(rel func()) {
 			defer r.wg.Done()
-			defer releaseFake()
+			defer rel()
 			defer r.removeTCPFlow(flowKey)
 			defer clientConn.Close()
 			r.relayTCPFlowWithOwnership(flowKey, clientConn, dstIP, dstPort, id.RemotePort, vpnOwnedChecked, vpnOwnedRaw)
-		}()
+		}(releaseFake)
 		return
 	}
 
 	// Deferred-handshake path (Fake-IP flows including TLS 443/8443, and non-TLS raw IPs):
 	// Resolve & dial upstream BEFORE completing the gVisor 3-way TCP handshake so any upstream
 	// DNS/dial failure returns a clean SYN-RST instead of a mid-TLS connection reset by peer.
-	defer releaseFake()
+	// Dispatch off utunReadLoop behind a bounded semaphore so a stalled flow cannot stall all traffic.
+	defer func() { releaseFake() }()
 	if t.BlockDoH && (dstPort == 443 || dstPort == 853) && dns.IsKnownDoHHostname(fakeDomain) {
 		r.removeTCPFlow(flowKey)
 		req.Complete(true)
@@ -2406,68 +2413,96 @@ func (r *Router) handleTCPForward(req *tcp.ForwarderRequest) {
 	if !isFakeIP {
 		evalIP = dstIP
 	}
-	act, matchedApp, isExcluded := r.evaluateFlowAction(fakeDomain, evalIP, syscall.AF_INET, syscall.IPPROTO_TCP, id.RemotePort, dstIP, dstPort)
-	if act == policy.ActionBlock {
+	if r.closed.Load() {
+		r.removeTCPFlow(flowKey)
+		req.Complete(true)
+		return
+	}
+	select {
+	case r.tcpDialSem <- struct{}{}:
+	default:
+		n := r.tcpDialSemDrops.Add(1)
+		r.warnRateLimited("tcp_dial_sem_drop", "router", "TCP dial semaphore full (cap=%d) for %s:%d->%s:%d (total_drops=%d)", maxConcurrentTCPDials, srcIP, id.RemotePort, dstIP, dstPort, n)
 		r.removeTCPFlow(flowKey)
 		req.Complete(true)
 		return
 	}
 
-	rc := r.routeClassFor(act, t, false)
-	classCtx, classEpoch := r.epochContextForClass(rc)
-	flowCtx, flowCancel := context.WithCancel(classCtx)
-	r.markTCPFlowDialing(flowKey, fakeDomain, evalIP, act, flowCancel)
-	r.tcpFlowsMu.Lock()
-	if st, ok := r.activeTCPFlows[flowKey]; ok {
-		st.routeClass = rc
-		st.egressEpoch = classEpoch
-		if isExcluded {
-			st.excludedAppID = matchedApp.AppID
-			st.excludedDNSMode = matchedApp.DNSMode
-		}
-	}
-	r.tcpFlowsMu.Unlock()
-
-	upConn, err := r.dialUpstreamTCPWithMode(flowCtx, t, act, isFakeIP, fakeDomain, dstIP, dstPort, matchedApp.DNSMode, isExcluded)
-	if err != nil {
-		flowCancel()
-		r.removeTCPFlow(flowKey)
-		req.Complete(true)
-		return
-	}
-
-	var wq waiter.Queue
-	ep, tcperr := req.CreateEndpoint(&wq)
-	if tcperr != nil {
-		flowCancel()
-		_ = upConn.Close()
-		r.removeTCPFlow(flowKey)
-		req.Complete(true)
-		return
-	}
-	clientConn := gonet.NewTCPConn(&wq, ep)
-	req.Complete(false)
-
-	if !r.completeTCPFlowAdoption(flowKey, ep, clientConn, upConn) {
-		flowCancel()
-		ep.Abort()
-		_ = clientConn.Close()
-		_ = upConn.Close()
-		return
-	}
+	// Ownership of releaseFake transfers to the worker goroutine below.
+	rel := releaseFake
+	releaseFake = func() {}
 
 	r.wg.Add(1)
-	go func() {
+	go func(relFn func()) {
 		defer r.wg.Done()
+		defer relFn()
+		semReleased := false
+		releaseSem := func() {
+			if !semReleased {
+				semReleased = true
+				<-r.tcpDialSem
+			}
+		}
+		defer releaseSem()
+
+		act, matchedApp, isExcluded := r.evaluateFlowAction(fakeDomain, evalIP, syscall.AF_INET, syscall.IPPROTO_TCP, id.RemotePort, dstIP, dstPort)
+		if act == policy.ActionBlock {
+			r.removeTCPFlow(flowKey)
+			req.Complete(true)
+			return
+		}
+
+		rc := r.routeClassFor(act, t, false)
+		classCtx, classEpoch := r.epochContextForClass(rc)
+		flowCtx, flowCancel := context.WithCancel(classCtx)
+		r.markTCPFlowDialing(flowKey, fakeDomain, evalIP, act, flowCancel)
+		r.tcpFlowsMu.Lock()
+		if st, ok := r.activeTCPFlows[flowKey]; ok {
+			st.routeClass = rc
+			st.egressEpoch = classEpoch
+			if isExcluded {
+				st.excludedAppID = matchedApp.AppID
+				st.excludedDNSMode = matchedApp.DNSMode
+			}
+		}
+		r.tcpFlowsMu.Unlock()
+
+		upConn, err := r.dialUpstreamTCPWithMode(flowCtx, t, act, isFakeIP, fakeDomain, dstIP, dstPort, matchedApp.DNSMode, isExcluded)
+		if err != nil {
+			flowCancel()
+			r.removeTCPFlow(flowKey)
+			req.Complete(true)
+			return
+		}
+
+		var wq waiter.Queue
+		ep, tcperr := req.CreateEndpoint(&wq)
+		if tcperr != nil {
+			flowCancel()
+			_ = upConn.Close()
+			r.removeTCPFlow(flowKey)
+			req.Complete(true)
+			return
+		}
+		clientConn := gonet.NewTCPConn(&wq, ep)
+		req.Complete(false)
+
+		if !r.completeTCPFlowAdoption(flowKey, ep, clientConn, upConn) {
+			flowCancel()
+			ep.Abort()
+			_ = clientConn.Close()
+			_ = upConn.Close()
+			return
+		}
+
+		// Dial and adoption finished; release semaphore before entering long-lived relay loop.
+		releaseSem()
 		defer flowCancel()
-		defer releaseFake()
 		defer r.removeTCPFlow(flowKey)
 		defer clientConn.Close()
 		defer upConn.Close()
 		bidirectionalCopy(clientConn, upConn)
-	}()
-	// Ownership of releaseFake transferred to relay goroutine above; prevent early defer release.
-	releaseFake = func() {}
+	}(rel)
 }
 
 func (r *Router) relayTCP(clientConn net.Conn, dstIP netip.Addr, dstPort uint16, clientSrcPort uint16) {
@@ -2948,6 +2983,21 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 				act := ent.Action
 				if !isVPNOwned && t.BlockDoH && dohSuspected {
 					act = policy.ActionBlock
+				} else if isVPNOwned {
+					act = policy.ActionDirect
+				} else if act == "" {
+					var evalIP netip.Addr
+					if !ent.FakeIP.IsValid() {
+						evalIP = dstAP.Addr()
+					}
+					if r.policy != nil {
+						act = r.policy.Evaluate(host, evalIP)
+					} else {
+						act = policy.ActionVPN
+					}
+					if info.HasECH && !ent.FakeIP.IsValid() && act == policy.ActionDirect {
+						act = policy.ActionVPN
+					}
 				}
 				r.emitFlowObservation(FlowObservation{
 					Domain:       host,
@@ -2961,17 +3011,7 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 				r.nat.Delete(key)
 				return
 			}
-			pendingFlag, err := r.ensureUDPUpstreamAsyncEPERM(ent, ipPkt, pending, dstAP)
-			if err != nil {
-				r.nat.Delete(key)
-				return
-			}
-			if pendingFlag {
-				return
-			}
-			for _, p := range pending {
-				r.sendUDPViaEntry(ent, p, dstAP)
-			}
+			r.dispatchUDPUpstreamBatchAsync(ent, ipPkt, pending, dstAP)
 			return
 		}
 		ent.mu.Unlock()
@@ -2990,21 +3030,28 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 // dispatchUDPUpstreamAsync moves UDP upstream DNS resolution and socket dialing OFF the
 // single utunReadLoop goroutine (bounded semaphore + copied PendingPkts + epoch fence).
 func (r *Router) dispatchUDPUpstreamAsync(ent *NATEntry, ipPkt []byte, payload []byte, dstAP netip.AddrPort) {
-	pktCopy := append([]byte(nil), payload...)
+	r.dispatchUDPUpstreamBatchAsync(ent, ipPkt, [][]byte{append([]byte(nil), payload...)}, dstAP)
+}
+
+func (r *Router) dispatchUDPUpstreamBatchAsync(ent *NATEntry, ipPkt []byte, payloads [][]byte, dstAP netip.AddrPort) {
 	origCopy := append([]byte(nil), ipPkt...)
 	key := ent.Key
 
 	ent.mu.Lock()
 	if (ent.Conn != nil || ent.SOCKS5UDP != nil) && !ent.Dialing {
 		ent.mu.Unlock()
-		r.sendUDPViaEntry(ent, pktCopy, dstAP)
+		for _, p := range payloads {
+			r.sendUDPViaEntry(ent, p, dstAP)
+		}
 		return
 	}
-	if len(ent.PendingPkts) < maxPendingUDPPackets {
-		ent.PendingPkts = append(ent.PendingPkts, pktCopy)
-	} else {
-		n := r.udpPendingPktDrops.Add(1)
-		r.warnRateLimited("udp_pending_drop", "router", "UDP pending packet queue full (cap=%d) for %s->%s (total_drops=%d)", maxPendingUDPPackets, ent.Key.Src, dstAP, n)
+	for _, p := range payloads {
+		if len(ent.PendingPkts) < maxPendingUDPPackets {
+			ent.PendingPkts = append(ent.PendingPkts, p)
+		} else {
+			n := r.udpPendingPktDrops.Add(1)
+			r.warnRateLimited("udp_pending_drop", "router", "UDP pending packet queue full (cap=%d) for %s->%s (total_drops=%d)", maxPendingUDPPackets, ent.Key.Src, dstAP, n)
+		}
 	}
 	if ent.Dialing {
 		ent.mu.Unlock()
@@ -3360,8 +3407,8 @@ func (r *Router) pumpSOCKS5UDPReplies(ent *NATEntry, s5 *SOCKS5UDPConn) {
 		srcReturn := ent.Key.Initial
 		ent.mu.Unlock()
 
-		if pkt := BuildIPv4UDPReply(srcReturn, ent.Key.Src, data); pkt != nil {
-			r.writeRawUTUNPacket(syscall.AF_INET, pkt)
+		for _, frag := range BuildIPv4UDPReplyFragments(srcReturn, ent.Key.Src, data, r.EffectiveUTUNMTU()) {
+			r.writeRawUTUNPacket(syscall.AF_INET, frag)
 		}
 	}
 }
@@ -3741,39 +3788,54 @@ func (r *Router) resolveVPNAsWithTTL(ctx context.Context, host string, vpnIfIdx 
 	r.vpnDNSInflight[cacheKey] = fl
 	r.vpnDNSMu.Unlock()
 
-	ips, minTTL, err := r.resolveVPNLive(ctx, normHost, vpnIfIdx, candidates)
-
-	r.vpnDNSMu.Lock()
-	delete(r.vpnDNSInflight, cacheKey)
-	if err == nil && len(ips) > 0 {
-		ttl := time.Duration(minTTL) * time.Second
-		if ttl < minVPNDNSCacheTTL {
-			ttl = minVPNDNSCacheTTL
-		} else if ttl > maxVPNDNSCacheTTL {
-			ttl = maxVPNDNSCacheTTL
-		}
-		ts := time.Now()
-		r.setVPNDNSCacheLocked(cacheKey, vpnDNSCacheEntry{
-			ips:            append([]netip.Addr(nil), ips...),
-			expiresAt:      ts.Add(ttl),
-			staleUntil:     ts.Add(ttl + vpnDNSCacheStale),
-			dnsFingerprint: fp,
-		}, ts)
-		fl.ips = append([]netip.Addr(nil), ips...)
-		fl.ttl = minTTL
-	} else {
-		fl.err = err
+	// Run the shared upstream lookup on a detached bounded context so a single
+	// cancelled caller never aborts the query for waiting singleflight followers.
+	baseCtx := r.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
 	}
-	close(fl.done)
-	r.vpnDNSMu.Unlock()
+	go func() {
+		sharedCtx, sharedCancel := context.WithTimeout(baseCtx, vpnDNSQueryTimeout)
+		defer sharedCancel()
+		ips, minTTL, err := r.resolveVPNLive(sharedCtx, normHost, vpnIfIdx, candidates)
 
-	if err != nil {
+		r.vpnDNSMu.Lock()
+		delete(r.vpnDNSInflight, cacheKey)
+		if err == nil && len(ips) > 0 {
+			ttl := time.Duration(minTTL) * time.Second
+			if ttl < minVPNDNSCacheTTL {
+				ttl = minVPNDNSCacheTTL
+			} else if ttl > maxVPNDNSCacheTTL {
+				ttl = maxVPNDNSCacheTTL
+			}
+			ts := time.Now()
+			r.setVPNDNSCacheLocked(cacheKey, vpnDNSCacheEntry{
+				ips:            append([]netip.Addr(nil), ips...),
+				expiresAt:      ts.Add(ttl),
+				staleUntil:     ts.Add(ttl + vpnDNSCacheStale),
+				dnsFingerprint: fp,
+			}, ts)
+			fl.ips = append([]netip.Addr(nil), ips...)
+			fl.ttl = minTTL
+		} else {
+			fl.err = err
+		}
+		close(fl.done)
+		r.vpnDNSMu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	case <-fl.done:
+		if fl.err == nil && len(fl.ips) > 0 {
+			return append([]netip.Addr(nil), fl.ips...), fl.ttl, nil
+		}
 		if len(staleFallback) > 0 {
 			return staleFallback, 1, nil
 		}
-		return nil, 0, err
+		return nil, 0, fl.err
 	}
-	return ips, minTTL, nil
 }
 
 // setVPNDNSCacheLocked inserts ent into r.vpnDNSCache while enforcing maxVPNDNSCacheEntries.
@@ -3896,11 +3958,16 @@ func forwardVPNWireQueryUDP(ctx context.Context, vpnIfIdx uint32, serverIP netip
 		return nil, werr
 	}
 	buf := make([]byte, 4096)
-	n, rerr := conn.Read(buf)
-	if rerr != nil {
-		return nil, rerr
+	for attempt := 0; attempt < 8; attempt++ {
+		n, rerr := conn.Read(buf)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if n >= 2 && len(q) >= 2 && buf[0] == q[0] && buf[1] == q[1] {
+			return append([]byte(nil), buf[:n]...), nil
+		}
 	}
-	return append([]byte(nil), buf[:n]...), nil
+	return nil, errors.New("dns txid mismatch")
 }
 
 func forwardVPNWireQueryTCP(ctx context.Context, vpnIfIdx uint32, serverIP netip.Addr, q []byte) ([]byte, error) {
@@ -4124,11 +4191,16 @@ func queryVPNResolverUDP(ctx context.Context, vpnIfIdx uint32, serverIP netip.Ad
 		return nil, 0, werr
 	}
 	buf := make([]byte, 2048)
-	n, rerr := conn.Read(buf)
-	if rerr != nil {
-		return nil, 0, rerr
+	for attempt := 0; attempt < 8; attempt++ {
+		n, rerr := conn.Read(buf)
+		if rerr != nil {
+			return nil, 0, rerr
+		}
+		if n >= 2 && len(q) >= 2 && buf[0] == q[0] && buf[1] == q[1] {
+			return extractValidARecordsWithTTL(buf[:n])
+		}
 	}
-	return extractValidARecordsWithTTL(buf[:n])
+	return nil, 0, errors.New("dns txid mismatch")
 }
 
 func queryVPNResolverTCP(ctx context.Context, vpnIfIdx uint32, serverIP netip.Addr, q []byte) ([]netip.Addr, uint32, error) {

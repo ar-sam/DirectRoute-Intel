@@ -191,6 +191,10 @@ type StartCaptureParams struct {
 	TempApexDirect bool   `json:"temp_apex_direct"`
 }
 
+type CaptureSessionParams struct {
+	SessionID string `json:"session_id,omitempty"`
+}
+
 type PauseKillSwitchParams struct {
 	DurationSeconds int `json:"durationSeconds"`
 }
