@@ -570,3 +570,68 @@ func BenchmarkUpdate2048(b *testing.B) {
 	}
 }
 
+func TestEvaluateExplicitMatchesTempApexDirectAndRejections(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	rules := []Rule{
+		{ID: "b1", Target: "blocked.ir", Action: ActionBlock, Kind: KindExact, Enabled: true},
+	}
+	eng, err := NewEngine(rules, true)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	eng.SetNowFunc(func() time.Time { return now })
+	eng.SetTempApexGate(true, false)
+
+	// DoH hostnames and control chars rejected.
+	if err := eng.SetTempApexDirect("dns.google", now.Add(60*time.Second)); err == nil {
+		t.Fatal("expected DoH hostname rejected in SetTempApexDirect")
+	}
+	if err := eng.SetTempApexDirect("example.ir\n", now.Add(60*time.Second)); err == nil {
+		t.Fatal("expected control char rejected in SetTempApexDirect")
+	}
+
+	// Active tempApexDirect matches Evaluate AND EvaluateExplicit consistently.
+	if err := eng.SetTempApexDirect("apex.ir", now.Add(60*time.Second)); err != nil {
+		t.Fatalf("SetTempApexDirect: %v", err)
+	}
+	if got := eng.Evaluate("apex.ir", netip.Addr{}); got != ActionDirect {
+		t.Fatalf("Evaluate(apex.ir) = %s, want direct", got)
+	}
+	if got, ok := eng.EvaluateExplicit("apex.ir", netip.Addr{}); !ok || got != ActionDirect {
+		t.Fatalf("EvaluateExplicit(apex.ir) = (%s, %v), want (direct, true)", got, ok)
+	}
+
+	// Block beats tempApexDirect in both Evaluate and EvaluateExplicit.
+	if err := eng.SetTempApexDirect("blocked.ir", now.Add(60*time.Second)); err != nil {
+		t.Fatalf("SetTempApexDirect blocked: %v", err)
+	}
+	if got, ok := eng.EvaluateExplicit("blocked.ir", netip.Addr{}); !ok || got != ActionBlock {
+		t.Fatalf("EvaluateExplicit(blocked.ir) = (%s, %v), want (block, true)", got, ok)
+	}
+}
+
+func TestIPv4MappedIPv6CIDRUnmapped(t *testing.T) {
+	norm, err := ValidateAndNormalizeRule(Rule{
+		ID: "c1", Target: "::ffff:203.0.113.0/120", Action: ActionDirect, Kind: KindCIDR, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("ValidateAndNormalizeRule: %v", err)
+	}
+	if norm.Target != "203.0.113.0/24" {
+		t.Fatalf("expected unmapped CIDR 203.0.113.0/24, got %q", norm.Target)
+	}
+
+	eng, err := NewEngine([]Rule{
+		{ID: "c1", Target: "::ffff:203.0.113.0/120", Action: ActionDirect, Kind: KindCIDR, Enabled: true},
+	}, true)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if got := eng.Evaluate("", netip.MustParseAddr("203.0.113.42")); got != ActionDirect {
+		t.Fatalf("expected IPv4 203.0.113.42 to match unmapped CIDR -> direct, got %s", got)
+	}
+	if got := eng.Evaluate("", netip.MustParseAddr("::ffff:203.0.113.42")); got != ActionDirect {
+		t.Fatalf("expected IPv4-mapped 203.0.113.42 to match unmapped CIDR -> direct, got %s", got)
+	}
+}
+

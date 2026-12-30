@@ -57,6 +57,27 @@ type CaptureHandler interface {
 	StopCapture(ctx context.Context) capture.PollResult
 }
 
+// CaptureSessionHandler is optionally implemented alongside CaptureHandler to
+// enforce session_id matching on poll_capture / stop_capture so stale clients
+// cannot poll-refresh or terminate a newer capture session.
+type CaptureSessionHandler interface {
+	PollCaptureSession(ctx context.Context, sessionID string) (capture.PollResult, error)
+	StopCaptureSession(ctx context.Context, sessionID string) (capture.PollResult, error)
+}
+
+func sanitizeLogField(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 type slidingRateLimiter struct {
 	mu     sync.Mutex
 	max    int
@@ -708,7 +729,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 		defer s.probeInFlight.Store(false)
 
 		if s.logs != nil {
-			s.logs.Info("audit", "probe_direct_same_host_css host=%s count=%d", p.Host, len(p.URLs))
+			s.logs.Info("audit", "probe_direct_same_host_css host=%s count=%d", sanitizeLogField(p.Host), len(p.URLs))
 		}
 		probeCtx, probeCancel := context.WithTimeout(ctx, egress.ProbeTotalTimeout+time.Second)
 		defer probeCancel()
@@ -742,7 +763,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 			return errResp(req.ID, "rate_limited", "capture rate limit exceeded (max 4/min)")
 		}
 		if s.logs != nil {
-			s.logs.Info("audit", "start_capture host=%s duration=%d baseline=%d tempApex=%v", p.TargetHost, p.DurationSec, p.BaselineSec, p.TempApexDirect)
+			s.logs.Info("audit", "start_capture host=%s duration=%d baseline=%d tempApex=%v", sanitizeLogField(p.TargetHost), p.DurationSec, p.BaselineSec, p.TempApexDirect)
 		}
 		res, err := ch.StartCapture(ctx, capture.StartConfig{
 			TargetHost:     p.TargetHost,
@@ -759,19 +780,57 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 		return Response{ID: req.ID, OK: true, Result: res}
 
 	case "poll_capture":
+		var p CaptureSessionParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return errResp(req.ID, "invalid_params", err.Error())
+			}
+		}
 		ch, ok := s.handler.(CaptureHandler)
 		if !ok {
 			return errResp(req.ID, "unsupported", "poll_capture is not supported")
 		}
+		if p.SessionID != "" {
+			if csh, ok := s.handler.(CaptureSessionHandler); ok {
+				res, err := csh.PollCaptureSession(ctx, p.SessionID)
+				if err != nil {
+					if errors.Is(err, capture.ErrSessionMismatch) {
+						return errResp(req.ID, "session_mismatch", err.Error())
+					}
+					return errResp(req.ID, "capture_failed", err.Error())
+				}
+				return Response{ID: req.ID, OK: true, Result: res}
+			}
+			return errResp(req.ID, "session_mismatch", "session_id validation not supported by handler")
+		}
 		return Response{ID: req.ID, OK: true, Result: ch.PollCapture(ctx)}
 
 	case "stop_capture":
+		var p CaptureSessionParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return errResp(req.ID, "invalid_params", err.Error())
+			}
+		}
 		ch, ok := s.handler.(CaptureHandler)
 		if !ok {
 			return errResp(req.ID, "unsupported", "stop_capture is not supported")
 		}
 		if s.logs != nil {
 			s.logs.Info("audit", "stop_capture requested")
+		}
+		if p.SessionID != "" {
+			if csh, ok := s.handler.(CaptureSessionHandler); ok {
+				res, err := csh.StopCaptureSession(ctx, p.SessionID)
+				if err != nil {
+					if errors.Is(err, capture.ErrSessionMismatch) {
+						return errResp(req.ID, "session_mismatch", err.Error())
+					}
+					return errResp(req.ID, "capture_failed", err.Error())
+				}
+				return Response{ID: req.ID, OK: true, Result: res}
+			}
+			return errResp(req.ID, "session_mismatch", "session_id validation not supported by handler")
 		}
 		return Response{ID: req.ID, OK: true, Result: ch.StopCapture(ctx)}
 

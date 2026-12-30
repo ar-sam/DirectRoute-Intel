@@ -101,6 +101,40 @@ func IsProtectedLocalIP(addr netip.Addr) bool {
 	return false
 }
 
+var knownDoHHostnames = []string{
+	"dns.google",
+	"dns.quad9.net",
+	"cloudflare-dns.com",
+	"chrome.cloudflare-dns.com",
+	"mozilla.cloudflare-dns.com",
+	"doh.opendns.com",
+	"dns.adguard-dns.com",
+}
+
+// IsKnownDoHHostname returns true if host matches a known public DoH endpoint hostname
+// (exact or subdomain).
+func IsKnownDoHHostname(host string) bool {
+	h := normalizeHost(host)
+	if h == "" {
+		return false
+	}
+	for _, dom := range knownDoHHostnames {
+		if h == dom || strings.HasSuffix(h, "."+dom) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeHost(raw string) string {
 	s := strings.TrimSpace(strings.ToLower(raw))
 	s = strings.TrimSuffix(s, ".")
@@ -180,6 +214,9 @@ func ValidateAndNormalizeRule(r Rule) (Rule, error) {
 		pfx, err := netip.ParsePrefix(target)
 		if err != nil {
 			return Rule{}, fmt.Errorf("invalid cidr target %q: %w", r.Target, err)
+		}
+		if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
+			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
 		}
 		r.Target = pfx.Masked().String()
 	case KindWildcard:
@@ -293,12 +330,18 @@ func (e *Engine) SetNowFunc(fn func() time.Time) {
 // VPN is up, strict kill-switch is inactive, and expiresAt is in the future.
 // Update() never clears or persists this overlay.
 func (e *Engine) SetTempApexDirect(domain string, expiresAt time.Time) error {
+	if hasControlChar(domain) {
+		return fmt.Errorf("invalid temp apex domain %q: control characters", domain)
+	}
 	h := normalizeHost(domain)
 	if !isValidHostname(h) {
 		return fmt.Errorf("invalid temp apex domain %q", domain)
 	}
 	if IsProtectedLocalHost(h) {
 		return fmt.Errorf("temp apex domain %q is a protected local host", domain)
+	}
+	if IsKnownDoHHostname(h) {
+		return fmt.Errorf("temp apex domain %q is a known DoH host", domain)
 	}
 	if !expiresAt.After(e.now()) {
 		return fmt.Errorf("temp apex expiry must be in the future")
@@ -486,6 +529,9 @@ func (e *Engine) Update(rules []Rule, strictUnlisted bool) error {
 }
 
 func addPrefixToSnapshot(s *snapshot, pfx netip.Prefix, action Action) {
+	if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
+		pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked()
+	}
 	bits := pfx.Bits()
 	if pfx.Addr().Is4() {
 		if action == ActionBlock {
@@ -688,8 +734,8 @@ func (e *Engine) Evaluate(host string, ip netip.Addr) Action {
 }
 
 // EvaluateExplicit determines if a destination host and/or IP matches an explicit
-// policy rule (block, exact, domain/wildcard, or ip/cidr), ignoring protected local
-// hosts/IPs, ephemeral overlays, and the default/unlisted fallback.
+// policy rule (block, active tempApexDirect, exact, domain/wildcard, or ip/cidr),
+// ignoring protected local hosts/IPs and the default/unlisted fallback.
 func (e *Engine) EvaluateExplicit(host string, ip netip.Addr) (Action, bool) {
 	h := normalizeHost(host)
 	if ip.IsValid() {
@@ -711,6 +757,13 @@ func (e *Engine) EvaluateExplicit(host string, ip netip.Addr) (Action, bool) {
 	}
 	if ip.IsValid() && matchBlockIP(s, ip) {
 		return ActionBlock, true
+	}
+
+	// Ephemeral RAM-only tempApexDirect overlay (aligned with Evaluate: strictly after Tier 1 & Tier 2)
+	if h != "" {
+		if dom, _, active := e.TempApexDirect(); active && h == dom {
+			return ActionDirect, true
+		}
 	}
 
 	// Tier 3: Exact host match (no www rewriting)

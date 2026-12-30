@@ -40,9 +40,10 @@ const (
 )
 
 var (
-	ErrSessionActive = errors.New("a capture session is already active")
-	ErrNoSession     = errors.New("no active capture session")
-	ErrInvalidHost   = errors.New("invalid target host")
+	ErrSessionActive   = errors.New("a capture session is already active")
+	ErrNoSession       = errors.New("no active capture session")
+	ErrInvalidHost     = errors.New("invalid target host")
+	ErrSessionMismatch = errors.New("session_id does not match active capture session")
 )
 
 // FlowEvent is a non-blocking observation reported by router/DNS hooks.
@@ -221,10 +222,53 @@ func randomSessionID() string {
 	return "cap-" + hex.EncodeToString(b[:])
 }
 
+func hasControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isStrictHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	allDigits := true
+	for _, l := range labels {
+		if len(l) == 0 || len(l) > 63 {
+			return false
+		}
+		if l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(l); i++ {
+			c := l[i]
+			isLower := c >= 'a' && c <= 'z'
+			isDigit := c >= '0' && c <= '9'
+			if !isLower && !isDigit && c != '-' {
+				return false
+			}
+			if !isDigit {
+				allDigits = false
+			}
+		}
+	}
+	return !allDigits
+}
+
 // Start begins a new capture session if none is currently active.
 func (m *Manager) Start(cfg StartConfig) (StartResult, error) {
+	if hasControlChar(cfg.TargetHost) {
+		return StartResult{}, fmt.Errorf("%w: control characters", ErrInvalidHost)
+	}
 	host := normalizeDomain(cfg.TargetHost)
-	if host == "" || !strings.Contains(host, ".") || strings.ContainsAny(host, " \t\r\n/") {
+	if !isStrictHostname(host) {
 		return StartResult{}, fmt.Errorf("%w: %q", ErrInvalidHost, cfg.TargetHost)
 	}
 
@@ -331,7 +375,15 @@ func (m *Manager) watchdogLoop(stopCh, doneCh chan struct{}) {
 		case <-stopCh:
 			return
 		case <-ticker.C:
-			m.Tick()
+			if m.tick() {
+				m.mu.Lock()
+				if m.stopWatch == stopCh {
+					m.stopWatch = nil
+					m.watchDone = nil
+				}
+				m.mu.Unlock()
+				return
+			}
 		}
 	}
 }
@@ -339,13 +391,17 @@ func (m *Manager) watchdogLoop(stopCh, doneCh chan struct{}) {
 // Tick evaluates watchdog conditions (phase transitions, poll silence, hard TTL,
 // sleep jump, VPN disconnect, strictKillSwitch). Exported for deterministic tests.
 func (m *Manager) Tick() {
+	_ = m.tick()
+}
+
+func (m *Manager) tick() bool {
 	var clearOverlay bool
 
 	m.mu.Lock()
 	ss := m.sess
 	if ss == nil || ss.phase == PhaseStopped {
 		m.mu.Unlock()
-		return
+		return true
 	}
 
 	nowW := m.nowWall()
@@ -362,26 +418,30 @@ func (m *Manager) Tick() {
 		if clearOverlay && m.tempApex != nil {
 			m.tempApex.ClearTempApexDirect()
 		}
-		return
+		return true
 	}
 
 	if m.stateFn != nil {
 		vpnUp, killSwitch := m.stateFn()
-		if !vpnUp {
-			clearOverlay = m.stopLocked(ss, "vpn_disconnected")
-			m.mu.Unlock()
-			if clearOverlay && m.tempApex != nil {
-				m.tempApex.ClearTempApexDirect()
+		// Only abort on vpn_disconnected / strict_kill_switch when tempApexDirect is active;
+		// purely passive capture continues when VPN is healthy even if strictKillSwitch pref is true.
+		if ss.tempApexActive {
+			if !vpnUp {
+				clearOverlay = m.stopLocked(ss, "vpn_disconnected")
+				m.mu.Unlock()
+				if clearOverlay && m.tempApex != nil {
+					m.tempApex.ClearTempApexDirect()
+				}
+				return true
 			}
-			return
-		}
-		if killSwitch {
-			clearOverlay = m.stopLocked(ss, "strict_kill_switch")
-			m.mu.Unlock()
-			if clearOverlay && m.tempApex != nil {
-				m.tempApex.ClearTempApexDirect()
+			if killSwitch {
+				clearOverlay = m.stopLocked(ss, "strict_kill_switch")
+				m.mu.Unlock()
+				if clearOverlay && m.tempApex != nil {
+					m.tempApex.ClearTempApexDirect()
+				}
+				return true
 			}
-			return
 		}
 	}
 
@@ -391,7 +451,7 @@ func (m *Manager) Tick() {
 		if clearOverlay && m.tempApex != nil {
 			m.tempApex.ClearTempApexDirect()
 		}
-		return
+		return true
 	}
 
 	elapsed := nowM.Sub(ss.startedMono)
@@ -401,13 +461,14 @@ func (m *Manager) Tick() {
 		if clearOverlay && m.tempApex != nil {
 			m.tempApex.ClearTempApexDirect()
 		}
-		return
+		return true
 	}
 
 	if ss.phase == PhaseBaseline && elapsed >= ss.baselineDur {
 		ss.phase = PhaseCapturing
 	}
 	m.mu.Unlock()
+	return false
 }
 
 func (m *Manager) stopLocked(ss *sessionState, reason string) (cleared bool) {
@@ -424,6 +485,13 @@ func (m *Manager) stopLocked(ss *sessionState, reason string) (cleared bool) {
 
 // Stop terminates the active session immediately and reverts tempApexDirect.
 func (m *Manager) Stop(reason string) PollResult {
+	res, _ := m.StopSession("", reason)
+	return res
+}
+
+// StopSession terminates the active session only if sessionID is empty or matches
+// the active session ID. Returns ErrSessionMismatch without modifying state otherwise.
+func (m *Manager) StopSession(sessionID, reason string) (PollResult, error) {
 	if reason == "" {
 		reason = "stopped_by_user"
 	}
@@ -432,7 +500,14 @@ func (m *Manager) Stop(reason string) PollResult {
 	ss := m.sess
 	if ss == nil {
 		m.mu.Unlock()
-		return PollResult{Phase: PhaseIdle, Observations: []Observation{}}
+		if sessionID != "" {
+			return PollResult{Phase: PhaseIdle, Observations: []Observation{}}, ErrSessionMismatch
+		}
+		return PollResult{Phase: PhaseIdle, Observations: []Observation{}}, nil
+	}
+	if sessionID != "" && ss.id != sessionID {
+		m.mu.Unlock()
+		return PollResult{Phase: PhaseStopped, TempApexRevertReason: "session_mismatch", Observations: []Observation{}}, ErrSessionMismatch
 	}
 	clearOverlay := m.stopLocked(ss, reason)
 	sw := m.stopWatch
@@ -451,7 +526,7 @@ func (m *Manager) Stop(reason string) PollResult {
 	if wd != nil {
 		<-wd
 	}
-	return res
+	return res, nil
 }
 
 // Close stops any active session and shuts down the watchdog.
@@ -464,12 +539,27 @@ func (m *Manager) Close() {
 
 // Poll refreshes the heartbeat timestamp and returns the current aggregated observations.
 func (m *Manager) Poll() PollResult {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	res, _ := m.PollSession("")
+	return res
+}
 
+// PollSession refreshes the heartbeat timestamp only if sessionID is empty or matches
+// the active session ID. Returns ErrSessionMismatch without modifying state otherwise.
+func (m *Manager) PollSession(sessionID string) (PollResult, error) {
+	var clearOverlay bool
+
+	m.mu.Lock()
 	ss := m.sess
 	if ss == nil {
-		return PollResult{Phase: PhaseIdle, Observations: []Observation{}}
+		m.mu.Unlock()
+		if sessionID != "" {
+			return PollResult{Phase: PhaseIdle, Observations: []Observation{}}, ErrSessionMismatch
+		}
+		return PollResult{Phase: PhaseIdle, Observations: []Observation{}}, nil
+	}
+	if sessionID != "" && ss.id != sessionID {
+		m.mu.Unlock()
+		return PollResult{Phase: PhaseStopped, TempApexRevertReason: "session_mismatch", Observations: []Observation{}}, ErrSessionMismatch
 	}
 	nowM := m.nowMono()
 	if ss.phase == PhaseBaseline || ss.phase == PhaseCapturing {
@@ -479,12 +569,16 @@ func (m *Manager) Poll() PollResult {
 			ss.phase = PhaseCapturing
 		}
 		if elapsed >= HardTTL || elapsed >= ss.baselineDur+ss.captureDur {
-			if m.stopLocked(ss, "ttl_expired") && m.tempApex != nil {
-				m.tempApex.ClearTempApexDirect()
-			}
+			clearOverlay = m.stopLocked(ss, "ttl_expired")
 		}
 	}
-	return m.buildPollLocked(ss)
+	res := m.buildPollLocked(ss)
+	m.mu.Unlock()
+
+	if clearOverlay && m.tempApex != nil {
+		m.tempApex.ClearTempApexDirect()
+	}
+	return res, nil
 }
 
 func (m *Manager) buildPollLocked(ss *sessionState) PollResult {

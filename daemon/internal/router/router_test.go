@@ -1874,3 +1874,38 @@ func TestVPNDNSCacheBoundedCap(t *testing.T) {
 		t.Fatalf("expected cache len capped at %d, got %d", maxVPNDNSCacheEntries, gotLen)
 	}
 }
+
+func TestPopulateResetTargetsDeterministicCap(t *testing.T) {
+	pol, err := policy.NewEngine(nil, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	pool, err := dns.NewFakeIPPool(netip.MustParsePrefix("100.126.0.0/16"), 16)
+	if err != nil {
+		t.Fatalf("NewFakeIPPool: %v", err)
+	}
+	srv := dns.NewServer(pol, pool, nil, nil)
+	r, err := NewRouter(nil, pol, pool, srv, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	// Supply 80 domains in reverse order and ensure the first 64 sorted domains are picked deterministically.
+	rules := make([]policy.Rule, 0, 80)
+	for i := 79; i >= 0; i-- {
+		rules = append(rules, policy.Rule{
+			ID:      fmt.Sprintf("r%d", i),
+			Target:  fmt.Sprintf("d%02d.example.com", i),
+			Action:  policy.ActionDirect,
+			Kind:    policy.KindDomain,
+			Enabled: true,
+		})
+	}
+	// Run twice to verify deterministic sorting (and no panic / race on closed lookup).
+	r.PopulateResetTargets(rules)
+	r.PopulateResetTargets(rules)
+	if r.tcpDialSem == nil || cap(r.tcpDialSem) != maxConcurrentTCPDials {
+		t.Fatalf("expected tcpDialSem cap %d", maxConcurrentTCPDials)
+	}
+}

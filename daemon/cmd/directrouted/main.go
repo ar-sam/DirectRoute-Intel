@@ -27,6 +27,7 @@ import (
 	"co.directroute/daemon/internal/netcontrol"
 	"co.directroute/daemon/internal/policy"
 	"co.directroute/daemon/internal/router"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 const (
@@ -130,7 +131,13 @@ func (a directDialAdapter) DialTCPDirect(ctx context.Context, dst netip.AddrPort
 	idx := a.app.phyIfIdx
 	eg := a.app.egressCli
 	a.app.mu.Unlock()
-	if eg == nil || idx == 0 {
+	if eg == nil {
+		return nil, fmt.Errorf("physical egress unavailable")
+	}
+	if idx == 0 {
+		idx = a.app.discoverStandbyPhyIfIndex()
+	}
+	if idx == 0 {
 		return nil, fmt.Errorf("physical egress unavailable")
 	}
 	return eg.DialTCP(ctx, idx, dst, timeout)
@@ -141,10 +148,115 @@ func (a directDialAdapter) DialUDPDirect(ctx context.Context, dst netip.AddrPort
 	idx := a.app.phyIfIdx
 	eg := a.app.egressCli
 	a.app.mu.Unlock()
-	if eg == nil || idx == 0 {
+	if eg == nil {
+		return nil, fmt.Errorf("physical egress unavailable")
+	}
+	if idx == 0 {
+		idx = a.app.discoverStandbyPhyIfIndex()
+	}
+	if idx == 0 {
 		return nil, fmt.Errorf("physical egress unavailable")
 	}
 	return eg.DialUDP(ctx, idx, dst)
+}
+
+func (a *DaemonApp) discoverStandbyPhyIfIndex() uint32 {
+	if a.sm != nil {
+		_, _, snap, _, _, _, _, _ := a.sm.Snapshot()
+		if snap.PhysicalIfIndex > 0 {
+			return snap.PhysicalIfIndex
+		}
+	}
+	return netcontrol.Discover("", false, false).PhysicalIfIndex
+}
+
+func (a *DaemonApp) resolveStandbyDirectA(ctx context.Context, host string) ([]netip.Addr, error) {
+	dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if dom == "" {
+		return nil, errors.New("empty host")
+	}
+
+	var phyDNS []netip.Addr
+	if a.sm != nil {
+		_, _, snap, _, _, _, _, _ := a.sm.Snapshot()
+		phyDNS = snap.PhysicalDNS
+	}
+	if len(phyDNS) == 0 {
+		phyDNS = netcontrol.Discover("", false, false).PhysicalDNS
+	}
+
+	a.mu.Lock()
+	doh := a.dohRes
+	if doh == nil {
+		doh = dns.NewPhysicalDoHResolver(directDialAdapter{app: a}, phyDNS)
+		if a.customDoHURL != "" || a.customDoTHost != "" || a.customDoHBootstrapIP != "" {
+			if cerr := doh.SetCustomEncryptedUpstreams(a.customDoHURL, a.customDoTHost, a.customDoHBootstrapIP); cerr != nil {
+				a.logs.Warn("dns", "custom encrypted upstream config rejected: %v", cerr)
+			}
+		}
+		doh.SetPolicy(a.policy)
+		a.dohRes = doh
+	} else if len(phyDNS) > 0 {
+		doh.SetPhysicalDNS(phyDNS)
+	}
+	a.mu.Unlock()
+
+	name, err := dnsmessage.NewName(dom + ".")
+	if err != nil {
+		return nil, err
+	}
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x4242, RecursionDesired: true})
+	if err := b.StartQuestions(); err != nil {
+		return nil, err
+	}
+	if err := b.Question(dnsmessage.Question{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}); err != nil {
+		return nil, err
+	}
+	q, err := b.Finish()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := doh.ResolveDirect(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	domestic := dns.IsDomesticDomain(dom)
+	if a.policy != nil {
+		switch a.policy.LookupDNSMode(dom) {
+		case policy.DNSModeLocalDHCP:
+			domestic = true
+		case policy.DNSModeEncrypted:
+			domestic = false
+		}
+	}
+	var ips []netip.Addr
+	if domestic {
+		ips, _, err = dns.ExtractValidDomesticARecords(resp, dom)
+	} else {
+		ips, _, err = dns.ExtractValidARecords(resp, dom)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, errors.New("no A record found")
+	}
+	return ips, nil
+}
+
+// tempApexGateState separates the user's strictKillSwitch preference from an actively
+// engaged kill-switch (VPN down / transitioning / degraded). When VPN is healthy,
+// strictKillSwitch preference alone does NOT suppress tempApexDirect or passive capture.
+func (a *DaemonApp) tempApexGateState(enabled, transitioning bool, snap netcontrol.Snapshot) (vpnUp bool, killSwitchEngaged bool) {
+	proxyPort := 0
+	if snap.ActiveVPN.ProxyPort != nil {
+		proxyPort = *snap.ActiveVPN.ProxyPort
+	}
+	vpnUp = enabled && !transitioning && (snap.VPNIfIndex > 0 || proxyPort > 0)
+	degraded := a.sm != nil && a.sm.VPNDegraded()
+	ksPref := a.sm != nil && a.sm.StrictKillSwitch()
+	killSwitchEngaged = ksPref && (!vpnUp || transitioning || degraded)
+	return vpnUp, killSwitchEngaged
 }
 
 func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) {
@@ -190,7 +302,7 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 			dnsSrv := app.dnsSrv
 			app.mu.Unlock()
 			if dnsSrv == nil {
-				return nil, errors.New("direct DNS resolver unavailable")
+				return app.resolveStandbyDirectA(ctx, host)
 			}
 			return dnsSrv.ResolveDirectA(ctx, host)
 		},
@@ -203,14 +315,9 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 		app.mu.Lock()
 		transitioning := app.vpnTransitioning
 		app.mu.Unlock()
-		proxyPort := 0
-		if snap.ActiveVPN.ProxyPort != nil {
-			proxyPort = *snap.ActiveVPN.ProxyPort
-		}
-		vpnUp := enabled && !transitioning && (snap.VPNIfIndex > 0 || proxyPort > 0)
-		ks := app.sm.StrictKillSwitch()
-		app.policy.SetTempApexGate(vpnUp, ks)
-		return vpnUp, ks
+		vpnUp, ksEngaged := app.tempApexGateState(enabled, transitioning, snap)
+		app.policy.SetTempApexGate(vpnUp, ksEngaged)
+		return vpnUp, ksEngaged
 	})
 
 	routes.SetLogger(func(level, component, format string, args ...any) {
@@ -226,19 +333,19 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 
 	app.sm = netcontrol.NewStateMachine(routes, pf, logs, app.onArm, app.onDisarm)
 	app.sm.SetOnTransitionChange(func(transitioning bool, snap netcontrol.Snapshot) {
+		_, enabled, _, _, _, _, _, _ := app.sm.Snapshot()
+		vpnUp, ksEngaged := app.tempApexGateState(enabled, transitioning, snap)
+		app.policy.SetTempApexGate(vpnUp, ksEngaged)
+
+		var (
+			rtr          *router.Router
+			target       router.RouteTarget
+			updateTarget bool
+		)
 		app.mu.Lock()
 		app.vpnTransitioning = transitioning
-		if transitioning {
-			app.policy.SetTempApexGate(false, app.sm.StrictKillSwitch())
-		} else {
-			proxyPort := 0
-			if snap.ActiveVPN.ProxyPort != nil {
-				proxyPort = *snap.ActiveVPN.ProxyPort
-			}
-			app.policy.SetTempApexGate(snap.VPNIfIndex > 0 || proxyPort > 0, app.sm.StrictKillSwitch())
-		}
 		dnsSrv := app.dnsSrv
-		rtr := app.rtr
+		rtr = app.rtr
 		if dnsSrv != nil {
 			dnsSrv.SetRestrictedState(transitioning)
 		}
@@ -251,14 +358,20 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 				snap.VPNIP = netip.Addr{}
 				snap.ActiveVPN.ProxyPort = nil
 			}
-			t := app.buildRouteTargetLocked(snap, app.blockDoH)
-			t.VPNTransitioning = transitioning
+			target = app.buildRouteTargetLocked(snap, app.blockDoH)
+			target.VPNTransitioning = transitioning
 			if transitioning {
-				t.DeadVPNIP = deadVPNIP
+				target.DeadVPNIP = deadVPNIP
 			}
-			rtr.UpdateTarget(t)
+			updateTarget = true
 		}
 		app.mu.Unlock()
+
+		// Invoke UpdateTarget outside a.mu so any pfctl SyncBypassAnchorIfInstalled call
+		// never runs while holding the daemon mutex.
+		if updateTarget && rtr != nil {
+			rtr.UpdateTarget(target)
+		}
 	})
 	app.sm.SetOnFailClosedEntry(func() {
 		app.refreshAutonomousVPNBypass()
@@ -422,32 +535,40 @@ func computeEffectiveUTUNMTU(phyIFName, vpnIFName string) int {
 	return best
 }
 
+// classifyVPNRealIP checks whether an ActionVPN Real-IP answer is safe to return.
+// When rejected, directRuleRejected is true iff the sole reason was matching an explicit
+// ActionDirect IP/CIDR rule (e.g. a shared CDN), allowing clean Fake-IP fallback.
+func classifyVPNRealIP(ip netip.Addr, fakePrefix netip.Prefix, pol *policy.Engine) (ok bool, directRuleRejected bool) {
+	if !ip.IsValid() {
+		return false, false
+	}
+	ip = ip.Unmap()
+	if !ip.Is4() {
+		return false, false
+	}
+	if fakePrefix.IsValid() && fakePrefix.Contains(ip) {
+		return false, false
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return false, false
+	}
+	if policy.IsProtectedLocalIP(ip) {
+		return false, false
+	}
+	if pol != nil {
+		if act, explicit := pol.EvaluateExplicit("", ip); explicit && act == policy.ActionDirect {
+			return false, true
+		}
+	}
+	return true, false
+}
+
 // isValidVPNRealIP guards ActionVPN Real-IP answers against Fake-IP collisions,
 // DNS-rebinding/loopback/link-local addresses, protected RFC1918 LANs, and
 // explicit ActionDirect IP/CIDR rules so an ActionVPN lookup never leaks out en0.
 func isValidVPNRealIP(ip netip.Addr, fakePrefix netip.Prefix, pol *policy.Engine) bool {
-	if !ip.IsValid() {
-		return false
-	}
-	ip = ip.Unmap()
-	if !ip.Is4() {
-		return false
-	}
-	if fakePrefix.IsValid() && fakePrefix.Contains(ip) {
-		return false
-	}
-	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
-		return false
-	}
-	if policy.IsProtectedLocalIP(ip) {
-		return false
-	}
-	if pol != nil {
-		if act, explicit := pol.EvaluateExplicit("", ip); explicit && act == policy.ActionDirect {
-			return false
-		}
-	}
-	return true
+	ok, _ := classifyVPNRealIP(ip, fakePrefix, pol)
+	return ok
 }
 
 func (a *DaemonApp) wireDNSCallbacksLocked(dnsSrv *dns.Server) {
@@ -499,14 +620,24 @@ func (a *DaemonApp) wireDNSCallbacksLocked(dnsSrv *dns.Server) {
 			return nil, 0, err
 		}
 		filtered := make([]netip.Addr, 0, len(ips))
+		var sawDirectRuleReject bool
+		var sawOtherReject bool
 		for _, ip := range ips {
-			if isValidVPNRealIP(ip, fakePrefix, a.policy) {
+			valid, directReject := classifyVPNRealIP(ip, fakePrefix, a.policy)
+			if valid {
 				ip = ip.Unmap()
 				filtered = append(filtered, ip)
 				rtr.RecordVPNRealIPDomain(ip, qname)
+			} else if directReject {
+				sawDirectRuleReject = true
+			} else {
+				sawOtherReject = true
 			}
 		}
 		if len(filtered) == 0 {
+			if sawDirectRuleReject && !sawOtherReject {
+				return nil, 0, dns.ErrUseFakeIPFallback
+			}
 			return nil, 0, errors.New("vpn real-ip answer rejected by safety filter")
 		}
 		return filtered, ttl, nil
@@ -1083,6 +1214,18 @@ func (a *DaemonApp) Enable(ctx context.Context, rules []policy.Rule, blockDoH, s
 		}
 		a.mu.Unlock()
 	}
+	if strictUnlisted && len(rules) > 0 {
+		hasVPNRule := false
+		for _, r := range rules {
+			if r.Enabled && r.Action == policy.ActionVPN {
+				hasVPNRule = true
+				break
+			}
+		}
+		if !hasVPNRule {
+			a.logs.Warn("policy", "[WARN] strictUnlisted enabled with %d rules and zero ActionVPN rules — unlisted domains will be blocked (allowlist-only blackout)", len(rules))
+		}
+	}
 	st, _, _, _, _, _, _, _ := a.sm.Snapshot()
 	a.logs.Info("ipc", "enable: rules=%d blockDoH=%v strictUnlisted=%v strictKillSwitch=%v state=%s epoch=%d", len(rules), blockDoH, strictUnlisted, a.sm.StrictKillSwitch(), st, a.sm.PolicyEpoch())
 	a.sm.Enable(ctx)
@@ -1117,17 +1260,25 @@ func (a *DaemonApp) ApplyRules(ctx context.Context, rules []policy.Rule, blockDo
 	a.blockDoH = blockDoH
 	a.lastRules = append([]policy.Rule(nil), rules...)
 	nextApps, appSeq, syncApps := a.takePendingExcludedAppsLocked()
-	var bumpDNSIP string
+	var (
+		bumpDNSIP    string
+		target       router.RouteTarget
+		updateTarget bool
+	)
 	rtr := a.rtr
 	if rtr != nil {
 		_, enabled, snap, _, _, _, _, _ := a.sm.Snapshot()
-		rtr.UpdateTarget(a.buildRouteTargetLocked(snap, blockDoH))
+		target = a.buildRouteTargetLocked(snap, blockDoH)
+		updateTarget = true
 		if enabled && a.fakeCfg.GatewayIP.IsValid() {
 			bumpDNSIP = a.fakeCfg.GatewayIP.String()
 			a.ephemeralDNSIP = bumpDNSIP
 		}
 	}
 	a.mu.Unlock()
+	if updateTarget && rtr != nil {
+		rtr.UpdateTarget(target)
+	}
 	if syncApps {
 		a.syncExcludedApps(nextApps)
 		a.mu.Lock()
@@ -1223,12 +1374,8 @@ func (a *DaemonApp) StartCapture(_ context.Context, cfg capture.StartConfig) (ca
 	a.mu.Lock()
 	transitioning := a.vpnTransitioning
 	a.mu.Unlock()
-	proxyPort := 0
-	if snap.ActiveVPN.ProxyPort != nil {
-		proxyPort = *snap.ActiveVPN.ProxyPort
-	}
-	vpnUp := enabled && !transitioning && (snap.VPNIfIndex > 0 || proxyPort > 0)
-	a.policy.SetTempApexGate(vpnUp, a.sm.StrictKillSwitch())
+	vpnUp, ksEngaged := a.tempApexGateState(enabled, transitioning, snap)
+	a.policy.SetTempApexGate(vpnUp, ksEngaged)
 	return a.captureMgr.Start(cfg)
 }
 
@@ -1239,11 +1386,25 @@ func (a *DaemonApp) PollCapture(_ context.Context) capture.PollResult {
 	return a.captureMgr.Poll()
 }
 
+func (a *DaemonApp) PollCaptureSession(_ context.Context, sessionID string) (capture.PollResult, error) {
+	if a.captureMgr == nil {
+		return capture.PollResult{Phase: capture.PhaseIdle, Observations: []capture.Observation{}}, nil
+	}
+	return a.captureMgr.PollSession(sessionID)
+}
+
 func (a *DaemonApp) StopCapture(_ context.Context) capture.PollResult {
 	if a.captureMgr == nil {
 		return capture.PollResult{Phase: capture.PhaseIdle, Observations: []capture.Observation{}}
 	}
 	return a.captureMgr.Stop("stopped_by_user")
+}
+
+func (a *DaemonApp) StopCaptureSession(_ context.Context, sessionID string) (capture.PollResult, error) {
+	if a.captureMgr == nil {
+		return capture.PollResult{Phase: capture.PhaseIdle, Observations: []capture.Observation{}}, nil
+	}
+	return a.captureMgr.StopSession(sessionID, "stopped_by_user")
 }
 
 func (a *DaemonApp) Close(ctx context.Context) {

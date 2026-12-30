@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"co.directroute/daemon/internal/logbuf"
 	"co.directroute/daemon/internal/policy"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -1276,5 +1279,159 @@ func TestActionVPNRealIPMode(t *testing.T) {
 	}
 	if realIPCalls.Load() != realBefore || fwdCalls.Load() != fwdBefore {
 		t.Fatalf("direct.ir must not invoke vpnRealIPFn or forwardFn for A/HTTPS")
+	}
+}
+
+type callbackDialer struct {
+	udpFn func(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
+}
+
+func (d *callbackDialer) DialTCPDirect(_ context.Context, _ netip.AddrPort, _ time.Duration) (net.Conn, error) {
+	return nil, errors.New("tcp unused")
+}
+
+func (d *callbackDialer) DialUDPDirect(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+	return d.udpFn(ctx, dst)
+}
+
+func TestSingleflightLeaderCancelDoesNotAbortFollower(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	realIP := netip.MustParseAddr("185.143.234.120")
+
+	dialer := &callbackDialer{
+		udpFn: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
+			c, s := net.Pipe()
+			go func() {
+				defer s.Close()
+				buf := make([]byte, 512)
+				n, err := s.Read(buf)
+				if err != nil {
+					return
+				}
+				select {
+				case <-started:
+				default:
+					close(started)
+				}
+				<-release
+				_, _ = s.Write(makeAResp(t, buf[:n], realIP, 60))
+			}()
+			return c, nil
+		},
+	}
+	res := NewPhysicalDoHResolver(dialer, []netip.Addr{netip.MustParseAddr("192.0.2.53")})
+	res.totalBudget = 2 * time.Second
+
+	q := makeQuery(t, "leader-cancel.ir", dnsmessage.TypeA)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := res.ResolveDirectWithMode(ctx1, q, policy.DNSModeLocalDHCP)
+		errCh1 <- err
+	}()
+
+	<-started
+	q2 := makeQuery(t, "leader-cancel.ir", dnsmessage.TypeA)
+	q2[0] ^= 0xff // distinct TXID for follower
+	resCh2 := make(chan []byte, 1)
+	errCh2 := make(chan error, 1)
+	go func() {
+		r, err := res.ResolveDirectWithMode(context.Background(), q2, policy.DNSModeLocalDHCP)
+		if err != nil {
+			errCh2 <- err
+			return
+		}
+		resCh2 <- r
+	}()
+
+	// Wait briefly for follower to attach to inflight call, then cancel leader.
+	time.Sleep(30 * time.Millisecond)
+	cancel1()
+	if err := <-errCh1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected leader context.Canceled, got %v", err)
+	}
+
+	close(release)
+	select {
+	case resp := <-resCh2:
+		ips, _, err := ExtractValidDomesticARecords(resp, "leader-cancel.ir")
+		if err != nil || len(ips) != 1 || ips[0] != realIP {
+			t.Fatalf("unexpected follower answer: ips=%v err=%v", ips, err)
+		}
+	case err := <-errCh2:
+		t.Fatalf("follower must NOT fail when leader cancels, got %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for follower response")
+	}
+}
+
+func TestACacheBoundedAt2048AndActionBlockWarn(t *testing.T) {
+	res := NewPhysicalDoHResolver(nil, nil)
+	base := time.Unix(1_700_000_000, 0)
+	cur := base
+	res.nowFn = func() time.Time { return cur }
+
+	ip := []netip.Addr{netip.MustParseAddr("1.2.3.4")}
+	for i := 0; i < maxACacheEntries+50; i++ {
+		res.cacheRealA(fmt.Sprintf("h%d.example.com", i), ip, 60, false)
+		cur = cur.Add(time.Millisecond)
+	}
+	res.mu.RLock()
+	n := len(res.aCache)
+	res.mu.RUnlock()
+	if n != maxACacheEntries {
+		t.Fatalf("expected aCache capped at %d, got %d", maxACacheEntries, n)
+	}
+
+	// Verify TypeSVCB (64) stripping in StripHTTPSSvcParamsFromWireResponse and HandleQuery.
+	svcbRdata := buildTestHTTPSRData(true, true, true, true)
+	eng, err := policy.NewEngine([]policy.Rule{
+		{ID: "v1", Target: "svc.example", Action: policy.ActionVPN, Kind: policy.KindDomain, Enabled: true},
+	}, true)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	logs := logbuf.New(50)
+	srv := NewServer(eng, nil, nil, logs)
+	srv.SetVPNDNSMode(VPNDNSModeRealIP)
+	srv.SetForwardFunc(func(_ context.Context, _ policy.Action, _ string, q []byte) ([]byte, error) {
+		var p dnsmessage.Parser
+		hdr, _ := p.Start(q)
+		qs, _ := p.AllQuestions()
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: hdr.ID, Response: true})
+		_ = b.StartQuestions()
+		_ = b.Question(qs[0])
+		_ = b.StartAnswers()
+		_ = b.UnknownResource(
+			dnsmessage.ResourceHeader{Name: qs[0].Name, Type: TypeSVCB, Class: dnsmessage.ClassINET, TTL: 60},
+			dnsmessage.UnknownResource{Type: TypeSVCB, Data: svcbRdata},
+		)
+		return b.Finish()
+	})
+
+	respSVCB, err := srv.HandleQuery(context.Background(), makeQuery(t, "svc.example", TypeSVCB))
+	if err != nil {
+		t.Fatalf("HandleQuery SVCB: %v", err)
+	}
+	var p dnsmessage.Parser
+	_, _ = p.Start(respSVCB)
+	_, _ = p.AllQuestions()
+	ans, _ := p.AllAnswers()
+	if len(ans) != 1 || ans[0].Header.Type != TypeSVCB {
+		t.Fatalf("expected 1 sanitized SVCB answer, got %+v", ans)
+	}
+	raw := ans[0].Body.(*dnsmessage.UnknownResource).Data
+	if _, stillHas := StripHTTPSSvcParams(raw, true, true, true); stillHas {
+		t.Fatal("expected ipv4hint/ipv6hint/ech stripped from SVCB answer")
+	}
+
+	// Verify rate-limited [WARN] log on ActionBlock drops (strictUnlisted=true).
+	for i := 0; i < 5; i++ {
+		_, _ = srv.HandleQuery(context.Background(), makeQuery(t, fmt.Sprintf("unlisted-%d.example", i), dnsmessage.TypeA))
+	}
+	entries := logs.Tail(10)
+	if len(entries) != 1 || entries[0].Level != "WARN" || !strings.Contains(entries[0].Message, "blocked DNS query") {
+		t.Fatalf("expected exactly 1 rate-limited WARN log for 5 blocked queries, got %+v", entries)
 	}
 }

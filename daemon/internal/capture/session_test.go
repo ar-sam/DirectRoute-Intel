@@ -246,3 +246,132 @@ func TestOverflowAt5000FlowsPerSecond(t *testing.T) {
 		t.Fatalf("DroppedOverflowCount = %d, want %d", p.DroppedOverflowCount, wantDropped)
 	}
 }
+
+func TestPassiveCaptureSurvivesStrictKillSwitchAndDisconnect(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Unix(1_700_000_000, 0)
+	var vpnUp, kill atomic.Bool
+	vpnUp.Store(true)
+	kill.Store(true)
+
+	mgr := NewManager(nil, func() (bool, bool) { return vpnUp.Load(), kill.Load() })
+	mgr.SetClocks(
+		func() time.Time { mu.Lock(); defer mu.Unlock(); return now },
+		func() time.Time { mu.Lock(); defer mu.Unlock(); return now },
+	)
+	defer mgr.Close()
+
+	// Purely passive capture (TempApexDirect=false) must NOT abort when killSwitch=true or vpnUp=false.
+	res, err := mgr.Start(StartConfig{
+		TargetHost:     "passive.ir",
+		BaselineSec:    5,
+		DurationSec:    60,
+		TempApexDirect: false,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if res.TempApexActive {
+		t.Fatalf("expected TempApexActive=false")
+	}
+
+	mu.Lock()
+	now = now.Add(3 * time.Second)
+	mu.Unlock()
+	mgr.Tick()
+	vpnUp.Store(false)
+	mu.Lock()
+	now = now.Add(3 * time.Second)
+	mu.Unlock()
+	mgr.Tick()
+
+	p := mgr.Poll()
+	if p.Phase != PhaseCapturing {
+		t.Fatalf("expected passive capture to remain in capturing phase, got %s (reason=%q)", p.Phase, p.TempApexRevertReason)
+	}
+}
+
+func TestCaptureSessionIDMismatchAndHostValidation(t *testing.T) {
+	mgr := NewManager(nil, func() (bool, bool) { return true, false })
+	defer mgr.Close()
+
+	badHosts := []string{
+		"",
+		"example.com\n",
+		"example.com\x00",
+		"singlelabel",
+		"-bad.com",
+		"bad-.com",
+		"127.0.0.1",
+		"bad host.com",
+		"bad/host.com",
+	}
+	for _, h := range badHosts {
+		if _, err := mgr.Start(StartConfig{TargetHost: h}); err == nil {
+			t.Fatalf("expected Start to reject invalid host %q", h)
+		}
+	}
+
+	startRes, err := mgr.Start(StartConfig{TargetHost: "valid-site.ir", BaselineSec: 5, DurationSec: 30})
+	if err != nil {
+		t.Fatalf("Start valid-site.ir: %v", err)
+	}
+
+	if _, err := mgr.PollSession("cap-wrong"); err != ErrSessionMismatch {
+		t.Fatalf("expected ErrSessionMismatch on PollSession, got %v", err)
+	}
+	if _, err := mgr.StopSession("cap-wrong", "stale"); err != ErrSessionMismatch {
+		t.Fatalf("expected ErrSessionMismatch on StopSession, got %v", err)
+	}
+	if !mgr.IsActive() {
+		t.Fatal("mismatched StopSession must NOT stop active session")
+	}
+
+	res, err := mgr.PollSession(startRes.SessionID)
+	if err != nil || res.SessionID != startRes.SessionID {
+		t.Fatalf("matching PollSession failed: res=%+v err=%v", res, err)
+	}
+	if _, err := mgr.StopSession(startRes.SessionID, "done"); err != nil {
+		t.Fatalf("matching StopSession failed: %v", err)
+	}
+	if mgr.IsActive() {
+		t.Fatal("expected session inactive after matching StopSession")
+	}
+}
+
+func TestWatchdogLoopExitsWhenTickStopsSession(t *testing.T) {
+	var mu sync.Mutex
+	wall := time.Unix(1_700_000_000, 0)
+	mono := time.Unix(1_700_000_000, 0)
+	apex := &fakeTempApex{}
+	mgr := NewManager(apex, func() (bool, bool) { return true, false })
+	mgr.SetClocks(
+		func() time.Time { mu.Lock(); defer mu.Unlock(); return wall },
+		func() time.Time { mu.Lock(); defer mu.Unlock(); return mono },
+	)
+	defer mgr.Close()
+
+	if _, err := mgr.Start(StartConfig{TargetHost: "watch.ir", BaselineSec: 5, DurationSec: 60, TempApexDirect: true}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	mgr.mu.Lock()
+	wd := mgr.watchDone
+	mgr.mu.Unlock()
+	if wd == nil {
+		t.Fatal("expected watchDone channel")
+	}
+
+	// Trigger sleep jump so the next watchdog tick stops the session and exits.
+	mu.Lock()
+	wall = wall.Add(15 * time.Second)
+	mu.Unlock()
+
+	select {
+	case <-wd:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watchdogLoop did not exit after Tick() transitioned session to PhaseStopped")
+	}
+	if dom, clears := apex.snapshot(); dom != "" || clears == 0 {
+		t.Fatalf("expected tempApex cleared, got dom=%q clears=%d", dom, clears)
+	}
+}
