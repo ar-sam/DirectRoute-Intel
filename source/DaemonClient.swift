@@ -333,12 +333,211 @@ struct DaemonUninstallResult: Codable, Sendable {
   }
 }
 
+// MARK: - Stage 1 Direct Probe & Stage 2 Live Capture Contracts
+
+struct DirectProbeResult: Codable, Equatable, Sendable {
+  let finalURL: String
+  let resolvedIP: String
+  let statusCode: Int
+  let contentType: String
+  let wafSuspected: Bool
+  let html: String
+  let htmlTruncated: Bool
+
+  private enum CodingKeys: String, CodingKey {
+    case finalURL = "final_url"
+    case resolvedIP = "resolved_ip"
+    case statusCode = "status_code"
+    case contentType = "content_type"
+    case wafSuspected = "waf_suspected"
+    case html
+    case htmlTruncated = "html_truncated"
+  }
+
+  init(
+    finalURL: String,
+    resolvedIP: String,
+    statusCode: Int,
+    contentType: String,
+    wafSuspected: Bool,
+    html: String,
+    htmlTruncated: Bool
+  ) {
+    self.finalURL = finalURL
+    self.resolvedIP = resolvedIP
+    self.statusCode = statusCode
+    self.contentType = contentType
+    self.wafSuspected = wafSuspected
+    self.html = html
+    self.htmlTruncated = htmlTruncated
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.finalURL = (try? c.decode(String.self, forKey: .finalURL)) ?? ""
+    self.resolvedIP = (try? c.decode(String.self, forKey: .resolvedIP)) ?? ""
+    self.statusCode = (try? c.decode(Int.self, forKey: .statusCode)) ?? 0
+    self.contentType = (try? c.decode(String.self, forKey: .contentType)) ?? ""
+    self.wafSuspected = (try? c.decode(Bool.self, forKey: .wafSuspected)) ?? false
+    self.html = (try? c.decode(String.self, forKey: .html)) ?? ""
+    self.htmlTruncated = (try? c.decode(Bool.self, forKey: .htmlTruncated)) ?? false
+  }
+}
+
+struct DirectCSSStylesheet: Codable, Equatable, Sendable {
+  let url: String
+  let content: String
+  let truncated: Bool
+
+  init(url: String, content: String, truncated: Bool) {
+    self.url = url
+    self.content = content
+    self.truncated = truncated
+  }
+}
+
+struct DirectCSSProbeResult: Codable, Equatable, Sendable {
+  let stylesheets: [DirectCSSStylesheet]
+
+  init(stylesheets: [DirectCSSStylesheet] = []) {
+    self.stylesheets = stylesheets
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.stylesheets = (try? c.decode([DirectCSSStylesheet].self, forKey: .stylesheets)) ?? []
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case stylesheets
+  }
+}
+
+struct CaptureObservation: Codable, Equatable, Sendable {
+  let domain: String
+  let count: Int
+  let sources: [String]
+  let lastAction: String?
+  let failureCount: Int
+  let lastFailureKind: String?
+  let hasECH: Bool
+  let dohSuspected: Bool
+
+  private enum CodingKeys: String, CodingKey {
+    case domain, count, sources
+    case lastAction = "last_action"
+    case failureCount = "failure_count"
+    case lastFailureKind = "last_failure_kind"
+    case hasECH = "has_ech"
+    case dohSuspected = "doh_suspected"
+  }
+
+  init(
+    domain: String,
+    count: Int = 1,
+    sources: [String] = [],
+    lastAction: String? = nil,
+    failureCount: Int = 0,
+    lastFailureKind: String? = nil,
+    hasECH: Bool = false,
+    dohSuspected: Bool = false
+  ) {
+    self.domain = domain
+    self.count = count
+    self.sources = sources
+    self.lastAction = lastAction
+    self.failureCount = failureCount
+    self.lastFailureKind = lastFailureKind
+    self.hasECH = hasECH
+    self.dohSuspected = dohSuspected
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.domain = (try? c.decode(String.self, forKey: .domain)) ?? ""
+    self.count = (try? c.decodeIfPresent(Int.self, forKey: .count)) ?? 0
+    self.sources = (try? c.decodeIfPresent([String].self, forKey: .sources)) ?? []
+    self.lastAction = try? c.decodeIfPresent(String.self, forKey: .lastAction)
+    self.failureCount = (try? c.decodeIfPresent(Int.self, forKey: .failureCount)) ?? 0
+    self.lastFailureKind = try? c.decodeIfPresent(String.self, forKey: .lastFailureKind)
+    self.hasECH = (try? c.decodeIfPresent(Bool.self, forKey: .hasECH)) ?? false
+    self.dohSuspected = (try? c.decodeIfPresent(Bool.self, forKey: .dohSuspected)) ?? false
+  }
+}
+
+struct StartCaptureResult: Codable, Equatable, Sendable {
+  let sessionID: String
+  let phase: String
+  let expiresAtUnix: Int64
+  let tempApexActive: Bool
+  let tempApexDomain: String?
+
+  private enum CodingKeys: String, CodingKey {
+    case sessionID = "session_id"
+    case phase
+    case expiresAtUnix = "expires_at_unix"
+    case tempApexActive = "temp_apex_active"
+    case tempApexDomain = "temp_apex_domain"
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.sessionID = (try? c.decode(String.self, forKey: .sessionID)) ?? ""
+    self.phase = (try? c.decode(String.self, forKey: .phase)) ?? "baseline"
+    self.expiresAtUnix = (try? c.decode(Int64.self, forKey: .expiresAtUnix)) ?? 0
+    self.tempApexActive = (try? c.decodeIfPresent(Bool.self, forKey: .tempApexActive)) ?? false
+    self.tempApexDomain = try? c.decodeIfPresent(String.self, forKey: .tempApexDomain)
+  }
+}
+
+struct PollCaptureResult: Codable, Equatable, Sendable {
+  let sessionID: String
+  let phase: String
+  let baselineRemainingSec: Int
+  let captureRemainingSec: Int
+  let tempApexActive: Bool
+  let tempApexRevertReason: String?
+  let echWarning: Bool
+  let dohWarning: Bool
+  let droppedOverflowCount: Int
+  let observations: [CaptureObservation]
+
+  private enum CodingKeys: String, CodingKey {
+    case sessionID = "session_id"
+    case phase
+    case baselineRemainingSec = "baseline_remaining_sec"
+    case captureRemainingSec = "capture_remaining_sec"
+    case tempApexActive = "temp_apex_active"
+    case tempApexRevertReason = "temp_apex_revert_reason"
+    case echWarning = "ech_warning"
+    case dohWarning = "doh_warning"
+    case droppedOverflowCount = "dropped_overflow_count"
+    case observations
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.sessionID = (try? c.decode(String.self, forKey: .sessionID)) ?? ""
+    self.phase = (try? c.decode(String.self, forKey: .phase)) ?? "idle"
+    self.baselineRemainingSec = (try? c.decodeIfPresent(Int.self, forKey: .baselineRemainingSec)) ?? 0
+    self.captureRemainingSec = (try? c.decodeIfPresent(Int.self, forKey: .captureRemainingSec)) ?? 0
+    self.tempApexActive = (try? c.decodeIfPresent(Bool.self, forKey: .tempApexActive)) ?? false
+    self.tempApexRevertReason = try? c.decodeIfPresent(String.self, forKey: .tempApexRevertReason)
+    self.echWarning = (try? c.decodeIfPresent(Bool.self, forKey: .echWarning)) ?? false
+    self.dohWarning = (try? c.decodeIfPresent(Bool.self, forKey: .dohWarning)) ?? false
+    self.droppedOverflowCount = (try? c.decodeIfPresent(Int.self, forKey: .droppedOverflowCount)) ?? 0
+    self.observations = (try? c.decodeIfPresent([CaptureObservation].self, forKey: .observations)) ?? []
+  }
+}
+
+typealias StopCaptureResult = PollCaptureResult
+
 // MARK: - RPC Wire Envelopes
 
 private struct EmptyParams: Encodable, Sendable {}
 
 private struct EnableParams: Encodable, Sendable {
-  let rules: [RuleDTO]
+  let rules: [WireRule]
   let blockDoH: Bool
   let strictUnlisted: Bool
   let strictKillSwitch: Bool?
@@ -351,7 +550,7 @@ private struct EnableParams: Encodable, Sendable {
 }
 
 private struct ApplyRulesParams: Encodable, Sendable {
-  let rules: [RuleDTO]
+  let rules: [WireRule]
   let blockDoH: Bool
   let strictKillSwitch: Bool?
   let customProxyPort: Int?
@@ -360,6 +559,37 @@ private struct ApplyRulesParams: Encodable, Sendable {
   let customDoHBootstrapIP: String?
   let vpnBypassDomains: [String]?
   let excludedApps: [ExcludedAppDTO]?
+}
+
+private struct ProbeDirectURLParams: Encodable, Sendable {
+  let url: String
+}
+
+private struct ProbeDirectSameHostCSSParams: Encodable, Sendable {
+  let host: String
+  let urls: [String]
+}
+
+private struct StartCaptureParams: Encodable, Sendable {
+  let targetHost: String
+  let durationSec: Int
+  let baselineSec: Int
+  let tempApexDirect: Bool
+
+  private enum CodingKeys: String, CodingKey {
+    case targetHost = "target_host"
+    case durationSec = "duration_sec"
+    case baselineSec = "baseline_sec"
+    case tempApexDirect = "temp_apex_direct"
+  }
+}
+
+private struct CaptureSessionParams: Encodable, Sendable {
+  let sessionID: String
+
+  private enum CodingKeys: String, CodingKey {
+    case sessionID = "session_id"
+  }
 }
 
 private struct AppLifecycleHintParams: Encodable, Sendable {
@@ -641,20 +871,23 @@ final class DaemonClient: Sendable {
     excludedApps: [ExcludedAppDTO]? = nil
   ) async throws -> DaemonStatus {
     let cleanedBypass = (vpnBypassDomains?.isEmpty == false) ? vpnBypassDomains : nil
+    let compiled = RuleCompiler.compile(rules)
+    let params = EnableParams(
+      rules: compiled.wireRules,
+      blockDoH: blockDoH,
+      strictUnlisted: strictUnlisted,
+      strictKillSwitch: strictKillSwitch,
+      customProxyPort: customProxyPort,
+      customDoHURL: customDoHURL,
+      customDoTHost: customDoTHost,
+      customDoHBootstrapIP: customDoHBootstrapIP,
+      vpnBypassDomains: cleanedBypass,
+      excludedApps: excludedApps
+    )
+    try preflightFrameSize(params)
     return try await call(
       method: "enable",
-      params: EnableParams(
-        rules: rules,
-        blockDoH: blockDoH,
-        strictUnlisted: strictUnlisted,
-        strictKillSwitch: strictKillSwitch,
-        customProxyPort: customProxyPort,
-        customDoHURL: customDoHURL,
-        customDoTHost: customDoTHost,
-        customDoHBootstrapIP: customDoHBootstrapIP,
-        vpnBypassDomains: cleanedBypass,
-        excludedApps: excludedApps
-      ),
+      params: params,
       timeoutSeconds: 8)
   }
 
@@ -706,20 +939,79 @@ final class DaemonClient: Sendable {
     excludedApps: [ExcludedAppDTO]? = nil
   ) async throws -> DaemonStatus {
     let cleanedBypass = (vpnBypassDomains?.isEmpty == false) ? vpnBypassDomains : nil
+    let compiled = RuleCompiler.compile(rules)
+    let params = ApplyRulesParams(
+      rules: compiled.wireRules,
+      blockDoH: blockDoH,
+      strictKillSwitch: strictKillSwitch,
+      customProxyPort: customProxyPort,
+      customDoHURL: customDoHURL,
+      customDoTHost: customDoTHost,
+      customDoHBootstrapIP: customDoHBootstrapIP,
+      vpnBypassDomains: cleanedBypass,
+      excludedApps: excludedApps
+    )
+    try preflightFrameSize(params)
     return try await call(
       method: "apply_rules",
-      params: ApplyRulesParams(
-        rules: rules,
-        blockDoH: blockDoH,
-        strictKillSwitch: strictKillSwitch,
-        customProxyPort: customProxyPort,
-        customDoHURL: customDoHURL,
-        customDoTHost: customDoTHost,
-        customDoHBootstrapIP: customDoHBootstrapIP,
-        vpnBypassDomains: cleanedBypass,
-        excludedApps: excludedApps
-      ),
+      params: params,
       timeoutSeconds: 6)
+  }
+
+  func probeDirectURL(url: String) async throws -> DirectProbeResult {
+    try await call(
+      method: "probe_direct_url",
+      params: ProbeDirectURLParams(url: url),
+      timeoutSeconds: 15)
+  }
+
+  func probeDirectSameHostCSS(host: String, urls: [String]) async throws -> DirectCSSProbeResult {
+    try await call(
+      method: "probe_direct_same_host_css",
+      params: ProbeDirectSameHostCSSParams(host: host, urls: Array(urls.prefix(5))),
+      timeoutSeconds: 15)
+  }
+
+  func startCapture(
+    targetHost: String,
+    durationSec: Int = 60,
+    baselineSec: Int = 6,
+    tempApexDirect: Bool = false
+  ) async throws -> StartCaptureResult {
+    let clampedDuration = max(15, min(durationSec, 120))
+    let clampedBaseline = max(5, min(baselineSec, 8))
+    return try await call(
+      method: "start_capture",
+      params: StartCaptureParams(
+        targetHost: targetHost,
+        durationSec: clampedDuration,
+        baselineSec: clampedBaseline,
+        tempApexDirect: tempApexDirect
+      ),
+      timeoutSeconds: 8)
+  }
+
+  func pollCapture(sessionID: String) async throws -> PollCaptureResult {
+    try await call(
+      method: "poll_capture",
+      params: CaptureSessionParams(sessionID: sessionID),
+      timeoutSeconds: 5)
+  }
+
+  func stopCapture(sessionID: String) async throws -> StopCaptureResult {
+    try await call(
+      method: "stop_capture",
+      params: CaptureSessionParams(sessionID: sessionID),
+      timeoutSeconds: 5)
+  }
+
+  private func preflightFrameSize<P: Encodable>(_ params: P) throws {
+    let req = RPCRequest(id: "preflight", method: "apply_rules", params: params)
+    let encoded = try JSONEncoder().encode(req)
+    // Reserve 1 byte for trailing newline delimiter.
+    guard encoded.count + 1 <= Self.maxFrameBytes else {
+      throw DaemonError.frameTooLarge
+    }
   }
 
   /// Sends a fire-and-forget app launch/terminate hint so the daemon updates PID tracking

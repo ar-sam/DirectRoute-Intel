@@ -1,7 +1,82 @@
 import Darwin
 import Foundation
 
+// MARK: - App Constants
+
+enum AppConstants {
+  static let maxRules = 2048
+  static let currentSchemaVersion = 6
+  static let maxTargetBytes = 253
+}
+
 // MARK: - Rule & IPC DTOs
+
+enum RuleOrigin: String, Codable, CaseIterable, Sendable {
+  case manual
+  case discoveredAuto
+  case imported
+
+  init(from decoder: Decoder) throws {
+    let raw = try decoder.singleValueContainer().decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch raw {
+    case "discoveredauto", "discovered_auto", "auto":
+      self = .discoveredAuto
+    case "imported", "import":
+      self = .imported
+    default:
+      self = .manual
+    }
+  }
+}
+
+struct DependencyMetadata: Codable, Equatable, Sendable {
+  var discoveredVia: String?
+  var riskTier: String?
+  var lastScannedAt: Date?
+
+  init(discoveredVia: String? = nil, riskTier: String? = nil, lastScannedAt: Date? = nil) {
+    self.discoveredVia = discoveredVia
+    self.riskTier = riskTier
+    self.lastScannedAt = lastScannedAt
+  }
+}
+
+/// Stripped wire representation sent to the Go daemon in `enable` and `apply_rules`.
+/// Preserves `dnsMode` (omitted when `.auto`) and omits all v6 graph/UI metadata.
+struct WireRule: Codable, Equatable, Sendable {
+  var target: String
+  var kind: RuleKind
+  var action: RuleAction
+  var dnsMode: DNSMode?
+
+  init(target: String, kind: RuleKind, action: RuleAction, dnsMode: DNSMode = .auto) {
+    self.target = target
+    self.kind = kind
+    self.action = action
+    self.dnsMode = (dnsMode == .auto) ? nil : dnsMode
+  }
+
+  init(from rule: RuleDTO) {
+    self.target = rule.target
+    self.kind = rule.kind
+    self.action = rule.action
+    self.dnsMode = (rule.dnsMode == .auto) ? nil : rule.dnsMode
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case target, kind, action, dnsMode
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(target, forKey: .target)
+    try c.encode(kind, forKey: .kind)
+    try c.encode(action, forKey: .action)
+    if let dnsMode, dnsMode != .auto {
+      try c.encode(dnsMode, forKey: .dnsMode)
+    }
+  }
+}
 
 enum RuleAction: String, Codable, CaseIterable, Sendable {
   case direct
@@ -76,6 +151,13 @@ struct RuleDTO: Codable, Identifiable, Equatable, Sendable {
   var enabled: Bool
   var group: String
   var dnsMode: DNSMode
+  // v6 dependency-discovery fields (additive, backwards-compatible defaults)
+  var origin: RuleOrigin
+  var independentlyPinned: Bool
+  var parentRuleIDs: [UUID]
+  var sourceURL: String?
+  var dismissedDependencies: [String]
+  var dependencyMetadata: DependencyMetadata?
 
   init(
     id: String = UUID().uuidString,
@@ -84,7 +166,13 @@ struct RuleDTO: Codable, Identifiable, Equatable, Sendable {
     kind: RuleKind? = nil,
     enabled: Bool = true,
     group: String = "General",
-    dnsMode: DNSMode = .auto
+    dnsMode: DNSMode = .auto,
+    origin: RuleOrigin = .manual,
+    independentlyPinned: Bool = true,
+    parentRuleIDs: [UUID] = [],
+    sourceURL: String? = nil,
+    dismissedDependencies: [String] = [],
+    dependencyMetadata: DependencyMetadata? = nil
   ) {
     self.id = id
     self.target = target
@@ -93,10 +181,18 @@ struct RuleDTO: Codable, Identifiable, Equatable, Sendable {
     self.enabled = enabled
     self.group = group
     self.dnsMode = dnsMode
+    self.origin = origin
+    self.independentlyPinned = independentlyPinned
+    self.parentRuleIDs = parentRuleIDs
+    self.sourceURL = sourceURL
+    self.dismissedDependencies = dismissedDependencies
+    self.dependencyMetadata = dependencyMetadata
   }
 
   private enum CodingKeys: String, CodingKey {
     case id, target, action, kind, enabled, group, dnsMode
+    case origin, independentlyPinned, parentRuleIDs, sourceURL
+    case dismissedDependencies, dependencyMetadata
   }
 
   init(from decoder: Decoder) throws {
@@ -119,6 +215,29 @@ struct RuleDTO: Codable, Identifiable, Equatable, Sendable {
     self.group = decodedGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       ? "General" : decodedGroup
     self.dnsMode = (try? c.decodeIfPresent(DNSMode.self, forKey: .dnsMode)) ?? .auto
+    self.origin = (try? c.decodeIfPresent(RuleOrigin.self, forKey: .origin)) ?? .manual
+    self.independentlyPinned =
+      (try? c.decodeIfPresent(Bool.self, forKey: .independentlyPinned)) ?? true
+    if let uuids = try? c.decodeIfPresent([UUID].self, forKey: .parentRuleIDs) {
+      self.parentRuleIDs = uuids
+    } else if let strs = try? c.decodeIfPresent([String].self, forKey: .parentRuleIDs) {
+      self.parentRuleIDs = strs.compactMap { UUID(uuidString: $0) }
+    } else {
+      self.parentRuleIDs = []
+    }
+    self.sourceURL = try? c.decodeIfPresent(String.self, forKey: .sourceURL)
+    self.dismissedDependencies =
+      (try? c.decodeIfPresent([String].self, forKey: .dismissedDependencies)) ?? []
+    self.dependencyMetadata =
+      try? c.decodeIfPresent(DependencyMetadata.self, forKey: .dependencyMetadata)
+  }
+
+  /// Returns a copy with private metadata (`sourceURL`, `dismissedDependencies`) redacted.
+  func redactedForExport() -> RuleDTO {
+    var copy = self
+    copy.sourceURL = nil
+    copy.dismissedDependencies = []
+    return copy
   }
 }
 
@@ -135,6 +254,9 @@ enum RuleTargetNormalizer {
   }
 
   static func parse(_ input: String, preserveExact: Bool = false) -> NormalizedRuleTarget? {
+    if DomainNormalizer.containsBiDiControls(input) {
+      return nil
+    }
     var s = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if s.isEmpty || s.count > 2048 || s.rangeOfCharacter(from: .controlCharacters) != nil {
       return nil
@@ -253,24 +375,10 @@ enum RuleTargetNormalizer {
   }
 }
 
+/// Backward-compatible facade delegating to `DomainClassifier`.
 enum SharedCDNAdvisor {
-  private static let cdnTokens = [
-    "cdn", "cloudflare", "arvan", "fastly", "akamai", "cloudfront",
-    "workers.dev", "pages.dev", "edge", "static", "assets",
-  ]
-  private static let knownSharedCDNDomains = [
-    "digikala.com", "snapp.ir", "snappfood.ir", "divar.ir", "torob.com",
-    "aparat.com", "filimo.com", "namava.ir", "rtl-theme.com", "rtlcdn.com",
-    "zarinpal.com", "blubank.com", "tapsi.ir",
-  ]
-
   static func isSharedCDNCandidate(_ rule: RuleDTO) -> Bool {
-    guard rule.kind == .domain || rule.kind == .exact || rule.kind == .wildcard else {
-      return false
-    }
-    let bare = rule.target.hasPrefix("*.") ? String(rule.target.dropFirst(2)) : rule.target
-    if cdnTokens.contains(where: { bare.contains($0) }) { return true }
-    return knownSharedCDNDomains.contains(where: { bare == $0 || bare.hasSuffix("." + $0) })
+    DomainClassifier.isSharedCDNCandidate(rule)
   }
 }
 
@@ -389,9 +497,9 @@ struct ProfileModel: Codable, Identifiable, Equatable, Sendable {
 }
 
 struct AppSettings: Codable, Equatable, Sendable {
-  static let currentSchemaVersion = 5
+  static let currentSchemaVersion = AppConstants.currentSchemaVersion
 
-  var schemaVersion: Int = 5
+  var schemaVersion: Int = AppConstants.currentSchemaVersion
   var profiles: [ProfileModel] = [ProfileModel()]
   var selected: Int = 0
   var persian: Bool = true
@@ -460,6 +568,9 @@ struct AppSettings: Codable, Equatable, Sendable {
     }
     if self.schemaVersion < 5 {
       migrateToV5()
+    }
+    if self.schemaVersion < 6 {
+      migrateToV6()
     }
   }
 
@@ -534,6 +645,27 @@ struct AppSettings: Codable, Equatable, Sendable {
         cleaned.append(copy)
       }
       profiles[pIdx].excludedApps = cleaned
+    }
+  }
+
+  private mutating func migrateToV6() {
+    for pIdx in profiles.indices {
+      let validated = RuleGraphValidator.validate(profiles[pIdx].rules)
+      profiles[pIdx].rules = validated.rules.map { rule in
+        var r = rule
+        if let rawURL = r.sourceURL {
+          r.sourceURL = URLSanitizer.sanitize(rawURL)?.sanitized
+        }
+        if !r.dismissedDependencies.isEmpty {
+          var seen = Set<String>()
+          r.dismissedDependencies = r.dismissedDependencies.compactMap { raw in
+            let bare = DomainNormalizer.stripWildcard(raw)
+            guard !bare.isEmpty, seen.insert(bare).inserted else { return nil }
+            return bare
+          }
+        }
+        return r
+      }
     }
   }
 
