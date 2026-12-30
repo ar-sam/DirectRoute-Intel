@@ -66,6 +66,7 @@ const (
 	vpnRealIPDomainCap        = 1024
 	vpnRealIPDomainTTL        = 10 * time.Minute
 	vpnDNSQueryTimeout        = 2200 * time.Millisecond
+	maxResetTargetDomains     = 64
 )
 
 var happFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
@@ -121,6 +122,24 @@ type RouteTarget struct {
 	OnVPNBypassDrop       func(VPNBypassDropEvent)
 	OnVPNDataplaneError   func(error)
 	OnVPNDataplaneSuccess func()
+	OnFlowObserved        func(FlowObservation)
+}
+
+// FlowObservation is a non-blocking capture event emitted to Stage 2 live capture.
+type FlowObservation struct {
+	Domain       string
+	Source       string // "dns" | "tls_sni" | "quic_sni"
+	Action       string // "direct" | "vpn" | "block"
+	FailureKind  string
+	HasECH       bool
+	DoHSuspected bool
+}
+
+func (r *Router) emitFlowObservation(obs FlowObservation) {
+	t := r.getTarget()
+	if t.OnFlowObserved != nil {
+		t.OnFlowObserved(obs)
+	}
 }
 
 // VPNBypassDropEvent is emitted to the Watchdog when Hook B2 traps a verified
@@ -1622,6 +1641,9 @@ func (r *Router) PopulateResetTargets(rules []policy.Rule) {
 	domains := make([]string, 0, len(domainSet))
 	for d := range domainSet {
 		domains = append(domains, d)
+		if len(domains) >= maxResetTargetDomains {
+			break
+		}
 	}
 
 	r.wg.Add(1)
@@ -2540,7 +2562,15 @@ func (r *Router) relayTCPFlowWithOwnership(flowKey tcpFlowKey, clientConn net.Co
 	}
 
 	// DoH hostname blocker (443/853 ONLY) when BlockDoH is enabled
-	if t.BlockDoH && (dstPort == 443 || dstPort == 853) && dns.IsKnownDoHHostname(effectiveHost) {
+	dohSuspected := (dstPort == 443 || dstPort == 853) && dns.IsKnownDoHHostname(effectiveHost)
+	if t.BlockDoH && dohSuspected {
+		r.emitFlowObservation(FlowObservation{
+			Domain:       effectiveHost,
+			Source:       "tls_sni",
+			Action:       string(policy.ActionBlock),
+			HasECH:       hasECH,
+			DoHSuspected: true,
+		})
 		return
 	}
 
@@ -2552,6 +2582,16 @@ func (r *Router) relayTCPFlowWithOwnership(flowKey tcpFlowKey, clientConn net.Co
 	if hasECH && fakeDomain == "" && act == policy.ActionDirect && !isExcluded {
 		// Fail closed to VPN if ECH obscures outer SNI unless DNS already pinned it or app is excluded
 		act = policy.ActionVPN
+	}
+
+	if effectiveHost != "" || hasECH || dohSuspected {
+		r.emitFlowObservation(FlowObservation{
+			Domain:       effectiveHost,
+			Source:       "tls_sni",
+			Action:       string(act),
+			HasECH:       hasECH,
+			DoHSuspected: dohSuspected,
+		})
 	}
 
 	if act == policy.ActionBlock {
@@ -2566,6 +2606,15 @@ func (r *Router) relayTCPFlowWithOwnership(flowKey tcpFlowKey, clientConn net.Co
 
 	upConn, err := r.dialUpstreamTCPWithMode(flowCtx, t, act, isFakeIP, effectiveHost, dstIP, dstPort, matchedApp.DNSMode, isExcluded)
 	if err != nil {
+		if effectiveHost != "" {
+			r.emitFlowObservation(FlowObservation{
+				Domain:      effectiveHost,
+				Source:      "tls_sni",
+				Action:      string(act),
+				FailureKind: "tcp_dial_error",
+				HasECH:      hasECH,
+			})
+		}
 		r.abortTCPFlowEndpoint(flowKey)
 		return
 	}
@@ -2894,7 +2943,21 @@ func (r *Router) handleUDPv4(ipPkt []byte, ihl int) {
 			pending := ent.PendingPkts
 			ent.PendingPkts = nil
 			ent.mu.Unlock()
-			if !isVPNOwned && t.BlockDoH && (dstPort == 443 || dstPort == 853) && dns.IsKnownDoHHostname(host) {
+			dohSuspected := (dstPort == 443 || dstPort == 853) && dns.IsKnownDoHHostname(host)
+			if host != "" || info.HasECH || dohSuspected {
+				act := ent.Action
+				if !isVPNOwned && t.BlockDoH && dohSuspected {
+					act = policy.ActionBlock
+				}
+				r.emitFlowObservation(FlowObservation{
+					Domain:       host,
+					Source:       "quic_sni",
+					Action:       string(act),
+					HasECH:       info.HasECH,
+					DoHSuspected: dohSuspected,
+				})
+			}
+			if !isVPNOwned && t.BlockDoH && dohSuspected {
 				r.nat.Delete(key)
 				return
 			}
