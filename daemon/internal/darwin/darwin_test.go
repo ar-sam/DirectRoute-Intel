@@ -336,3 +336,30 @@ func TestV121ThreeTierVPNProcessClassifierAndCache(t *testing.T) {
 		t.Fatal("expected custom process to match after SetCustomVPNBinaryPaths")
 	}
 }
+
+func TestGetInterfaceTrafficBytes(t *testing.T) {
+	rx, tx, ok := GetInterfaceTrafficBytes("lo0")
+	if !ok {
+		t.Fatal("expected GetInterfaceTrafficBytes(\"lo0\") to return ok=true")
+	}
+	rxOnly, okRX := GetInterfaceRXBytes("lo0")
+	txOnly, okTX := GetInterfaceTXBytes("lo0")
+	if !okRX || !okTX {
+		t.Fatalf("expected RX/TX wrappers ok=true for lo0, got rx=%v tx=%v", okRX, okTX)
+	}
+	// Counters are monotonic uint64; verify valid return without assuming zero traffic delta.
+	_ = rx
+	_ = tx
+	_ = rxOnly
+	_ = txOnly
+
+	if _, _, ok := GetInterfaceTrafficBytes(""); ok {
+		t.Fatal("expected empty interface name to return ok=false")
+	}
+	if _, _, ok := GetInterfaceTrafficBytes("dr_no_such_if99"); ok {
+		t.Fatal("expected invalid interface name to return ok=false")
+	}
+	if _, ok := GetInterfaceTXBytes("dr_no_such_if99"); ok {
+		t.Fatal("expected invalid interface name on TX wrapper to return ok=false")
+	}
+}

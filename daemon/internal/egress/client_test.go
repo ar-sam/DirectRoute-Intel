@@ -2,11 +2,13 @@ package egress
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -213,5 +215,80 @@ func TestEgressConcurrentCancelNoFDLeak(t *testing.T) {
 	afterFDs := countOpenFDs(t)
 	if afterFDs > baseFDs+4 {
 		t.Fatalf("FD leak detected: baseline=%d after=%d (delta=%d)", baseFDs, afterFDs, afterFDs-baseFDs)
+	}
+}
+
+func TestResolveDirectCredentialFailClosed(t *testing.T) {
+	failCases := []struct {
+		name   string
+		lookup func(string) (*user.User, error)
+	}{
+		{
+			name: "lookup error",
+			lookup: func(string) (*user.User, error) {
+				return nil, errors.New("no such user")
+			},
+		},
+		{
+			name: "nil user",
+			lookup: func(string) (*user.User, error) {
+				return nil, nil
+			},
+		},
+		{
+			name: "invalid uid",
+			lookup: func(string) (*user.User, error) {
+				return &user.User{Uid: "abc", Gid: "200"}, nil
+			},
+		},
+		{
+			name: "invalid gid",
+			lookup: func(string) (*user.User, error) {
+				return &user.User{Uid: "200", Gid: "xyz"}, nil
+			},
+		},
+		{
+			name: "root uid rejected",
+			lookup: func(string) (*user.User, error) {
+				return &user.User{Uid: "0", Gid: "200"}, nil
+			},
+		},
+		{
+			name: "root gid rejected",
+			lookup: func(string) (*user.User, error) {
+				return &user.User{Uid: "200", Gid: "0"}, nil
+			},
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cred, err := resolveDirectCredential(tc.lookup, directUser)
+			if err == nil {
+				t.Fatalf("expected error for %s, got cred=%+v", tc.name, cred)
+			}
+			if !errors.Is(err, ErrDirectEgressUserMissing) {
+				t.Fatalf("expected ErrDirectEgressUserMissing for %s, got %v", tc.name, err)
+			}
+		})
+	}
+
+	cred, err := resolveDirectCredential(func(name string) (*user.User, error) {
+		if name != directUser {
+			t.Fatalf("unexpected username %q", name)
+		}
+		return &user.User{Uid: "505", Gid: "506"}, nil
+	}, directUser)
+	if err != nil {
+		t.Fatalf("expected valid credential, got error: %v", err)
+	}
+	if cred.Uid != 505 || cred.Gid != 506 {
+		t.Fatalf("unexpected uid/gid: %+v", cred)
+	}
+	if cred.NoSetGroups {
+		t.Fatal("expected NoSetGroups=false to drop supplementary groups")
+	}
+	if len(cred.Groups) != 1 || cred.Groups[0] != 506 {
+		t.Fatalf("expected Groups=[506], got %v", cred.Groups)
 	}
 }

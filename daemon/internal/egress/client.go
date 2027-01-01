@@ -36,6 +36,10 @@ const (
 	directUser = "_directroute_direct"
 )
 
+// ErrDirectEgressUserMissing is returned when running as root and the unprivileged
+// direct-egress user cannot be resolved or maps to a privileged UID/GID (0).
+var ErrDirectEgressUserMissing = errors.New("direct-egress unprivileged user missing or invalid")
+
 type responseMsg struct {
 	errNo     int32
 	localPort uint16
@@ -50,14 +54,45 @@ type helperProc struct {
 }
 
 type Client struct {
-	helperPath string
-	mu         sync.Mutex
-	proc       *helperProc
-	closed     bool
-	nextID     atomic.Uint64
+	helperPath   string
+	lookupUserFn func(string) (*user.User, error)
+	mu           sync.Mutex
+	proc         *helperProc
+	closed       bool
+	nextID       atomic.Uint64
 
 	pendingMu sync.Mutex
 	pending   map[uint64]chan responseMsg
+}
+
+func resolveDirectCredential(lookup func(string) (*user.User, error), username string) (*syscall.Credential, error) {
+	if lookup == nil {
+		lookup = user.Lookup
+	}
+	u, err := lookup(username)
+	if err != nil {
+		return nil, fmt.Errorf("%w: lookup %q: %v", ErrDirectEgressUserMissing, username, err)
+	}
+	if u == nil {
+		return nil, fmt.Errorf("%w: lookup %q returned nil user", ErrDirectEgressUserMissing, username)
+	}
+	uid, err := strconv.ParseUint(u.Uid, 10, 32)
+	if err != nil {
+		return nil, fmt.Errorf("%w: parse uid %q for %q: %v", ErrDirectEgressUserMissing, u.Uid, username, err)
+	}
+	gid, err := strconv.ParseUint(u.Gid, 10, 32)
+	if err != nil {
+		return nil, fmt.Errorf("%w: parse gid %q for %q: %v", ErrDirectEgressUserMissing, u.Gid, username, err)
+	}
+	if uid == 0 || gid == 0 {
+		return nil, fmt.Errorf("%w: %q resolved to privileged uid=%d gid=%d", ErrDirectEgressUserMissing, username, uid, gid)
+	}
+	return &syscall.Credential{
+		Uid:         uint32(uid),
+		Gid:         uint32(gid),
+		Groups:      []uint32{uint32(gid)},
+		NoSetGroups: false,
+	}, nil
 }
 
 func NewClient(helperPath string) (*Client, error) {
@@ -65,8 +100,9 @@ func NewClient(helperPath string) (*Client, error) {
 		return nil, errors.New("helperPath must not be empty")
 	}
 	c := &Client{
-		helperPath: helperPath,
-		pending:    make(map[uint64]chan responseMsg),
+		helperPath:   helperPath,
+		lookupUserFn: user.Lookup,
+		pending:      make(map[uint64]chan responseMsg),
 	}
 	if err := c.startLocked(); err != nil {
 		return nil, err
@@ -92,17 +128,14 @@ func (c *Client) startLocked() error {
 	cmd.ExtraFiles = []*os.File{childFile}
 
 	if os.Geteuid() == 0 {
-		if u, err := user.Lookup(directUser); err == nil {
-			uid, err1 := strconv.ParseUint(u.Uid, 10, 32)
-			gid, err2 := strconv.ParseUint(u.Gid, 10, 32)
-			if err1 == nil && err2 == nil {
-				cmd.SysProcAttr = &syscall.SysProcAttr{
-					Credential: &syscall.Credential{
-						Uid: uint32(uid),
-						Gid: uint32(gid),
-					},
-				}
-			}
+		cred, err := resolveDirectCredential(c.lookupUserFn, directUser)
+		if err != nil {
+			_ = childFile.Close()
+			_ = syscall.Close(parentFD)
+			return err
+		}
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: cred,
 		}
 	}
 

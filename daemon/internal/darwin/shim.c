@@ -10,7 +10,9 @@
 #include <ifaddrs.h>
 #include <libproc.h>
 #include <net/if.h>
+#include <net/if_dl.h>
 #include <net/if_utun.h>
+#include <net/route.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <pwd.h>
@@ -23,6 +25,7 @@
 #include <sys/proc_info.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/sys_domain.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -1734,32 +1737,97 @@ int32_t dr_dns_get_global_servers(char *out_buf, size_t out_len,
   return count;
 }
 
-int32_t dr_if_rx_bytes(const char *ifname, uint64_t *out_bytes) {
-  if (ifname == NULL || ifname[0] == '\0' || out_bytes == NULL) {
+int32_t dr_if_traffic_bytes(const char *ifname, uint64_t *out_rx,
+                            uint64_t *out_tx) {
+  if (ifname == NULL || ifname[0] == '\0') {
     return -1;
   }
-  *out_bytes = 0;
-  struct ifaddrs *ifap = NULL;
-  if (getifaddrs(&ifap) != 0 || ifap == NULL) {
+  if (out_rx != NULL) {
+    *out_rx = 0;
+  }
+  if (out_tx != NULL) {
+    *out_tx = 0;
+  }
+  size_t iflen = strlen(ifname);
+  if (iflen >= IFNAMSIZ) {
     return -1;
   }
-  int32_t found = -1;
-  for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
-    if (ifa->ifa_name == NULL || ifa->ifa_addr == NULL) {
-      continue;
+
+  int mib[6] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0};
+  char *buf = NULL;
+  size_t len = 0;
+
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (sysctl(mib, 6, NULL, &len, NULL, 0) != 0 || len == 0) {
+      free(buf);
+      return -1;
     }
-    if (ifa->ifa_addr->sa_family != AF_LINK) {
-      continue;
+    size_t alloc_len = len + (len / 4) + 4096;
+    char *tmp = (char *)realloc(buf, alloc_len);
+    if (tmp == NULL) {
+      free(buf);
+      return -1;
     }
-    if (strcmp(ifa->ifa_name, ifname) == 0 && ifa->ifa_data != NULL) {
-      const struct if_data *ifd = (const struct if_data *)ifa->ifa_data;
-      *out_bytes = (uint64_t)ifd->ifi_ibytes;
-      found = 0;
+    buf = tmp;
+    len = alloc_len;
+    if (sysctl(mib, 6, buf, &len, NULL, 0) == 0) {
       break;
     }
+    if (errno != ENOMEM || attempt == 2) {
+      free(buf);
+      return -1;
+    }
   }
-  freeifaddrs(ifap);
+
+  int32_t found = -1;
+  char *next = buf;
+  char *end = buf + len;
+  while (next + sizeof(struct if_msghdr) <= end) {
+    const struct if_msghdr *ifm = (const struct if_msghdr *)next;
+    if (ifm->ifm_msglen < sizeof(struct if_msghdr) ||
+        next + ifm->ifm_msglen > end) {
+      break;
+    }
+    if (ifm->ifm_type == RTM_IFINFO2 &&
+        ifm->ifm_msglen >= sizeof(struct if_msghdr2)) {
+      const struct if_msghdr2 *ifm2 = (const struct if_msghdr2 *)ifm;
+      const char *sdl_ptr = (const char *)(ifm2 + 1);
+      const char *msg_end = next + ifm2->ifm_msglen;
+      if (sdl_ptr + sizeof(struct sockaddr_dl) <= msg_end) {
+        const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)sdl_ptr;
+        if (sdl->sdl_family == AF_LINK && sdl->sdl_nlen == iflen &&
+            sdl->sdl_data + sdl->sdl_nlen <= msg_end &&
+            memcmp(sdl->sdl_data, ifname, iflen) == 0) {
+          if (out_rx != NULL) {
+            *out_rx = (uint64_t)ifm2->ifm_data.ifi_ibytes;
+          }
+          if (out_tx != NULL) {
+            *out_tx = (uint64_t)ifm2->ifm_data.ifi_obytes;
+          }
+          found = 0;
+          break;
+        }
+      }
+    }
+    next += ifm->ifm_msglen;
+  }
+
+  free(buf);
   return found;
+}
+
+int32_t dr_if_rx_bytes(const char *ifname, uint64_t *out_bytes) {
+  if (out_bytes == NULL) {
+    return -1;
+  }
+  return dr_if_traffic_bytes(ifname, out_bytes, NULL);
+}
+
+int32_t dr_if_tx_bytes(const char *ifname, uint64_t *out_bytes) {
+  if (out_bytes == NULL) {
+    return -1;
+  }
+  return dr_if_traffic_bytes(ifname, NULL, out_bytes);
 }
 
 int32_t dr_get_console_user_home(uid_t *out_uid, char *out_home,
