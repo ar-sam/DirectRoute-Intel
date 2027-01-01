@@ -55,6 +55,8 @@ final class Store: ObservableObject {
   @Published var logsError: String?
   @Published var uninstalledNotice: String?
   @Published var discoveredVPNBypassDomains: [String] = []
+  @Published var lastVPNBypassScanOK: Bool = true
+  @Published var hasCompletedVPNBypassScan: Bool = false
   @Published var vpnBypassError: String?
 
   let daemonClient: DaemonClient
@@ -184,19 +186,32 @@ final class Store: ObservableObject {
         || daemonStatus.state == .retrying)
   }
 
-  var effectiveVPNBypassDomains: [String] {
+  var userVPNBypassDomains: [String] {
     var set = Set<String>()
     for d in settings.vpnBypassDomains {
       if let norm = VPNConfigDiscovery.normalizeAcceptedDomain(d) {
         set.insert(norm)
       }
     }
+    return set.sorted()
+  }
+
+  var effectiveVPNBypassDomains: [String] {
+    var set = Set<String>(userVPNBypassDomains)
     for d in discoveredVPNBypassDomains {
       if let norm = VPNConfigDiscovery.normalizeAcceptedDomain(d) {
         set.insert(norm)
       }
     }
     return set.sorted()
+  }
+
+  private var wireVPNBypassScanOK: Bool? {
+    hasCompletedVPNBypassScan ? lastVPNBypassScanOK : nil
+  }
+
+  private var wireDiscoveredVPNBypassDomains: [String]? {
+    hasCompletedVPNBypassScan ? discoveredVPNBypassDomains : nil
   }
 
   var effectiveVPN: ActiveVPNInfo {
@@ -557,6 +572,9 @@ final class Store: ObservableObject {
     // State-driven auto-enable: retry when IPC connects or a VPN appears,
     // stopping only after an explicit user toggle-off.
     let vpnAppeared = prevVPNKind == .none && status.activeVPN.kind != .none
+    if wasOffline && hasCompletedVPNBypassScan {
+      Task { await self.pushVPNBypassDiscoveryToDaemon() }
+    }
     if settings.autoEnableOnLaunch
       && !userDisabledAutoEnable
       && (wasOffline || vpnAppeared)
@@ -644,7 +662,9 @@ final class Store: ObservableObject {
         customDoHURL: settings.customDoHURL,
         customDoTHost: settings.customDoTHost,
         customDoHBootstrapIP: settings.customDoHBootstrapIP,
-        vpnBypassDomains: effectiveVPNBypassDomains,
+        vpnBypassDomains: userVPNBypassDomains,
+        vpnBypassScanOK: wireVPNBypassScanOK,
+        discoveredVPNBypassDomains: wireDiscoveredVPNBypassDomains,
         excludedApps: activeProfile.excludedApps
       )
       self.daemonStatus = status
@@ -759,7 +779,9 @@ final class Store: ObservableObject {
           customDoHURL: settings.customDoHURL,
           customDoTHost: settings.customDoTHost,
           customDoHBootstrapIP: settings.customDoHBootstrapIP,
-          vpnBypassDomains: effectiveVPNBypassDomains,
+          vpnBypassDomains: userVPNBypassDomains,
+          vpnBypassScanOK: wireVPNBypassScanOK,
+          discoveredVPNBypassDomains: wireDiscoveredVPNBypassDomains,
           excludedApps: activeProfile.excludedApps
         )
         self.daemonStatus = status
@@ -1093,7 +1115,9 @@ final class Store: ObservableObject {
           customDoHURL: settings.customDoHURL,
           customDoTHost: settings.customDoTHost,
           customDoHBootstrapIP: settings.customDoHBootstrapIP,
-          vpnBypassDomains: effectiveVPNBypassDomains,
+          vpnBypassDomains: userVPNBypassDomains,
+          vpnBypassScanOK: wireVPNBypassScanOK,
+          discoveredVPNBypassDomains: wireDiscoveredVPNBypassDomains,
           excludedApps: activeProfile.excludedApps
         )
       } else {
@@ -1106,7 +1130,9 @@ final class Store: ObservableObject {
           customDoHURL: settings.customDoHURL,
           customDoTHost: settings.customDoTHost,
           customDoHBootstrapIP: settings.customDoHBootstrapIP,
-          vpnBypassDomains: effectiveVPNBypassDomains,
+          vpnBypassDomains: userVPNBypassDomains,
+          vpnBypassScanOK: wireVPNBypassScanOK,
+          discoveredVPNBypassDomains: wireDiscoveredVPNBypassDomains,
           excludedApps: activeProfile.excludedApps
         )
       }
@@ -1224,13 +1250,53 @@ final class Store: ObservableObject {
   }
 
   func rescanVPNBypassDomains() async {
-    let prev = effectiveVPNBypassDomains
-    let discovered = await Task.detached(priority: .utility) {
-      VPNConfigDiscovery.discoverDomains()
+    let prevDomains = discoveredVPNBypassDomains
+    let prevScanOK = lastVPNBypassScanOK
+    let wasCompleted = hasCompletedVPNBypassScan
+    let result = await Task.detached(priority: .utility) {
+      VPNConfigDiscovery.discoverDomainsWithStatus()
     }.value
-    self.discoveredVPNBypassDomains = discovered
-    if effectiveVPNBypassDomains != prev && isArmed {
+    self.discoveredVPNBypassDomains = result.domains
+    self.lastVPNBypassScanOK = result.scanOK
+    self.hasCompletedVPNBypassScan = true
+    if daemonReachable && (!wasCompleted || result.domains != prevDomains || result.scanOK != prevScanOK) {
+      await pushVPNBypassDiscoveryToDaemon()
+    }
+  }
+
+  /// Pushes user-managed `vpnBypassDomains` separately from `discoveredVPNBypassDomains` +
+  /// `vpnBypassScanOK` whenever the daemon is reachable (including standby/fail-closed)
+  /// so the root daemon seeds and validates its `root:wheel 0600` cache without wiping it
+  /// on permission errors.
+  private func pushVPNBypassDiscoveryToDaemon() async {
+    guard daemonReachable else { return }
+    if isArmed {
       await applyRulesIfArmed()
+      return
+    }
+    let validatedRules = RuleGraphValidator.validate(activeProfile.rules).rules
+    do {
+      let status = try await daemonClient.applyRules(
+        rules: validatedRules,
+        blockDoH: settings.blockDoH,
+        strictKillSwitch: settings.strictKillSwitch,
+        customProxyPort: settings.customProxyPort,
+        customDoHURL: settings.customDoHURL,
+        customDoTHost: settings.customDoTHost,
+        customDoHBootstrapIP: settings.customDoHBootstrapIP,
+        vpnBypassDomains: userVPNBypassDomains,
+        vpnBypassScanOK: wireVPNBypassScanOK,
+        discoveredVPNBypassDomains: wireDiscoveredVPNBypassDomains,
+        excludedApps: activeProfile.excludedApps
+      )
+      self.daemonStatus = status
+      self.daemonReachable = true
+      self.daemonErrorMessage = status.lastError
+      onMenuChange?()
+    } catch let err as DaemonError {
+      if err.isOffline { daemonReachable = false }
+    } catch {
+      // Best-effort cache seed when in standby.
     }
   }
 

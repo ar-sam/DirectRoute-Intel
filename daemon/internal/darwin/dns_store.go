@@ -150,7 +150,7 @@ func GetGlobalDNSServers(excludeIPs ...netip.Addr) (servers []netip.Addr, config
 	return parseDNSAddressList(C.GoString((*C.char)(unsafe.Pointer(&buf[0]))), excludeIPs...), cfgID
 }
 
-// GetInterfaceRXBytes returns the kernel if_data.ifi_ibytes counter for ifName.
+// GetInterfaceRXBytes returns the atomic 64-bit kernel if_data64.ifi_ibytes counter for ifName.
 func GetInterfaceRXBytes(ifName string) (uint64, bool) {
 	if ifName == "" {
 		return 0, false
@@ -162,6 +162,35 @@ func GetInterfaceRXBytes(ifName string) (uint64, bool) {
 		return 0, false
 	}
 	return uint64(bytes), true
+}
+
+// GetInterfaceTXBytes returns the atomic 64-bit kernel if_data64.ifi_obytes counter for ifName.
+func GetInterfaceTXBytes(ifName string) (uint64, bool) {
+	if ifName == "" {
+		return 0, false
+	}
+	cIf := C.CString(ifName)
+	defer C.free(unsafe.Pointer(cIf))
+	var bytes C.uint64_t
+	if C.dr_if_tx_bytes(cIf, &bytes) != 0 {
+		return 0, false
+	}
+	return uint64(bytes), true
+}
+
+// GetInterfaceTrafficBytes returns the atomic 64-bit RX and TX byte counters for ifName
+// via sysctl(NET_RT_IFLIST2).
+func GetInterfaceTrafficBytes(ifName string) (rx, tx uint64, ok bool) {
+	if ifName == "" {
+		return 0, 0, false
+	}
+	cIf := C.CString(ifName)
+	defer C.free(unsafe.Pointer(cIf))
+	var cRX, cTX C.uint64_t
+	if C.dr_if_traffic_bytes(cIf, &cRX, &cTX) != 0 {
+		return 0, 0, false
+	}
+	return uint64(cRX), uint64(cTX), true
 }
 
 // GetServiceIPv4Interfaces returns interface names referenced by active State:/Network/Service/*/IPv4 keys.

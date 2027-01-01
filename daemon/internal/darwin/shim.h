@@ -108,6 +108,8 @@ int32_t dr_get_service_ipv4_ifaces(char *out_buf, size_t out_len);
 int32_t dr_get_global_proxies(char *out_buf, size_t out_len);
 int32_t dr_utun_owner_pid(const char *ifname);
 int32_t dr_if_rx_bytes(const char *ifname, uint64_t *out_bytes);
+int32_t dr_if_tx_bytes(const char *ifname, uint64_t *out_bytes);
+int32_t dr_if_traffic_bytes(const char *ifname, uint64_t *out_rx, uint64_t *out_tx);
 
 /* Safe root->console-user file reading (openat hop-by-hop O_NOFOLLOW) */
 int32_t dr_get_console_user_home(uid_t *out_uid, char *out_home, size_t out_len);

@@ -62,6 +62,26 @@ else
     dscl . -create "/Users/$DIRECT_USER" IsHidden 1
 fi
 
+# Verify _directroute_direct account exists and remains non-interactive.
+if ! id "$DIRECT_USER" >/dev/null 2>&1; then
+    echo "Failed to verify required system user: $DIRECT_USER" >&2
+    exit 1
+fi
+direct_shell="$(dscl . -read "/Users/$DIRECT_USER" UserShell 2>/dev/null | awk '{print $2}' || true)"
+if [[ "$direct_shell" != "/usr/bin/false" ]]; then
+    echo "Unexpected UserShell for $DIRECT_USER: ${direct_shell:-<empty>}" >&2
+    exit 1
+fi
+
+# Flush legacy v1.4 dr_bypass anchor if still present in kernel PF.
+# Note: DirectRoute v1.5.0 self-heals /etc/pf.conf (# BEGIN/END co.directroute anchor only,
+# with no load anchor path) from the daemon at runtime so pkg install never risks boot failure.
+if command -v pfctl >/dev/null 2>&1; then
+    if pfctl -a dr_bypass -s rules >/dev/null 2>&1; then
+        pfctl -a dr_bypass -F all >/dev/null 2>&1 || true
+    fi
+fi
+
 ensure_sys_dir() {
     local dir="$1"
     if [[ -L "$dir" ]]; then

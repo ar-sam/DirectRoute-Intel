@@ -27,7 +27,9 @@ struct VPNConfigDiscoveryTestRunner {
     testStrictFQDNAndCDNDenylist()
     testOpenVPNExtraction()
     testWireGuardAndGenericExtraction()
+    testRealityAndSNIIgnored()
     try testMaliciousProfileGuards()
+    try testDiscoveryScanStatus()
 
     if failures > 0 {
       fputs("VPNConfigDiscoveryTests: \(failures) check(s) FAILED\n", stderr)
@@ -151,5 +153,142 @@ struct VPNConfigDiscoveryTestRunner {
       ["good.private-vpn.example"],
       "discoverDomains ignores symlink, oversized file, and google.com"
     )
+  }
+
+  private static func testRealityAndSNIIgnored() {
+    let realityJSON = """
+    {
+      "dns": {
+        "servers": [{ "address": "dns.spoofed.example", "port": 53 }]
+      },
+      "inbounds": [
+        { "server": "inbound.local.example", "port": 10808 }
+      ],
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "vnext": [{ "address": "real-edge.private-vpn.example", "port": 443 }]
+          },
+          "streamSettings": {
+            "security": "reality",
+            "realitySettings": {
+              "serverName": "www.microsoft.com",
+              "serverNames": ["apple.com", "www.apple.com"]
+            },
+            "tlsSettings": {
+              "serverName": "fake-tls.example.org"
+            },
+            "wsSettings": {
+              "headers": {
+                "Host": "fake-host.example.net"
+              }
+            }
+          }
+        }
+      ],
+      "proxies": [
+        {
+          "name": "p1",
+          "server": "proxy-node.private-vpn.example",
+          "servername": "spoofed-sni.example.com",
+          "sni": "another-sni.example.com",
+          "tls": { "serverName": "nested-tls.example.com" }
+        }
+      ]
+    }
+    """
+    checkEqual(
+      VPNConfigDiscovery.extractFromGenericConfig(content: realityJSON),
+      ["real-edge.private-vpn.example", "proxy-node.private-vpn.example"],
+      "JSON ignores Reality/TLS serverName, sni, Host, dns, and inbounds"
+    )
+
+    let realityYAML = """
+    dns:
+      nameserver:
+        - dns.ignored.example
+    proxies:
+      - name: vless-reality
+        type: vless
+        server: yaml-edge.private-vpn.example
+        port: 443
+        servername: www.microsoft.com
+        sni: apple.com
+        reality-opts:
+          public-key: abc123
+          server: reality-decoy.example.org
+        ws-opts:
+          headers:
+            Host: fake-ws-host.example.net
+            server: ws-decoy.example.net
+      - { name: flow-node, type: trojan, server: flow-edge.private-vpn.example, port: 443, sni: apple.com, servername: microsoft.com, ws-opts: { headers: { Host: decoy.example.com, server: flow-decoy.example.com } } }
+    proxy-groups:
+      - name: auto
+        server: group-decoy.example.com
+    """
+    checkEqual(
+      VPNConfigDiscovery.extractFromGenericConfig(content: realityYAML),
+      ["yaml-edge.private-vpn.example", "flow-edge.private-vpn.example"],
+      "YAML extracts only transport server in proxies and ignores Reality/TLS/Host/other sections"
+    )
+  }
+
+  private static func testDiscoveryScanStatus() throws {
+    let fm = FileManager.default
+
+    // 1. Missing directories are fine -> scanOK == true
+    let emptyRoot = fm.temporaryDirectory.appendingPathComponent("dr-scan-empty-\(UUID().uuidString)")
+    try fm.createDirectory(at: emptyRoot, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: emptyRoot) }
+    let emptyRes = VPNConfigDiscovery.discoverDomainsWithStatus(homeDirectory: emptyRoot)
+    checkEqual(emptyRes.scanOK, true, "missing profile directories keep scanOK=true")
+    checkEqual(emptyRes.domains, [], "missing profile directories yield empty domains")
+
+    // 2. Existing readable directory with valid profile -> scanOK == true
+    let goodRoot = fm.temporaryDirectory.appendingPathComponent("dr-scan-good-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: goodRoot) }
+    let xrayDir = goodRoot.appendingPathComponent(".config/xray")
+    try fm.createDirectory(at: xrayDir, withIntermediateDirectories: true)
+    try #"{"outbounds":[{"server":"ok.private-vpn.example"}]}"#.write(
+      to: xrayDir.appendingPathComponent("cfg.json"),
+      atomically: true,
+      encoding: .utf8
+    )
+    let goodRes = VPNConfigDiscovery.discoverDomainsWithStatus(homeDirectory: goodRoot)
+    checkEqual(goodRes.scanOK, true, "readable profile dir keeps scanOK=true")
+    checkEqual(goodRes.domains, ["ok.private-vpn.example"], "readable profile dir returns domain")
+
+    // 3. Unreadable existing directory (chmod 000) -> scanOK == false (skip when running as root)
+    if geteuid() != 0 {
+      let lockedRoot = fm.temporaryDirectory.appendingPathComponent("dr-scan-locked-\(UUID().uuidString)")
+      let lockedDir = lockedRoot.appendingPathComponent(".config/clash")
+      try fm.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+      defer {
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+        try? fm.removeItem(at: lockedRoot)
+      }
+      try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedDir.path)
+      let lockedRes = VPNConfigDiscovery.discoverDomainsWithStatus(homeDirectory: lockedRoot)
+      checkEqual(lockedRes.scanOK, false, "unreadable existing profile dir sets scanOK=false")
+
+      // 4. Unreadable file inside readable dir -> scanOK == false
+      let lockedFileRoot = fm.temporaryDirectory.appendingPathComponent("dr-scan-lockedfile-\(UUID().uuidString)")
+      let lockedFileDir = lockedFileRoot.appendingPathComponent(".config/xray")
+      try fm.createDirectory(at: lockedFileDir, withIntermediateDirectories: true)
+      let lockedFile = lockedFileDir.appendingPathComponent("secret.json")
+      try #"{"outbounds":[{"server":"hidden.private-vpn.example"}]}"#.write(
+        to: lockedFile,
+        atomically: true,
+        encoding: .utf8
+      )
+      defer {
+        try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedFile.path)
+        try? fm.removeItem(at: lockedFileRoot)
+      }
+      try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedFile.path)
+      let lockedFileRes = VPNConfigDiscovery.discoverDomainsWithStatus(homeDirectory: lockedFileRoot)
+      checkEqual(lockedFileRes.scanOK, false, "unreadable existing profile file sets scanOK=false")
+    }
   }
 }

@@ -65,8 +65,51 @@ if [[ -x "/Library/PrivilegedHelperTools/co.directroute.daemon" ]]; then
 fi
 
 if command -v pfctl >/dev/null 2>&1; then
+    for tbl in vpn_bypass_pinned vpn_bypass_ips vpn_bypass_cdn doh_pinned_ips; do
+        pfctl -a co.directroute/policy -t "$tbl" -T flush >/dev/null 2>&1 || true
+    done
+    if pfctl -a co.directroute/policy -s rules >/dev/null 2>&1; then
+        pfctl -a co.directroute/policy -F all >/dev/null 2>&1 || true
+    fi
     if pfctl -a dr_bypass -s rules >/dev/null 2>&1; then
         pfctl -a dr_bypass -F all >/dev/null 2>&1 || true
+    fi
+
+    # Release persistent PF enable token via pfctl -X (never pfctl -d).
+    PF_TOKEN_FILE="/var/run/co.directroute/pf.token"
+    if [[ -f "$PF_TOKEN_FILE" && ! -L "$PF_TOKEN_FILE" ]]; then
+        pf_token="$(tr -d '[:space:]' < "$PF_TOKEN_FILE" 2>/dev/null || true)"
+        if [[ "$pf_token" =~ ^[0-9]+$ ]]; then
+            pfctl -X "$pf_token" >/dev/null 2>&1 || true
+        fi
+        rm -f "$PF_TOKEN_FILE"
+    fi
+
+    # Strip # BEGIN/END co.directroute block from /etc/pf.conf atomically and validate before replacing.
+    PF_CONF="/etc/pf.conf"
+    if [[ -f "$PF_CONF" && ! -L "$PF_CONF" ]] && grep -qE '^# BEGIN co\.directroute$|^anchor "co\.directroute/\*"$' "$PF_CONF" 2>/dev/null; then
+        tmp_pf="$(mktemp /etc/.pf.conf.directroute.XXXXXX)"
+        tmp_live=""
+        if awk '
+            $0 == "# BEGIN co.directroute" { skip = 1; next }
+            skip && $0 == "# END co.directroute" { skip = 0; next }
+            !skip && $0 != "anchor \"co.directroute/*\"" { print }
+            END { if (skip) exit 2 }
+        ' "$PF_CONF" > "$tmp_pf" 2>/dev/null && pfctl -nf "$tmp_pf" >/dev/null 2>&1; then
+            chmod 0644 "$tmp_pf"
+            mv -f "$tmp_pf" "$PF_CONF"
+            if pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' \
+                && pfctl -sr 2>/dev/null | grep -q '"co\.directroute'; then
+                tmp_live="$(mktemp /tmp/directroute.pf.live.XXXXXX)"
+                if pfctl -sr 2>/dev/null | grep -v '"co\.directroute' > "$tmp_live" \
+                    && pfctl -Rnf "$tmp_live" >/dev/null 2>&1; then
+                    pfctl -Rf "$tmp_live" >/dev/null 2>&1 || true
+                fi
+                rm -f "$tmp_live"
+            fi
+        else
+            rm -f "$tmp_pf"
+        fi
     fi
 fi
 

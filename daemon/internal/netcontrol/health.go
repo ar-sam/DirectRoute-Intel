@@ -23,6 +23,10 @@ const (
 	healthPostWakeGrace     = 6 * time.Second
 	healthPassiveFailWindow = 15 * time.Second
 	healthPassiveFailThresh = 4
+
+	healthStallWarmup   = 30 * time.Second
+	healthStallDuration = 25 * time.Second
+	healthStallMaxTXGap = 10 * time.Second
 )
 
 var healthDegradedBackoff = []time.Duration{
@@ -37,16 +41,24 @@ type TunnelProbeFunc func(ctx context.Context, vpnIfIdx uint32, vpnDNS []netip.A
 type TunnelHealth struct {
 	mu sync.Mutex
 
-	probeFn    TunnelProbeFunc
-	rxBytesFn  func(string) (uint64, bool)
-	nowFn      func() time.Time
+	advisoryMode bool
+	probeFn      TunnelProbeFunc
+	rxBytesFn    func(string) (uint64, bool)
+	txBytesFn    func(string) (uint64, bool)
+	nowFn        func() time.Time
 
 	vpnIF       string
 	vpnIfIdx    uint32
 	vpnDNS      []netip.Addr
+	connectedAt time.Time
 	lastRXBytes uint64
 	hasRXBytes  bool
 	lastRXAt    time.Time
+	lastTXBytes     uint64
+	hasTXBytes      bool
+	lastTXAdvanceAt time.Time
+	stallSince      time.Time
+	stalled         bool
 
 	wakeGraceUntil   time.Time
 	passiveFails     []time.Time
@@ -67,6 +79,52 @@ func NewTunnelHealth() *TunnelHealth {
 	}
 }
 
+// NewAdvisoryTunnelHealth creates a TunnelHealth instance in advisory-only mode
+// (passive byte-counter stall detection; never returns HealthActionSelfHeal or
+// HealthActionMarkDegraded).
+func NewAdvisoryTunnelHealth() *TunnelHealth {
+	h := NewTunnelHealth()
+	h.advisoryMode = true
+	return h
+}
+
+// SetAdvisoryMode toggles advisory-only mode. When enabled, RecordProbeResult
+// never returns HealthActionSelfHeal or HealthActionMarkDegraded and never marks
+// the tunnel degraded.
+func (h *TunnelHealth) SetAdvisoryMode(enabled bool) {
+	h.mu.Lock()
+	if h.advisoryMode != enabled {
+		h.advisoryMode = enabled
+		h.consecProbeFails = 0
+		h.degradedStep = 0
+	}
+	h.mu.Unlock()
+}
+
+// IsAdvisoryMode reports whether advisory-only mode is enabled.
+func (h *TunnelHealth) IsAdvisoryMode() bool {
+	h.mu.Lock()
+	v := h.advisoryMode
+	h.mu.Unlock()
+	return v
+}
+
+// SetTXBytesFn installs the interface TX byte counter reader used by CheckStall.
+func (h *TunnelHealth) SetTXBytesFn(fn func(string) (uint64, bool)) {
+	h.mu.Lock()
+	h.txBytesFn = fn
+	h.mu.Unlock()
+}
+
+// IsStalled reports whether the passive TX-advancing / RX-unchanged stall detector
+// has tripped for the active tunnel.
+func (h *TunnelHealth) IsStalled() bool {
+	h.mu.Lock()
+	v := h.stalled
+	h.mu.Unlock()
+	return v
+}
+
 func (h *TunnelHealth) now() time.Time {
 	if h.nowFn != nil {
 		return h.nowFn()
@@ -79,9 +137,15 @@ func (h *TunnelHealth) Reset() {
 	h.vpnIF = ""
 	h.vpnIfIdx = 0
 	h.vpnDNS = nil
+	h.connectedAt = time.Time{}
 	h.lastRXBytes = 0
 	h.hasRXBytes = false
 	h.lastRXAt = time.Time{}
+	h.lastTXBytes = 0
+	h.hasTXBytes = false
+	h.lastTXAdvanceAt = time.Time{}
+	h.stallSince = time.Time{}
+	h.stalled = false
 	h.passiveFails = nil
 	h.consecProbeFails = 0
 	h.probeInFlight = false
@@ -109,6 +173,8 @@ func (h *TunnelHealth) UpdateTunnel(vpnIF string, vpnIfIdx uint32, vpnDNS []neti
 	h.vpnIF = vpnIF
 	h.vpnIfIdx = vpnIfIdx
 	h.vpnDNS = append([]netip.Addr(nil), vpnDNS...)
+	rxFn := h.rxBytesFn
+	txFn := h.txBytesFn
 	if changed {
 		clearedDegraded = h.degraded
 		h.degraded = false
@@ -116,16 +182,44 @@ func (h *TunnelHealth) UpdateTunnel(vpnIF string, vpnIfIdx uint32, vpnDNS []neti
 		h.consecProbeFails = 0
 		h.passiveFails = nil
 		h.nextProbeAt = now.Add(healthIdleProbeAfter)
+		h.connectedAt = now
 		h.hasRXBytes = false
+		h.lastRXBytes = 0
 		h.lastRXAt = now
-		if vpnIF != "" && h.rxBytesFn != nil {
-			if b, ok := h.rxBytesFn(vpnIF); ok {
-				h.lastRXBytes = b
-				h.hasRXBytes = true
-			}
-		}
+		h.hasTXBytes = false
+		h.lastTXBytes = 0
+		h.lastTXAdvanceAt = time.Time{}
+		h.stallSince = time.Time{}
+		h.stalled = false
 	}
 	h.mu.Unlock()
+
+	if changed && vpnIF != "" {
+		var (
+			rxCur uint64
+			rxOK  bool
+			txCur uint64
+			txOK  bool
+		)
+		if rxFn != nil {
+			rxCur, rxOK = rxFn(vpnIF)
+		}
+		if txFn != nil {
+			txCur, txOK = txFn(vpnIF)
+		}
+		h.mu.Lock()
+		if h.vpnIF == vpnIF && h.vpnIfIdx == vpnIfIdx {
+			if rxOK && !h.hasRXBytes {
+				h.lastRXBytes = rxCur
+				h.hasRXBytes = true
+			}
+			if txOK && !h.hasTXBytes {
+				h.lastTXBytes = txCur
+				h.hasTXBytes = true
+			}
+		}
+		h.mu.Unlock()
+	}
 	return clearedDegraded
 }
 
@@ -142,6 +236,9 @@ func (h *TunnelHealth) RecordRXSuccess() (recovered bool) {
 	h.lastRXAt = now
 	h.passiveFails = nil
 	h.consecProbeFails = 0
+	h.lastTXAdvanceAt = time.Time{}
+	h.stallSince = time.Time{}
+	h.stalled = false
 	if h.degraded {
 		h.degraded = false
 		h.degradedStep = 0
@@ -203,6 +300,9 @@ func (h *TunnelHealth) CheckRXProgress() (advanced bool, recovered bool) {
 		h.lastRXBytes = cur
 		h.lastRXAt = now
 		h.passiveFails = nil
+		h.lastTXAdvanceAt = time.Time{}
+		h.stallSince = time.Time{}
+		h.stalled = false
 		advanced = true
 		if h.degraded {
 			// Wait for confirmation probe on degraded recovery (schedule immediately).
@@ -215,6 +315,96 @@ func (h *TunnelHealth) CheckRXProgress() (advanced bool, recovered bool) {
 	}
 	h.mu.Unlock()
 	return advanced, recovered
+}
+
+// CheckStall inspects passive TX and RX byte counters to detect a one-way tunnel stall.
+// Requires 30s post-connect warmup and >= 25s of continuous TX advancing (gap between
+// TX advances <= healthStallMaxTXGap) with RX unchanged. Isolated TX packets or idle
+// periods reset the stall window; any RX byte increase clears stall state immediately.
+func (h *TunnelHealth) CheckStall(now time.Time) bool {
+	h.mu.Lock()
+	vpnIF := h.vpnIF
+	vpnIfIdx := h.vpnIfIdx
+	rxFn := h.rxBytesFn
+	txFn := h.txBytesFn
+	h.mu.Unlock()
+
+	if vpnIF == "" {
+		return false
+	}
+
+	var (
+		rxCur uint64
+		rxOK  bool
+		txCur uint64
+		txOK  bool
+	)
+	if rxFn != nil {
+		rxCur, rxOK = rxFn(vpnIF)
+	}
+	if txFn != nil {
+		txCur, txOK = txFn(vpnIF)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.vpnIF != vpnIF || h.vpnIfIdx != vpnIfIdx {
+		return h.stalled
+	}
+
+	if rxOK {
+		if !h.hasRXBytes {
+			h.lastRXBytes = rxCur
+			h.hasRXBytes = true
+		} else if rxCur > h.lastRXBytes {
+			h.lastRXBytes = rxCur
+			h.lastRXAt = now
+			h.passiveFails = nil
+			h.lastTXAdvanceAt = time.Time{}
+			h.stallSince = time.Time{}
+			h.stalled = false
+			if txOK {
+				h.lastTXBytes = txCur
+				h.hasTXBytes = true
+			}
+			return false
+		}
+	}
+
+	if txOK && !h.hasTXBytes {
+		h.lastTXBytes = txCur
+		h.hasTXBytes = true
+	}
+
+	if h.connectedAt.IsZero() || now.Sub(h.connectedAt) < healthStallWarmup {
+		if txOK {
+			h.lastTXBytes = txCur
+			h.hasTXBytes = true
+		}
+		h.lastTXAdvanceAt = time.Time{}
+		h.stallSince = time.Time{}
+		h.stalled = false
+		return false
+	}
+
+	if !h.wakeGraceUntil.IsZero() && now.Before(h.wakeGraceUntil) {
+		return h.stalled
+	}
+
+	if txOK && txCur > h.lastTXBytes && (!rxOK || rxCur == h.lastRXBytes) {
+		h.lastTXBytes = txCur
+		if h.stallSince.IsZero() || (!h.lastTXAdvanceAt.IsZero() && now.Sub(h.lastTXAdvanceAt) > healthStallMaxTXGap) {
+			h.stallSince = now
+		} else if now.Sub(h.stallSince) >= healthStallDuration {
+			h.stalled = true
+		}
+		h.lastTXAdvanceAt = now
+	} else if !h.stalled && !h.lastTXAdvanceAt.IsZero() && now.Sub(h.lastTXAdvanceAt) > healthStallMaxTXGap {
+		h.stallSince = time.Time{}
+		h.lastTXAdvanceAt = time.Time{}
+	}
+
+	return h.stalled
 }
 
 func (h *TunnelHealth) ShouldProbe(now time.Time) (ok bool, vpnIF string, vpnIfIdx uint32, vpnDNS []netip.Addr) {
@@ -264,6 +454,9 @@ func (h *TunnelHealth) RecordProbeResult(vpnIF string, vpnIfIdx uint32, alive bo
 		h.consecProbeFails = 0
 		h.passiveFails = nil
 		h.lastRXAt = now
+		h.lastTXAdvanceAt = time.Time{}
+		h.stallSince = time.Time{}
+		h.stalled = false
 		h.nextProbeAt = now.Add(healthIdleProbeAfter)
 		if h.degraded {
 			h.degraded = false
@@ -274,6 +467,17 @@ func (h *TunnelHealth) RecordProbeResult(vpnIF string, vpnIfIdx uint32, alive bo
 	}
 
 	h.consecProbeFails++
+	if h.advisoryMode {
+		idx := h.degradedStep
+		if idx >= len(healthDegradedBackoff) {
+			idx = len(healthDegradedBackoff) - 1
+		}
+		h.nextProbeAt = now.Add(healthDegradedBackoff[idx])
+		if h.degradedStep < len(healthDegradedBackoff)-1 {
+			h.degradedStep++
+		}
+		return HealthActionNone
+	}
 	if h.degraded {
 		idx := h.degradedStep
 		if idx >= len(healthDegradedBackoff) {

@@ -115,14 +115,16 @@ type UIActivityHandler interface {
 
 // RuntimeOptions carries optional v1.2.0/v1.2.1/v1.3.0 runtime settings passed on enable/apply_rules.
 type RuntimeOptions struct {
-	StrictKillSwitch     *bool
-	CustomProxyPort      *int
-	CustomDoHURL         *string
-	CustomDoTHost        *string
-	CustomDoHBootstrapIP *string
-	VPNBypassDomains     []string
-	ExcludedApps         []ExcludedAppDTO
-	VPNDNSMode           *string
+	StrictKillSwitch           *bool
+	CustomProxyPort            *int
+	CustomDoHURL               *string
+	CustomDoTHost              *string
+	CustomDoHBootstrapIP       *string
+	VPNBypassDomains           []string
+	VPNBypassScanOK            *bool
+	DiscoveredVPNBypassDomains []string
+	ExcludedApps               []ExcludedAppDTO
+	VPNDNSMode                 *string
 }
 
 // AppLifecycleHintHandler is optionally implemented by Handler implementations
@@ -526,14 +528,16 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 			return errResp(req.ID, "invalid_rules", err.Error())
 		}
 		opts := RuntimeOptions{
-			StrictKillSwitch:     p.StrictKillSwitch,
-			CustomProxyPort:      p.CustomProxyPort,
-			CustomDoHURL:         p.CustomDoHURL,
-			CustomDoTHost:        p.CustomDoTHost,
-			CustomDoHBootstrapIP: p.CustomDoHBootstrapIP,
-			VPNBypassDomains:     p.VPNBypassDomains,
-			ExcludedApps:         p.ExcludedApps,
-			VPNDNSMode:           p.VPNDNSMode,
+			StrictKillSwitch:           p.StrictKillSwitch,
+			CustomProxyPort:            p.CustomProxyPort,
+			CustomDoHURL:               p.CustomDoHURL,
+			CustomDoTHost:              p.CustomDoTHost,
+			CustomDoHBootstrapIP:       p.CustomDoHBootstrapIP,
+			VPNBypassDomains:           p.VPNBypassDomains,
+			VPNBypassScanOK:            p.VPNBypassScanOK,
+			DiscoveredVPNBypassDomains: p.DiscoveredVPNBypassDomains,
+			ExcludedApps:               p.ExcludedApps,
+			VPNDNSMode:                 p.VPNDNSMode,
 		}
 		if err := validateRuntimeOptions(opts); err != nil {
 			return errResp(req.ID, "invalid_params", err.Error())
@@ -574,14 +578,16 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 			return errResp(req.ID, "invalid_rules", err.Error())
 		}
 		opts := RuntimeOptions{
-			StrictKillSwitch:     p.StrictKillSwitch,
-			CustomProxyPort:      p.CustomProxyPort,
-			CustomDoHURL:         p.CustomDoHURL,
-			CustomDoTHost:        p.CustomDoTHost,
-			CustomDoHBootstrapIP: p.CustomDoHBootstrapIP,
-			VPNBypassDomains:     p.VPNBypassDomains,
-			ExcludedApps:         p.ExcludedApps,
-			VPNDNSMode:           p.VPNDNSMode,
+			StrictKillSwitch:           p.StrictKillSwitch,
+			CustomProxyPort:            p.CustomProxyPort,
+			CustomDoHURL:               p.CustomDoHURL,
+			CustomDoTHost:              p.CustomDoTHost,
+			CustomDoHBootstrapIP:       p.CustomDoHBootstrapIP,
+			VPNBypassDomains:           p.VPNBypassDomains,
+			VPNBypassScanOK:            p.VPNBypassScanOK,
+			DiscoveredVPNBypassDomains: p.DiscoveredVPNBypassDomains,
+			ExcludedApps:               p.ExcludedApps,
+			VPNDNSMode:                 p.VPNDNSMode,
 		}
 		if err := validateRuntimeOptions(opts); err != nil {
 			return errResp(req.ID, "invalid_params", err.Error())

@@ -174,14 +174,9 @@ struct PopoverView: View {
               Button {
                 Task { await store.pauseKillSwitch(durationSeconds: 60) }
               } label: {
-                Text(
-                  store.t(
-                    "توقف موقت Kill Switch (۶۰ ثانیه)",
-                    "Pause Kill Switch (60s)"
-                  )
-                )
-                .font(.system(size: 10.5, weight: .medium))
-                .frame(maxWidth: .infinity)
+                Text(L10n.reconnectVPNButtonLabel(fa: store.fa))
+                  .font(.system(size: 10.5, weight: .medium))
+                  .frame(maxWidth: .infinity)
               }
               .buttonStyle(.bordered)
               .controlSize(.small)
@@ -199,6 +194,49 @@ struct PopoverView: View {
         }
         .padding(9)
         .background(Color.red.opacity(0.11))
+        .cornerRadius(8)
+      }
+
+      // Q4 Active ReconnectPause Countdown Banner
+      if store.daemonReachable && store.daemonStatus.reconnectPauseActive {
+        PopoverStaticNoticeCard(
+          color: .orange,
+          icon: "clock.arrow.circlepath",
+          text: L10n.reconnectPauseActiveMessage(
+            remainingSec: store.daemonStatus.reconnectPauseRemainingSec,
+            fa: store.fa
+          )
+        )
+      }
+
+      // Q4 Advisory-only VPN Stalled Warning Banner (never treated as fail-closed)
+      if store.daemonReachable && store.daemonStatus.vpnStalled {
+        VStack(alignment: .leading, spacing: 6) {
+          HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "exclamationmark.triangle.fill")
+              .font(.system(size: 11))
+              .foregroundColor(.orange)
+              .padding(.top, 1)
+            Text(L10n.vpnStalledAdvisory(fa: store.fa))
+              .font(.system(size: 11, weight: .medium))
+              .foregroundColor(.primary)
+              .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+          }
+          if !store.daemonStatus.reconnectPauseActive {
+            Button {
+              Task { await store.pauseKillSwitch(durationSeconds: 60) }
+            } label: {
+              Text(L10n.reconnectVPNButtonLabel(fa: store.fa))
+                .font(.system(size: 10.5, weight: .medium))
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+          }
+        }
+        .padding(9)
+        .background(Color.orange.opacity(0.14))
         .cornerRadius(8)
       }
 
@@ -309,6 +347,43 @@ struct PopoverView: View {
         .padding(.vertical, 5)
         .background(Color.secondary.opacity(0.09))
         .cornerRadius(7)
+      }
+
+      if store.daemonReachable && (store.daemonStatus.vpnStalled || store.daemonStatus.reconnectPauseActive) {
+        HStack(spacing: 6) {
+          if store.daemonStatus.vpnStalled {
+            HStack(spacing: 4) {
+              Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10))
+              Text(L10n.vpnStalledBadgeLabel(fa: store.fa))
+                .font(.system(size: 10, weight: .medium))
+            }
+            .foregroundColor(.orange)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(Color.orange.opacity(0.14))
+            .cornerRadius(7)
+          }
+          if store.daemonStatus.reconnectPauseActive {
+            HStack(spacing: 4) {
+              Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 10))
+              Text(
+                L10n.reconnectPauseBadgeLabel(
+                  remainingSec: store.daemonStatus.reconnectPauseRemainingSec,
+                  fa: store.fa
+                )
+              )
+              .font(.system(size: 10, weight: .medium))
+            }
+            .foregroundColor(.orange)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(Color.orange.opacity(0.14))
+            .cornerRadius(7)
+          }
+          Spacer()
+        }
       }
 
       if !store.activeProfile.excludedApps.isEmpty {

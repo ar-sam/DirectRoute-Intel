@@ -32,6 +32,7 @@ struct SwiftModelsTestRunner {
     try testDaemonStatusV120Fields()
     try testV121BypassAndBlockAlert()
     try testV130ExcludedAppsAndMigration()
+    try testV150StatusAndLocalization()
     testLocalization()
 
     if failures > 0 {
@@ -592,6 +593,76 @@ struct SwiftModelsTestRunner {
       AppDiscovery.canonicalizeAndValidate(path: "relative/App.app"),
       .failure(.relativePath),
       "canonicalizeAndValidate rejects relative path"
+    )
+  }
+
+  private static func testV150StatusAndLocalization() throws {
+    // Backward compatibility: older daemon JSON omitting v1.5.0 fields
+    let oldJSON = #"{"state":"armed","enabled":true,"ruleCount":2}"#.data(using: .utf8)!
+    let oldStatus = try JSONDecoder().decode(DaemonStatus.self, from: oldJSON)
+    checkEqual(oldStatus.vpnStalled, false, "omitted vpnStalled defaults false")
+    checkEqual(oldStatus.reconnectPauseActive, false, "omitted reconnectPauseActive defaults false")
+    checkEqual(oldStatus.reconnectPauseRemainingSec, nil, "omitted reconnectPauseRemainingSec defaults nil")
+
+    // v1.5.0 status with advisory vpnStalled and active ReconnectPause countdown
+    let v150JSON = """
+    {
+      "state": "armed",
+      "enabled": true,
+      "daemonVersion": "1.5.0",
+      "vpnStalled": true,
+      "reconnectPauseActive": true,
+      "reconnectPauseRemainingSec": 42
+    }
+    """.data(using: .utf8)!
+    let v150Status = try JSONDecoder().decode(DaemonStatus.self, from: v150JSON)
+    checkEqual(v150Status.vpnStalled, true, "vpnStalled decoded true")
+    checkEqual(v150Status.reconnectPauseActive, true, "reconnectPauseActive decoded true")
+    checkEqual(v150Status.reconnectPauseRemainingSec, 42, "reconnectPauseRemainingSec decoded 42")
+
+    // v1.5.0 status with inactive pause and absent remaining seconds
+    let inactiveJSON = """
+    {
+      "state": "armed",
+      "vpnStalled": false,
+      "reconnectPauseActive": false
+    }
+    """.data(using: .utf8)!
+    let inactiveStatus = try JSONDecoder().decode(DaemonStatus.self, from: inactiveJSON)
+    checkEqual(inactiveStatus.vpnStalled, false, "vpnStalled decoded false")
+    checkEqual(inactiveStatus.reconnectPauseActive, false, "reconnectPauseActive decoded false")
+    checkEqual(inactiveStatus.reconnectPauseRemainingSec, nil, "missing reconnectPauseRemainingSec decoded nil")
+
+    // Q4 localization strings (ASCII digits, neutral tone, ZWNJ)
+    checkEqual(
+      L10n.vpnStalledAdvisory(fa: true),
+      "تونل VPN پاسخ نمی‌دهد (بی‌صدا) — دوباره متصل شوید",
+      "Persian vpnStalled advisory text"
+    )
+    checkEqual(
+      L10n.vpnStalledAdvisory(fa: false),
+      "VPN tunnel stalled (no incoming traffic) — reconnect VPN",
+      "English vpnStalled advisory text"
+    )
+    checkEqual(
+      L10n.reconnectPauseActiveMessage(remainingSec: 42, fa: true),
+      "پنجره اتصال مجدد VPN فعال است (42s)",
+      "Persian ReconnectPause countdown text"
+    )
+    checkEqual(
+      L10n.reconnectPauseActiveMessage(remainingSec: 42, fa: false),
+      "VPN Reconnect Window active (42s)",
+      "English ReconnectPause countdown text"
+    )
+    checkEqual(
+      L10n.reconnectVPNButtonLabel(fa: true),
+      "اتصال مجدد VPN (60 ثانیه)",
+      "Persian ReconnectPause button label uses ASCII 60"
+    )
+    checkEqual(
+      L10n.reconnectVPNButtonLabel(fa: false),
+      "Reconnect VPN (60s)",
+      "English ReconnectPause button label"
     )
   }
 

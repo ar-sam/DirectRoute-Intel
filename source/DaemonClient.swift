@@ -215,6 +215,9 @@ struct DaemonStatus: Codable, Equatable, Sendable {
   var dnsWarning: String?
   var vpnBlockAlert: VPNBlockAlert?
   var excludedAppStatuses: [ExcludedAppRuntimeStatus]?
+  var vpnStalled: Bool = false
+  var reconnectPauseActive: Bool = false
+  var reconnectPauseRemainingSec: Int? = nil
 
   private enum CodingKeys: String, CodingKey {
     case state, enabled, activeVPN, physicalInterface, physicalGateway
@@ -224,6 +227,7 @@ struct DaemonStatus: Codable, Equatable, Sendable {
     case daemonVersion, uptimeSeconds
     case encryptedDNSDegraded, strictKillSwitch, transitionGraceActive, vpnDegraded, dnsWarning
     case vpnBlockAlert, excludedAppStatuses
+    case vpnStalled, reconnectPauseActive, reconnectPauseRemainingSec
   }
 
   init() {}
@@ -260,6 +264,12 @@ struct DaemonStatus: Codable, Equatable, Sendable {
     self.vpnBlockAlert = try? c.decodeIfPresent(VPNBlockAlert.self, forKey: .vpnBlockAlert)
     self.excludedAppStatuses =
       try? c.decodeIfPresent([ExcludedAppRuntimeStatus].self, forKey: .excludedAppStatuses)
+    self.vpnStalled =
+      (try? c.decodeIfPresent(Bool.self, forKey: .vpnStalled)) ?? false
+    self.reconnectPauseActive =
+      (try? c.decodeIfPresent(Bool.self, forKey: .reconnectPauseActive)) ?? false
+    self.reconnectPauseRemainingSec =
+      try? c.decodeIfPresent(Int.self, forKey: .reconnectPauseRemainingSec)
   }
 }
 
@@ -546,6 +556,8 @@ private struct EnableParams: Encodable, Sendable {
   let customDoTHost: String?
   let customDoHBootstrapIP: String?
   let vpnBypassDomains: [String]?
+  let vpnBypassScanOK: Bool?
+  let discoveredVPNBypassDomains: [String]?
   let excludedApps: [ExcludedAppDTO]?
 }
 
@@ -558,6 +570,8 @@ private struct ApplyRulesParams: Encodable, Sendable {
   let customDoTHost: String?
   let customDoHBootstrapIP: String?
   let vpnBypassDomains: [String]?
+  let vpnBypassScanOK: Bool?
+  let discoveredVPNBypassDomains: [String]?
   let excludedApps: [ExcludedAppDTO]?
 }
 
@@ -869,6 +883,8 @@ final class DaemonClient: Sendable {
     customDoTHost: String? = nil,
     customDoHBootstrapIP: String? = nil,
     vpnBypassDomains: [String]? = nil,
+    vpnBypassScanOK: Bool? = nil,
+    discoveredVPNBypassDomains: [String]? = nil,
     excludedApps: [ExcludedAppDTO]? = nil
   ) async throws -> DaemonStatus {
     try await sendEnable(
@@ -881,6 +897,8 @@ final class DaemonClient: Sendable {
       customDoTHost: customDoTHost,
       customDoHBootstrapIP: customDoHBootstrapIP,
       vpnBypassDomains: vpnBypassDomains,
+      vpnBypassScanOK: vpnBypassScanOK,
+      discoveredVPNBypassDomains: discoveredVPNBypassDomains,
       excludedApps: excludedApps,
       queue: ioQueue)
   }
@@ -897,6 +915,8 @@ final class DaemonClient: Sendable {
     customDoTHost: String? = nil,
     customDoHBootstrapIP: String? = nil,
     vpnBypassDomains: [String]? = nil,
+    vpnBypassScanOK: Bool? = nil,
+    discoveredVPNBypassDomains: [String]? = nil,
     excludedApps: [ExcludedAppDTO]? = nil
   ) async throws -> DaemonStatus {
     try await sendEnable(
@@ -909,6 +929,8 @@ final class DaemonClient: Sendable {
       customDoTHost: customDoTHost,
       customDoHBootstrapIP: customDoHBootstrapIP,
       vpnBypassDomains: vpnBypassDomains,
+      vpnBypassScanOK: vpnBypassScanOK,
+      discoveredVPNBypassDomains: discoveredVPNBypassDomains,
       excludedApps: excludedApps,
       queue: controlQueue)
   }
@@ -923,6 +945,8 @@ final class DaemonClient: Sendable {
     customDoTHost: String?,
     customDoHBootstrapIP: String?,
     vpnBypassDomains: [String]?,
+    vpnBypassScanOK: Bool?,
+    discoveredVPNBypassDomains: [String]?,
     excludedApps: [ExcludedAppDTO]?,
     queue: DispatchQueue
   ) async throws -> DaemonStatus {
@@ -938,6 +962,8 @@ final class DaemonClient: Sendable {
       customDoTHost: customDoTHost,
       customDoHBootstrapIP: customDoHBootstrapIP,
       vpnBypassDomains: cleanedBypass,
+      vpnBypassScanOK: vpnBypassScanOK,
+      discoveredVPNBypassDomains: discoveredVPNBypassDomains,
       excludedApps: excludedApps
     )
     try preflightFrameSize(params)
@@ -997,6 +1023,8 @@ final class DaemonClient: Sendable {
     customDoTHost: String? = nil,
     customDoHBootstrapIP: String? = nil,
     vpnBypassDomains: [String]? = nil,
+    vpnBypassScanOK: Bool? = nil,
+    discoveredVPNBypassDomains: [String]? = nil,
     excludedApps: [ExcludedAppDTO]? = nil
   ) async throws -> DaemonStatus {
     let cleanedBypass = (vpnBypassDomains?.isEmpty == false) ? vpnBypassDomains : nil
@@ -1010,6 +1038,8 @@ final class DaemonClient: Sendable {
       customDoTHost: customDoTHost,
       customDoHBootstrapIP: customDoHBootstrapIP,
       vpnBypassDomains: cleanedBypass,
+      vpnBypassScanOK: vpnBypassScanOK,
+      discoveredVPNBypassDomains: discoveredVPNBypassDomains,
       excludedApps: excludedApps
     )
     try preflightFrameSize(params)
