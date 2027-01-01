@@ -193,6 +193,10 @@ func (s SystemPFRunner) InstallBypassAnchor(ctx context.Context, phyIF string, d
 }
 
 func (s SystemPFRunner) RemoveBypassAnchor(ctx context.Context) error {
+	for _, tbl := range []string{TableVPNBypassPinned, TableVPNBypassIPs, TableVPNBypassCDN, TableDoHPinnedIPs} {
+		_, _ = s.RunPFCTL(ctx, "", "-a", PolicyAnchorName, "-t", tbl, "-T", "flush")
+	}
+	_, _ = s.RunPFCTL(ctx, "", "-a", PolicyAnchorName, "-F", "all")
 	_, _ = s.RunPFCTL(ctx, "", "-a", LegacyDirectBypassAnchor, "-F", "all")
 	return nil
 }
@@ -1944,15 +1948,46 @@ func (p *PFCoordinator) SyncBypassAnchorIfInstalled(ctx context.Context, phyIF s
 	return true, nil
 }
 
-// Cleanup removes the bypass anchor on shutdown/restart. It intentionally does NOT
-// call ReleaseToken or `pfctl -X` / `pfctl -d` so persistent PF enable tokens survive
-// daemon restarts and upgrades without refcount leaks.
+func (p *PFCoordinator) flushPolicyAndLegacyLocked(ctx context.Context) {
+	for _, tbl := range []string{TableVPNBypassPinned, TableVPNBypassIPs, TableVPNBypassCDN, TableDoHPinnedIPs} {
+		_, _ = p.runPFCTL(ctx, "", "-a", PolicyAnchorName, "-t", tbl, "-T", "flush")
+	}
+	_, _ = p.runPFCTL(ctx, "", "-a", PolicyAnchorName, "-F", "all")
+	_, _ = p.runPFCTL(ctx, "", "-a", LegacyDirectBypassAnchor, "-F", "all")
+}
+
+// Cleanup flushes both `co.directroute/policy` (tables + rules) and legacy `dr_bypass`
+// on shutdown/startup sweep. It intentionally does NOT call ReleaseToken or `pfctl -X` /
+// `pfctl -d` so persistent PF enable tokens survive daemon restarts and upgrades without
+// refcount leaks or orphaned Fail-Closed block rules.
 func (p *PFCoordinator) Cleanup(ctx context.Context) {
-	_ = p.runner.RemoveBypassAnchor(ctx)
+	p.mu.Lock()
+	r := p.runner
+	cr := p.cmdRunner
+	_, isSysRun := r.(SystemPFRunner)
+	_, isSysCmd := cr.(SystemPFRunner)
+	p.mu.Unlock()
+
+	switch {
+	case cr != nil && !isSysCmd:
+		if !isSysRun {
+			_ = r.RemoveBypassAnchor(ctx)
+		}
+		p.pfMu.Lock()
+		p.flushPolicyAndLegacyLocked(ctx)
+		p.pfMu.Unlock()
+	case isSysRun:
+		p.pfMu.Lock()
+		p.flushPolicyAndLegacyLocked(ctx)
+		p.pfMu.Unlock()
+	default:
+		_ = r.RemoveBypassAnchor(ctx)
+	}
 	p.mu.Lock()
 	changed := p.anchorInstalled
 	p.anchorInstalled = false
 	p.installedPhyIF = ""
+	p.activeMode = ""
 	p.epermBackoffIdx = 0
 	p.epermNextAllowed = time.Time{}
 	active, amn := p.active, p.amnAnchor

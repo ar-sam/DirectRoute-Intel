@@ -668,3 +668,96 @@ func containsAddr(list []netip.Addr, target netip.Addr) bool {
 	}
 	return false
 }
+
+func TestCleanupFlushesPolicyAndLegacyWithoutReleasingToken(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "pf.token")
+	lockPath := filepath.Join(dir, "pf.token.lock")
+
+	const liveTok = "18000000000000000099"
+	if err := os.WriteFile(tokenPath, []byte(liveTok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakePFCommandRunner{
+		handler: func(_ string, args []string) (PFCommandResult, error) {
+			joined := strings.Join(args, " ")
+			if joined == "-s References" {
+				return PFCommandResult{Stdout: "1 100 pfctl token " + liveTok + "\n"}, nil
+			}
+			if strings.HasPrefix(joined, "-X ") || joined == "-d" {
+				t.Fatalf("Cleanup must NEVER call %q", joined)
+			}
+			return PFCommandResult{}, nil
+		},
+	}
+
+	coord := NewPFCoordinator(runner)
+	coord.SetTokenPaths(tokenPath, lockPath)
+	tok, adopted, err := coord.AcquireToken(ctx)
+	if err != nil || !adopted || fmt.Sprintf("%d", tok) != liveTok {
+		t.Fatalf("AcquireToken adopt failed: tok=%d adopted=%v err=%v", tok, adopted, err)
+	}
+
+	if err := coord.ApplyPolicy(ctx, PolicySpec{
+		Mode:       PolicyModeFailClosed,
+		PhysicalIF: "en0",
+		UTUNName:   "utun9",
+		FakeDNSIP:  netip.MustParseAddr("198.19.0.2"),
+	}, NewBypassTable()); err != nil {
+		t.Fatalf("ApplyPolicy: %v", err)
+	}
+
+	// Clear recorded calls before Cleanup so we inspect strictly what Cleanup emits.
+	runner.mu.Lock()
+	runner.calls = nil
+	runner.mu.Unlock()
+
+	var statusNotified bool
+	coord.SetOnStatusChange(func(_, _, inst bool) {
+		if !inst {
+			statusNotified = true
+		}
+	})
+
+	coord.Cleanup(ctx)
+
+	if !statusNotified {
+		t.Fatal("expected status change notification clearing anchorInstalled")
+	}
+	if _, _, inst := coord.Snapshot(); inst {
+		t.Fatal("expected anchorInstalled=false after Cleanup")
+	}
+	if _, err := os.Stat(tokenPath); err != nil {
+		t.Fatalf("expected pf.token preserved across Cleanup, got err=%v", err)
+	}
+	rawTok, err := os.ReadFile(tokenPath)
+	if err != nil || strings.TrimSpace(string(rawTok)) != liveTok {
+		t.Fatalf("expected token file intact (%s), got %q err=%v", liveTok, string(rawTok), err)
+	}
+
+	calls := runner.snapshotCalls()
+	var sawPolicyFlush, sawLegacyFlush bool
+	flushedTables := make(map[string]bool)
+	for _, c := range calls {
+		joined := strings.Join(c.args, " ")
+		switch joined {
+		case "-a co.directroute/policy -F all":
+			sawPolicyFlush = true
+		case "-a dr_bypass -F all":
+			sawLegacyFlush = true
+		default:
+			for _, tbl := range []string{TableVPNBypassPinned, TableVPNBypassIPs, TableVPNBypassCDN, TableDoHPinnedIPs} {
+				if joined == fmt.Sprintf("-a co.directroute/policy -t %s -T flush", tbl) {
+					flushedTables[tbl] = true
+				}
+			}
+		}
+	}
+	if !sawPolicyFlush || !sawLegacyFlush || len(flushedTables) != 4 {
+		t.Fatalf("Cleanup missing expected flushes (policy=%v legacy=%v tables=%v): %+v",
+			sawPolicyFlush, sawLegacyFlush, flushedTables, calls)
+	}
+}
+
