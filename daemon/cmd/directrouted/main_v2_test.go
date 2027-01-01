@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -142,5 +143,34 @@ func TestIPCContractJSONFieldNames(t *testing.T) {
 	}
 	if ep.VPNBypassScanOK == nil || *ep.VPNBypassScanOK != false || !slices.Equal(ep.DiscoveredVPNBypassDomains, []string{"a.vpn.org"}) {
 		t.Fatalf("unexpected EnableParams decode: %+v", ep)
+	}
+}
+
+func TestCustomDoHBootstrapIPSyncedToPFPinnedIPs(t *testing.T) {
+	ctx := context.Background()
+	app, err := NewDaemonApp("", UninstallPaths{})
+	if err != nil {
+		t.Fatalf("NewDaemonApp: %v", err)
+	}
+	customIP := "94.140.14.14"
+	if err := app.ApplyRuntimeOptions(ctx, ipc.RuntimeOptions{
+		CustomDoHBootstrapIP: &customIP,
+	}); err != nil {
+		t.Fatalf("ApplyRuntimeOptions CustomDoHBootstrapIP: %v", err)
+	}
+	want := netip.MustParseAddr(customIP)
+	if !slices.Contains(app.sm.DoHPinnedIPs(), want) {
+		t.Fatalf("expected custom DoH bootstrap IP %s synced into sm.DoHPinnedIPs(), got %v", customIP, app.sm.DoHPinnedIPs())
+	}
+
+	// Clearing CustomDoHBootstrapIP restores only default pinned IPs.
+	empty := ""
+	if err := app.ApplyRuntimeOptions(ctx, ipc.RuntimeOptions{
+		CustomDoHBootstrapIP: &empty,
+	}); err != nil {
+		t.Fatalf("ApplyRuntimeOptions clear CustomDoHBootstrapIP: %v", err)
+	}
+	if slices.Contains(app.sm.DoHPinnedIPs(), want) {
+		t.Fatalf("expected cleared custom DoH bootstrap IP %s removed from sm.DoHPinnedIPs(), got %v", customIP, app.sm.DoHPinnedIPs())
 	}
 }

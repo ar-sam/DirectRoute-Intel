@@ -300,7 +300,7 @@ func TestAdvisoryHealthNeverKillsOrDegradesTunnel(t *testing.T) {
 	sm.Enable(ctx)
 	beforeCalls := discoverCalls.Load()
 
-	// Advance past 30s warmup, then 26s of TX advancing with RX flat.
+	// Advance past 30s warmup, then continuously advance TX every 5s with RX flat (>= 25s).
 	now = now.Add(31 * time.Second)
 	tx = 200
 	sm.runHealthProbeStep(ctx)
@@ -308,11 +308,13 @@ func TestAdvisoryHealthNeverKillsOrDegradesTunnel(t *testing.T) {
 		t.Fatal("should not report stalled on first sample")
 	}
 
-	now = now.Add(26 * time.Second)
-	tx = 400
-	sm.runHealthProbeStep(ctx)
+	for i := 1; i <= 6; i++ {
+		now = now.Add(5 * time.Second)
+		tx += 50
+		sm.runHealthProbeStep(ctx)
+	}
 	if !sm.VPNStalled() {
-		t.Fatal("expected VPNStalled() == true after 26s TX advancing with RX flat")
+		t.Fatal("expected VPNStalled() == true after 30s continuous TX advancing with RX flat")
 	}
 	if sm.VPNDegraded() {
 		t.Fatal("advisory mode must never mark VPNDegraded")
@@ -460,11 +462,18 @@ func TestArmedFailClosedReconnectPauseExactOrdering(t *testing.T) {
 			iPinSync, iInstallCap, iApplyArmed, iKillPause, iFlushDNS, events)
 	}
 
-	// 5. Shutdown (SIGTERM) must NOT release pf.token; explicit Disable MUST flush policy + dr_bypass + release token.
+	// 5. Shutdown (SIGTERM) MUST flush co.directroute/policy + legacy dr_bypass WITHOUT releasing pf.token;
+	//    explicit Disable MUST flush policy + dr_bypass AND release token via pfctl -X.
 	pfr.mu.Lock()
 	events = nil
 	pfr.mu.Unlock()
 	sm.Shutdown(ctx)
+	if indexMatching(events, "-a co.directroute/policy -F all") < 0 {
+		t.Fatalf("Shutdown must flush co.directroute/policy to avoid lockout on restart, got %v", events)
+	}
+	if indexMatching(events, "-a dr_bypass -F all") < 0 {
+		t.Fatalf("Shutdown must flush legacy dr_bypass, got %v", events)
+	}
 	if indexMatching(events, "pfctl -X") >= 0 {
 		t.Fatalf("Shutdown must NOT release pf.token, got %v", events)
 	}
