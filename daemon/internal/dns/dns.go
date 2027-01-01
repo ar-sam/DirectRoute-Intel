@@ -727,11 +727,13 @@ type PhysicalDoHResolver struct {
 	dohClients    map[dohEndpoint]*dohPooledClient
 	dotConns      map[dotEndpoint]*dotConn
 	udpFallback   []netip.AddrPort
-	dohBreaker    breakerState
-	dotBreaker    breakerState
-	aCache        map[string]aCacheEntry
-	inflight      map[string]*inflightCall
-	cooldownSteps []time.Duration
+	dohBreaker       breakerState
+	dotBreaker       breakerState
+	bypassDoHBreaker *BypassDoHBreaker
+	fakeDNSIP        netip.Addr
+	aCache           map[string]aCacheEntry
+	inflight         map[string]*inflightCall
+	cooldownSteps    []time.Duration
 
 	nowFn       func() time.Time
 	headStart   time.Duration
@@ -740,21 +742,54 @@ type PhysicalDoHResolver struct {
 
 func NewPhysicalDoHResolver(dialer DirectDialer, phyDNS []netip.Addr) *PhysicalDoHResolver {
 	r := &PhysicalDoHResolver{
-		dialer:        dialer,
-		sessionCache:  tls.NewLRUClientSessionCache(64),
-		dohEndpoints:  defaultDoHEndpoints(),
-		dotEndpoints:  defaultDoTEndpoints(),
-		dohClients:    make(map[dohEndpoint]*dohPooledClient),
-		dotConns:      make(map[dotEndpoint]*dotConn),
-		aCache:        make(map[string]aCacheEntry),
-		inflight:      make(map[string]*inflightCall),
-		cooldownSteps: breakerCooldownSteps,
-		nowFn:         time.Now,
-		headStart:     defaultHeadStart,
-		totalBudget:   defaultResolveBudget,
+		dialer:           dialer,
+		sessionCache:     tls.NewLRUClientSessionCache(64),
+		dohEndpoints:     defaultDoHEndpoints(),
+		dotEndpoints:     defaultDoTEndpoints(),
+		dohClients:       make(map[dohEndpoint]*dohPooledClient),
+		dotConns:         make(map[dotEndpoint]*dotConn),
+		bypassDoHBreaker: NewBypassDoHBreaker(),
+		aCache:           make(map[string]aCacheEntry),
+		inflight:         make(map[string]*inflightCall),
+		cooldownSteps:    breakerCooldownSteps,
+		nowFn:            time.Now,
+		headStart:        defaultHeadStart,
+		totalBudget:      defaultResolveBudget,
 	}
 	r.SetPhysicalDNS(phyDNS)
 	return r
+}
+
+func (r *PhysicalDoHResolver) ensureBypassBreaker() *BypassDoHBreaker {
+	r.mu.Lock()
+	if r.bypassDoHBreaker == nil {
+		r.bypassDoHBreaker = NewBypassDoHBreaker()
+	}
+	br := r.bypassDoHBreaker
+	r.mu.Unlock()
+	return br
+}
+
+// BypassDoHBreaker returns the dedicated circuit breaker used for VPN bypass DoH/DoT lookups.
+func (r *PhysicalDoHResolver) BypassDoHBreaker() *BypassDoHBreaker {
+	return r.ensureBypassBreaker()
+}
+
+// SetFakeDNSIP configures the FakeDNS listen IP so bypass bogon filtering always rejects it.
+func (r *PhysicalDoHResolver) SetFakeDNSIP(ip netip.Addr) {
+	if ip.IsValid() {
+		ip = ip.Unmap()
+	}
+	r.mu.Lock()
+	r.fakeDNSIP = ip
+	r.mu.Unlock()
+}
+
+func (r *PhysicalDoHResolver) getFakeDNSIP() netip.Addr {
+	r.mu.RLock()
+	ip := r.fakeDNSIP
+	r.mu.RUnlock()
+	return ip
 }
 
 // SetPolicy attaches the policy engine so ResolveDirect honors per-rule dnsMode overrides.
@@ -895,12 +930,15 @@ func (r *PhysicalDoHResolver) SetPhysicalDNS(phyDNS []netip.Addr) {
 	r.mu.Unlock()
 }
 
-// ResetBreakers closes both DoH and DoT circuit breakers and refreshes pooled connections
+// ResetBreakers closes DoH, DoT, and bypass DoH circuit breakers and refreshes pooled connections
 // (e.g. on physical link/gateway change).
 func (r *PhysicalDoHResolver) ResetBreakers() {
 	r.mu.Lock()
 	r.dohBreaker.reset()
 	r.dotBreaker.reset()
+	if r.bypassDoHBreaker != nil {
+		r.bypassDoHBreaker.Reset()
+	}
 	r.closePoolsLocked()
 	r.mu.Unlock()
 }
@@ -1745,6 +1783,17 @@ func (r *PhysicalDoHResolver) queryUDP(ctx context.Context, ep netip.AddrPort, w
 	return buf[:n], nil
 }
 
+type bypassAFlight struct {
+	done  chan struct{}
+	hasV4 bool
+	err   error
+}
+
+type bypassLastV4Entry struct {
+	hasV4     bool
+	expiresAt time.Time
+}
+
 // Server handles DNS queries using the policy engine, Fake-IP pool, and direct upstream resolver.
 type Server struct {
 	policy   *policy.Engine
@@ -1755,19 +1804,26 @@ type Server struct {
 	hasPhysicalIPv6 atomic.Bool
 	hasVPNIPv6      atomic.Bool
 	onQuery         atomic.Pointer[func(qname string, action policy.Action, dohSuspected bool)]
-	restrictedState atomic.Bool // true during Grace / FailClosed (adaptive Fake-IP TTL = 1s)
+	restrictedState atomic.Bool   // true during Grace / FailClosed (adaptive Fake-IP TTL = 1s)
+	gatekeeperMode  atomic.Uint32 // GatekeeperMode
 
 	mu                         sync.Mutex
 	forwardFn                  ForwardFunc
 	vpnRealIPFn                VPNRealIPFunc
+	onBypassIPsResolved        func(domain string, ips []netip.Addr, isCDN bool, ttl uint32) error
+	fakeDNSIP                  netip.Addr
 	vpnDNSMode                 string
 	vpnBypassDomains           map[string]struct{}
 	autonomousVPNBypassDomains map[string]struct{}
 	autonomousVPNBypassIPs     map[netip.Addr]struct{}
 	learnedVPNBypass           *LearnedVPNBypassSet
+	bypassAFlights             map[string]*bypassAFlight
+	bypassLastV4               map[string]bypassLastV4Entry
 	lastDNSFlush               time.Time
 	lastBlockWarn              time.Time
 	blockDropCount             uint64
+	lastNonNoErrorWarn         map[string]time.Time
+	nonNoErrorCount            map[string]uint64
 	flushDNSFn                 func()
 	nowFn                      func() time.Time
 	udpConn                    net.PacketConn
@@ -1781,14 +1837,113 @@ func NewServer(pol *policy.Engine, pool *FakeIPPool, upstream UpstreamResolver, 
 		pr.SetPolicy(pol)
 	}
 	return &Server{
-		policy:           pol,
-		pool:             pool,
-		upstream:         upstream,
-		logs:             logs,
-		vpnDNSMode:       VPNDNSModeFakeIP,
-		learnedVPNBypass: NewLearnedVPNBypassSet(learnedVPNBypassMaxEntries, learnedVPNBypassTTL),
-		querySem:         make(chan struct{}, maxConcurrentDNSQueries),
+		policy:             pol,
+		pool:               pool,
+		upstream:           upstream,
+		logs:               logs,
+		vpnDNSMode:         VPNDNSModeFakeIP,
+		learnedVPNBypass:   NewLearnedVPNBypassSet(learnedVPNBypassMaxEntries, learnedVPNBypassTTL),
+		bypassAFlights:     make(map[string]*bypassAFlight),
+		bypassLastV4:       make(map[string]bypassLastV4Entry),
+		lastNonNoErrorWarn: make(map[string]time.Time),
+		nonNoErrorCount:    make(map[string]uint64),
+		querySem:           make(chan struct{}, maxConcurrentDNSQueries),
 	}
+}
+
+func (s *Server) serverNow() time.Time {
+	s.mu.Lock()
+	fn := s.nowFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func rcodeLabel(rc dnsmessage.RCode) string {
+	switch rc {
+	case dnsmessage.RCodeSuccess:
+		return "NOERROR"
+	case dnsmessage.RCodeFormatError:
+		return "FORMERR"
+	case dnsmessage.RCodeServerFailure:
+		return "SERVFAIL"
+	case dnsmessage.RCodeNameError:
+		return "NXDOMAIN"
+	case dnsmessage.RCodeNotImplemented:
+		return "NOTIMP"
+	case dnsmessage.RCodeRefused:
+		return "REFUSED"
+	default:
+		return rc.String()
+	}
+}
+
+func (s *Server) warnNonNoError(contextLabel, qname string, rcode dnsmessage.RCode) {
+	if s.logs == nil || rcode == dnsmessage.RCodeSuccess {
+		return
+	}
+	now := s.serverNow()
+	rcStr := rcodeLabel(rcode)
+	key := contextLabel + ":" + rcStr
+	s.mu.Lock()
+	if s.lastNonNoErrorWarn == nil {
+		s.lastNonNoErrorWarn = make(map[string]time.Time)
+	}
+	if s.nonNoErrorCount == nil {
+		s.nonNoErrorCount = make(map[string]uint64)
+	}
+	s.nonNoErrorCount[key]++
+	last := s.lastNonNoErrorWarn[key]
+	if !last.IsZero() && now.Sub(last) < dnsBlockWarnInterval {
+		s.mu.Unlock()
+		return
+	}
+	total := s.nonNoErrorCount[key]
+	s.lastNonNoErrorWarn[key] = now
+	s.mu.Unlock()
+
+	s.logs.Warn("dns", "[WARN] non-NOERROR DNS response ctx=%s rcode=%s domain=%s total=%d", contextLabel, rcStr, qname, total)
+}
+
+// SetGatekeeperMode switches L7 Fail-Closed / Reconnect Pause DNS gatekeeping.
+func (s *Server) SetGatekeeperMode(mode GatekeeperMode) {
+	s.gatekeeperMode.Store(uint32(mode))
+}
+
+// GatekeeperMode returns the active L7 DNS gatekeeper mode.
+func (s *Server) GatekeeperMode() GatekeeperMode {
+	return GatekeeperMode(s.gatekeeperMode.Load())
+}
+
+// SetFakeDNSIP configures the FakeDNS listen IP so bogon filtering always excludes it.
+func (s *Server) SetFakeDNSIP(ip netip.Addr) {
+	if ip.IsValid() {
+		ip = ip.Unmap()
+	}
+	s.mu.Lock()
+	s.fakeDNSIP = ip
+	s.mu.Unlock()
+	if pr, ok := s.upstream.(*PhysicalDoHResolver); ok {
+		pr.SetFakeDNSIP(ip)
+	}
+}
+
+func (s *Server) getFakeDNSIP() netip.Addr {
+	s.mu.Lock()
+	ip := s.fakeDNSIP
+	s.mu.Unlock()
+	return ip
+}
+
+// SetOnBypassIPsResolved registers the synchronous callback invoked BEFORE returning
+// a VPN bypass DNS wire reply to mDNSResponder. If the callback returns an error,
+// the DNS server replies with SERVFAIL.
+func (s *Server) SetOnBypassIPsResolved(fn func(domain string, ips []netip.Addr, isCDN bool, ttl uint32) error) {
+	s.mu.Lock()
+	s.onBypassIPsResolved = fn
+	s.mu.Unlock()
 }
 
 func (s *Server) warnBlockDrop(qname string) {
@@ -1998,12 +2153,29 @@ func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, direc
 	}
 
 	qname := strings.TrimSuffix(strings.ToLower(q.Name.String()), ".")
+	gkMode := s.GatekeeperMode()
 	act := policy.ActionVPN
 	if s.policy != nil {
 		act = s.policy.Evaluate(qname, netip.Addr{})
 	}
 	if fn := s.onQuery.Load(); fn != nil && *fn != nil && qname != "" {
 		(*fn)(qname, act, IsKnownDoHHostname(qname))
+	}
+
+	// Q2: L7 Gatekeeper Mode (FailClosed / ReconnectPause) intercepts queries BEFORE
+	// normal excluded-app or Fake-IP handling.
+	if gkMode == GatekeeperModeFailClosed {
+		if !s.IsVPNBypassDomain(qname) || policy.IsProtectedLocalHost(qname) {
+			s.warnNonNoError("failClosed", qname, dnsmessage.RCodeRefused)
+			return buildEmptyResponse(hdr, q, dnsmessage.RCodeRefused)
+		}
+		return s.handleBypassGatekeeperQuery(ctx, hdr, q, qname, rawQuery, VPNBypassFailClosedMinTTLSec, VPNBypassFailClosedMaxTTLSec, "failClosed")
+	}
+	if gkMode == GatekeeperModeReconnectPause {
+		if s.IsVPNBypassDomain(qname) && !policy.IsProtectedLocalHost(qname) {
+			return s.handleBypassGatekeeperQuery(ctx, hdr, q, qname, rawQuery, ReconnectPauseMinTTLSec, ReconnectPauseMaxTTLSec, "reconnectPause")
+		}
+		return s.handleReconnectPausePassThrough(ctx, hdr, q, qname, rawQuery)
 	}
 
 	if directRealIP && !policy.IsProtectedLocalHost(qname) {
@@ -2049,23 +2221,7 @@ func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, direc
 		if q.Type == dnsmessage.TypeAAAA && !s.hasPhysicalIPv6.Load() {
 			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
 		}
-		if s.upstream != nil {
-			var resp []byte
-			var rerr error
-			if pr, ok := s.upstream.(*PhysicalDoHResolver); ok {
-				resp, rerr = pr.ResolveVPNBypassRealIP(ctx, rawQuery)
-			} else {
-				resp, rerr = s.upstream.ResolveDirect(ctx, rawQuery)
-				if rerr == nil && len(resp) > 0 {
-					resp = capWireResponseTTL(resp, VPNBypassRealIPMaxTTLSec)
-				}
-			}
-			if rerr == nil && len(resp) > 0 {
-				return resp, nil
-			}
-			return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
-		}
-		return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+		return s.resolveAndServeBypass(ctx, hdr, q, qname, rawQuery, 0, VPNBypassRealIPMaxTTLSec, "bypass")
 	}
 
 	switch act {
@@ -2166,6 +2322,266 @@ func (s *Server) HandleQueryWithMode(ctx context.Context, rawQuery []byte, direc
 	default:
 		return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
 	}
+}
+
+// handleBypassGatekeeperQuery serves allowlisted VPN bypass domains in FailClosed
+// or ReconnectPause mode with:
+//   - Single-flight A+AAAA coalescing enforcing strict IPv4-first
+//   - NODATA for HTTPS/SVCB in FailClosed to prevent ECH/hint leaks before PF insert
+//   - Complete bogon/sinkhole/FakeDNSIP validation
+//   - Synchronous onBypassIPsResolved callback BEFORE returning the wire reply
+//   - Decoupled DNS wire reply TTL clamping ([minTTL, maxTTL]).
+func (s *Server) handleBypassGatekeeperQuery(
+	ctx context.Context,
+	hdr dnsmessage.Header,
+	q dnsmessage.Question,
+	qname string,
+	rawQuery []byte,
+	minTTL, maxTTL uint32,
+	ctxLabel string,
+) ([]byte, error) {
+	switch q.Type {
+	case TypeHTTPS, TypeSVCB:
+		return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
+
+	case dnsmessage.TypeAAAA:
+		if !s.hasPhysicalIPv6.Load() {
+			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
+		}
+		// Single-flight A+AAAA coalescing: wait for any in-flight A lookup,
+		// or check the short-lived A outcome, or probe A first when AAAA arrives first.
+		hasV4, aErr := s.waitOrProbeBypassA(ctx, qname, minTTL, maxTTL, ctxLabel)
+		if errors.Is(aErr, ErrDNSSinkholed) {
+			s.warnNonNoError(ctxLabel, qname, dnsmessage.RCodeServerFailure)
+			return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+		}
+		if hasV4 {
+			// Strict IPv4-first: suppress AAAA when >=1 valid IPv4 exists.
+			return buildEmptyResponse(hdr, q, dnsmessage.RCodeSuccess)
+		}
+		return s.resolveAndServeBypass(ctx, hdr, q, qname, rawQuery, minTTL, maxTTL, ctxLabel)
+
+	case dnsmessage.TypeA:
+		resp, _, _, err := s.resolveBypassAWithFlight(ctx, hdr, q, qname, rawQuery, minTTL, maxTTL, ctxLabel)
+		return resp, err
+
+	default:
+		return s.resolveAndServeBypass(ctx, hdr, q, qname, rawQuery, minTTL, maxTTL, ctxLabel)
+	}
+}
+
+func (s *Server) resolveBypassAWithFlight(
+	ctx context.Context,
+	hdr dnsmessage.Header,
+	q dnsmessage.Question,
+	qname string,
+	rawQuery []byte,
+	minTTL, maxTTL uint32,
+	ctxLabel string,
+) ([]byte, bool, error, error) {
+	s.mu.Lock()
+	if s.bypassAFlights == nil {
+		s.bypassAFlights = make(map[string]*bypassAFlight)
+	}
+	flight := &bypassAFlight{done: make(chan struct{})}
+	if _, exists := s.bypassAFlights[qname]; !exists {
+		s.bypassAFlights[qname] = flight
+	} else {
+		// Another A lookup already owns the map slot; still track our own flight completion
+		// without overwriting the active slot.
+		flight = nil
+	}
+	s.mu.Unlock()
+
+	resp, ips, rerr := s.resolveBypassRawAndNotify(ctx, qname, rawQuery, ctxLabel)
+	hasV4 := false
+	if rerr == nil {
+		for _, ip := range ips {
+			if ip.Unmap().Is4() {
+				hasV4 = true
+				break
+			}
+		}
+	}
+
+	now := s.serverNow()
+	s.mu.Lock()
+	if s.bypassLastV4 == nil {
+		s.bypassLastV4 = make(map[string]bypassLastV4Entry)
+	}
+	if rerr == nil {
+		s.bypassLastV4[qname] = bypassLastV4Entry{
+			hasV4:     hasV4,
+			expiresAt: now.Add(bypassLastV4TTL),
+		}
+	}
+	if flight != nil {
+		flight.hasV4 = hasV4
+		flight.err = rerr
+		if cur, ok := s.bypassAFlights[qname]; ok && cur == flight {
+			delete(s.bypassAFlights, qname)
+		}
+		close(flight.done)
+	}
+	s.mu.Unlock()
+
+	if rerr != nil || len(resp) == 0 {
+		s.warnNonNoError(ctxLabel, qname, dnsmessage.RCodeServerFailure)
+		out, err := buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+		return out, false, rerr, err
+	}
+	if rc := responseRCode(resp); rc != dnsmessage.RCodeSuccess {
+		s.warnNonNoError(ctxLabel, qname, rc)
+	}
+	return clampWireResponseTTL(resp, minTTL, maxTTL), hasV4, nil, nil
+}
+
+func (s *Server) waitOrProbeBypassA(ctx context.Context, qname string, minTTL, maxTTL uint32, ctxLabel string) (bool, error) {
+	now := s.serverNow()
+	s.mu.Lock()
+	flight := s.bypassAFlights[qname]
+	cached, hasCached := s.bypassLastV4[qname]
+	if hasCached && !now.Before(cached.expiresAt) {
+		delete(s.bypassLastV4, qname)
+		hasCached = false
+	}
+	s.mu.Unlock()
+
+	if flight != nil {
+		waitTimer := time.NewTimer(bypassAWaitTimeout)
+		defer waitTimer.Stop()
+		select {
+		case <-flight.done:
+			return flight.hasV4, flight.err
+		case <-waitTimer.C:
+			return false, context.DeadlineExceeded
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	if hasCached {
+		return cached.hasV4, nil
+	}
+
+	// AAAA arrived before A: probe A first so IPv4-first policy holds.
+	name, err := dnsmessage.NewName(qname + ".")
+	if err != nil {
+		return false, err
+	}
+	aq := dnsmessage.Question{
+		Name:  name,
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	}
+	ahdr := dnsmessage.Header{ID: 0x51a0, RecursionDesired: true}
+	b := dnsmessage.NewBuilder(nil, ahdr)
+	if err := b.StartQuestions(); err != nil {
+		return false, err
+	}
+	if err := b.Question(aq); err != nil {
+		return false, err
+	}
+	aWire, err := b.Finish()
+	if err != nil {
+		return false, err
+	}
+	_, hasV4, aErr, _ := s.resolveBypassAWithFlight(ctx, ahdr, aq, qname, aWire, minTTL, maxTTL, ctxLabel)
+	if errors.Is(aErr, ErrDNSSinkholed) {
+		return false, aErr
+	}
+	return hasV4, nil
+}
+
+func (s *Server) resolveBypassRawAndNotify(ctx context.Context, qname string, rawQuery []byte, ctxLabel string) ([]byte, []netip.Addr, error) {
+	if s.upstream == nil {
+		return nil, nil, errors.New("upstream resolver unavailable")
+	}
+	fakeDNSIP := s.getFakeDNSIP()
+	var (
+		resp    []byte
+		ips     []netip.Addr
+		origTTL uint32
+		rerr    error
+	)
+	if pr, ok := s.upstream.(*PhysicalDoHResolver); ok {
+		resp, ips, origTTL, rerr = pr.ResolveVPNBypassRealIPRaw(ctx, rawQuery)
+	} else {
+		resp, rerr = s.upstream.ResolveDirect(ctx, rawQuery)
+		if rerr == nil && len(resp) > 0 {
+			ips, origTTL, rerr = ExtractValidBypassRecords(resp, fakeDNSIP)
+		}
+	}
+	if rerr != nil || len(resp) == 0 {
+		if rerr == nil {
+			rerr = errors.New("empty upstream response")
+		}
+		return nil, nil, rerr
+	}
+
+	// Re-verify all returned A/AAAA records (defense in depth) before PF callback.
+	if len(ips) > 0 {
+		isCDN := false
+		for _, ip := range ips {
+			if IsBypassBogonOrSinkholeIP(ip, fakeDNSIP) {
+				return nil, nil, ErrDNSSinkholed
+			}
+			if IsSharedCDNIP(ip) {
+				isCDN = true
+			}
+		}
+		s.mu.Lock()
+		cb := s.onBypassIPsResolved
+		s.mu.Unlock()
+		if cb != nil {
+			if cbErr := cb(qname, append([]netip.Addr(nil), ips...), isCDN, origTTL); cbErr != nil {
+				_ = ctxLabel
+				return nil, nil, cbErr
+			}
+		}
+	}
+	return resp, ips, nil
+}
+
+func (s *Server) resolveAndServeBypass(
+	ctx context.Context,
+	hdr dnsmessage.Header,
+	q dnsmessage.Question,
+	qname string,
+	rawQuery []byte,
+	minTTL, maxTTL uint32,
+	ctxLabel string,
+) ([]byte, error) {
+	resp, _, rerr := s.resolveBypassRawAndNotify(ctx, qname, rawQuery, ctxLabel)
+	if rerr != nil || len(resp) == 0 {
+		s.warnNonNoError(ctxLabel, qname, dnsmessage.RCodeServerFailure)
+		return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+	}
+	if rc := responseRCode(resp); rc != dnsmessage.RCodeSuccess {
+		s.warnNonNoError(ctxLabel, qname, rc)
+	}
+	return clampWireResponseTTL(resp, minTTL, maxTTL), nil
+}
+
+func (s *Server) handleReconnectPausePassThrough(
+	ctx context.Context,
+	hdr dnsmessage.Header,
+	q dnsmessage.Question,
+	qname string,
+	rawQuery []byte,
+) ([]byte, error) {
+	if s.upstream == nil {
+		s.warnNonNoError("reconnectPause", qname, dnsmessage.RCodeServerFailure)
+		return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+	}
+	resp, rerr := s.upstream.ResolveDirect(ctx, rawQuery)
+	if rerr != nil || len(resp) == 0 {
+		s.warnNonNoError("reconnectPause", qname, dnsmessage.RCodeServerFailure)
+		return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
+	}
+	if rc := responseRCode(resp); rc != dnsmessage.RCodeSuccess {
+		s.warnNonNoError("reconnectPause", qname, rc)
+	}
+	return clampWireResponseTTL(resp, ReconnectPauseMinTTLSec, ReconnectPauseMaxTTLSec), nil
 }
 
 // ResolveDirectA resolves real IPv4 A records for host over the physical upstream resolver,
