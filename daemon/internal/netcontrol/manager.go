@@ -673,6 +673,13 @@ func extractTUNOuterPeerIPsFromRIB(msgs []route.Message, phyIfIndex uint32, excl
 	if phyIfIndex == 0 || len(msgs) == 0 {
 		return nil
 	}
+	const rejectFlags = syscall.RTF_WASCLONED |
+		syscall.RTF_IFSCOPE |
+		syscall.RTF_REJECT |
+		syscall.RTF_BLACKHOLE |
+		syscall.RTF_LOCAL |
+		syscall.RTF_MULTICAST |
+		syscall.RTF_LLINFO
 	excl := make(map[netip.Addr]struct{}, len(exclude))
 	for _, ip := range exclude {
 		if ip.IsValid() {
@@ -686,8 +693,22 @@ func extractTUNOuterPeerIPsFromRIB(msgs []route.Message, phyIfIndex uint32, excl
 		if !ok || len(rm.Addrs) <= syscall.RTAX_DST {
 			continue
 		}
-		if (rm.Flags&syscall.RTF_HOST) == 0 || (rm.Flags&syscall.RTF_GATEWAY) == 0 || rm.Index != int(phyIfIndex) {
+		if (rm.Flags&syscall.RTF_GATEWAY) == 0 || rm.Index != int(phyIfIndex) {
 			continue
+		}
+		// Do NOT reject RTF_CLONING (0x100): real OpenVPN UGSc /32 routes carry it.
+		if (rm.Flags & rejectFlags) != 0 {
+			continue
+		}
+		// Accept either explicit RTF_HOST or an IPv4 /32 netmask (OpenVPN UGSc lacks RTF_HOST).
+		if (rm.Flags & syscall.RTF_HOST) == 0 {
+			if len(rm.Addrs) <= syscall.RTAX_NETMASK {
+				continue
+			}
+			nm, ok := rm.Addrs[syscall.RTAX_NETMASK].(*route.Inet4Addr)
+			if !ok || nm.IP != [4]byte{255, 255, 255, 255} {
+				continue
+			}
 		}
 		dstAddr, ok := rm.Addrs[syscall.RTAX_DST].(*route.Inet4Addr)
 		if !ok {
@@ -721,36 +742,60 @@ func (sm *StateMachine) extractVPNPeerIPs(snap Snapshot) []netip.Addr {
 	fn := sm.vpnPeerIPsFn
 	bootstrapIP := sm.customDoHBootstrapIP
 	fakeDNSIP := sm.fakeDNSIP
+	dohPinned := append([]netip.Addr(nil), sm.dohPinnedIPs...)
 	sm.mu.RUnlock()
 	if fn != nil {
 		return fn(snap)
 	}
+	defaults := DefaultDoHPinnedIPs()
+	exclude := make([]netip.Addr, 0, len(snap.PhysicalDNS)+len(defaults)+len(dohPinned)+3)
+	if snap.PhysicalGateway.IsValid() {
+		exclude = append(exclude, snap.PhysicalGateway)
+	}
+	exclude = append(exclude, snap.PhysicalDNS...)
+	if bootstrapIP.IsValid() {
+		exclude = append(exclude, bootstrapIP)
+	}
+	if fakeDNSIP.IsValid() {
+		exclude = append(exclude, fakeDNSIP)
+	}
+	exclude = append(exclude, defaults...)
+	exclude = append(exclude, dohPinned...)
 	if snap.ActiveVPN.Interface != nil && *snap.ActiveVPN.Interface != "" && snap.PhysicalIfIndex > 0 {
-		exclude := make([]netip.Addr, 0, len(snap.PhysicalDNS)+3)
-		if snap.PhysicalGateway.IsValid() {
-			exclude = append(exclude, snap.PhysicalGateway)
-		}
-		exclude = append(exclude, snap.PhysicalDNS...)
-		if bootstrapIP.IsValid() {
-			exclude = append(exclude, bootstrapIP)
-		}
-		if fakeDNSIP.IsValid() {
-			exclude = append(exclude, fakeDNSIP)
-		}
 		if peers := DiscoverTUNOuterPeerIPs(snap.PhysicalIfIndex, exclude...); len(peers) > 0 {
 			return peers
 		}
 	}
 	if len(snap.ProxyRemoteIPs) > 0 {
-		return append([]netip.Addr(nil), snap.ProxyRemoteIPs...)
+		excl := make(map[netip.Addr]struct{}, len(exclude))
+		for _, ip := range exclude {
+			if ip.IsValid() {
+				excl[ip.Unmap()] = struct{}{}
+			}
+		}
+		out := make([]netip.Addr, 0, len(snap.ProxyRemoteIPs))
+		for _, ip := range snap.ProxyRemoteIPs {
+			if !ip.IsValid() {
+				continue
+			}
+			if _, skip := excl[ip.Unmap()]; skip {
+				continue
+			}
+			out = append(out, ip)
+		}
+		return out
 	}
 	return nil
 }
 
-func (sm *StateMachine) pinActiveVPNPeersLocked(ctx context.Context, snap Snapshot) {
+func (sm *StateMachine) updatePinnedVPNPeers(snap Snapshot) {
 	if peers := sm.extractVPNPeerIPs(snap); len(peers) > 0 {
 		sm.bypassTable.SetPinned(peers...)
 	}
+}
+
+func (sm *StateMachine) pinActiveVPNPeersLocked(ctx context.Context, snap Snapshot) {
+	sm.updatePinnedVPNPeers(snap)
 	if err := sm.pf.SyncBypassTables(ctx, sm.bypassTable); err != nil && sm.logs != nil {
 		sm.logs.Warn("pf", "SyncBypassTables failed pinning active VPN peers: %v", err)
 	}
@@ -894,20 +939,28 @@ func (sm *StateMachine) PauseKillSwitch(ctx context.Context, duration time.Durat
 		// Fail-closed guard: install PF ReconnectPause policy BEFORE flushing capture routes,
 		// bumping transitionEpoch, starting timers, or flipping reconnectPauseActive.
 		if sm.pf != nil {
+			acquiredToken := false
 			if !wasActive {
-				if _, _, err := sm.pf.AcquireToken(ctx); err != nil {
+				_, adopted, err := sm.pf.AcquireToken(ctx)
+				if err != nil {
 					if sm.logs != nil {
 						sm.logs.Warn("pf", "AcquireToken failed entering ReconnectPause: %v (aborting pause)", err)
 					}
 					sm.reconcileMu.Unlock()
 					return
 				}
+				acquiredToken = !adopted
 				if _, err := sm.pf.EnsureRootAnchorInPFConf(ctx, pfConfPath); err != nil && sm.logs != nil {
 					sm.logs.Warn("pf", "EnsureRootAnchorInPFConf failed: %v", err)
 				}
 				if _, err := sm.pf.EnsureLiveRootAnchor(ctx); err != nil {
 					if sm.logs != nil {
 						sm.logs.Warn("pf", "EnsureLiveRootAnchor failed entering ReconnectPause: %v (aborting pause)", err)
+					}
+					if acquiredToken {
+						if rErr := sm.pf.ReleaseToken(ctx); rErr != nil && sm.logs != nil {
+							sm.logs.Warn("pf", "ReleaseToken rollback failed after EnsureLiveRootAnchor error: %v", rErr)
+						}
 					}
 					sm.reconcileMu.Unlock()
 					return
@@ -916,6 +969,11 @@ func (sm *StateMachine) PauseKillSwitch(ctx context.Context, duration time.Durat
 			if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil {
 				if sm.logs != nil {
 					sm.logs.Warn("pf", "ApplyPolicy(reconnect_pause) failed: %v (keeping capture routes active)", err)
+				}
+				if acquiredToken {
+					if rErr := sm.pf.ReleaseToken(ctx); rErr != nil && sm.logs != nil {
+						sm.logs.Warn("pf", "ReleaseToken rollback failed after ApplyPolicy(reconnect_pause) error: %v", rErr)
+					}
 				}
 				sm.reconcileMu.Unlock()
 				return
@@ -2483,6 +2541,7 @@ func (sm *StateMachine) teardown(ctx context.Context, explicitDisable bool) {
 	sm.routes.FlushAll(fctx)
 	fcancel()
 	pctx, pcancel := context.WithTimeout(ctx, 1*time.Second)
+	sm.bypassTable.SetPinned()
 	if sm.pf != nil {
 		// Cleanup flushes co.directroute/policy (all 4 tables + rules) and legacy dr_bypass
 		// WITHOUT releasing pf.token so SIGTERM/restart never orphans fail-closed block rules.
@@ -2753,9 +2812,15 @@ func (sm *StateMachine) applyReconcileLocked(ctx context.Context, pfActive, amnA
 		transCB(false, snap)
 	}
 
-	// Q1 Fail-Closed -> Armed & cold-start Armed Step 1: pin active VPN outer peer IP(s) outside LRU cap + SyncBypassTables.
+	// Q1 Fail-Closed -> Armed & cold-start Armed Step 1: pin active VPN outer peer IP(s) outside LRU cap.
+	// On cold start (tables not yet created by ApplyPolicy), update in-memory only and let ApplyPolicy
+	// create+populate the persistent tables to avoid `Table does not exist` errors.
 	if pfEnabled && sm.pf != nil {
-		sm.pinActiveVPNPeersLocked(ctx, snap)
+		if wasPFFailClosed || pfInstalled {
+			sm.pinActiveVPNPeersLocked(ctx, snap)
+		} else {
+			sm.updatePinnedVPNPeers(snap)
+		}
 	}
 
 	if err := sm.routes.EnsureIfScopeRoutesWithIP(ctx, snap.PhysicalIF, snap.PhysicalGateway, vpnIF, snap.VPNIP); err != nil {

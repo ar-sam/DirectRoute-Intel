@@ -57,8 +57,20 @@ const (
 	BypassTTLMaxCDN    = 900 * time.Second
 	BypassTTLMaxDed    = 1800 * time.Second
 
-	defaultPFCTLTimeout = 2 * time.Second
+	defaultPFCTLTimeout  = 5 * time.Second
+	killStatesRetryDelay = 150 * time.Millisecond
 )
+
+type benignMissingFlushKey struct{}
+
+func withBenignMissingFlush(ctx context.Context) context.Context {
+	return context.WithValue(ctx, benignMissingFlushKey{}, true)
+}
+
+func isPFMissingTableOrAnchor(stderr string) bool {
+	return strings.Contains(stderr, "Table does not exist") ||
+		strings.Contains(stderr, "Anchor does not exist")
+}
 
 var (
 	pfTokenLineRe = regexp.MustCompile(`(?m)^\s*Token\s*:\s*(\d+)\s*$`)
@@ -149,7 +161,11 @@ func runSystemPFCTL(ctx context.Context, logger PFLogFn, stdin string, args ...s
 		ExitCode: exitCode,
 		Duration: dur,
 	}
-	emitPFLog(logger, args, exitCode, res.Stderr, dur, err)
+	logErr := err
+	if err != nil && ctx.Value(benignMissingFlushKey{}) != nil && isPFMissingTableOrAnchor(res.Stderr) {
+		logErr = nil
+	}
+	emitPFLog(logger, args, exitCode, res.Stderr, dur, logErr)
 	return res, err
 }
 
@@ -193,11 +209,12 @@ func (s SystemPFRunner) InstallBypassAnchor(ctx context.Context, phyIF string, d
 }
 
 func (s SystemPFRunner) RemoveBypassAnchor(ctx context.Context) error {
+	fctx := withBenignMissingFlush(ctx)
 	for _, tbl := range []string{TableVPNBypassPinned, TableVPNBypassIPs, TableVPNBypassCDN, TableDoHPinnedIPs} {
-		_, _ = s.RunPFCTL(ctx, "", "-a", PolicyAnchorName, "-t", tbl, "-T", "flush")
+		_, _ = s.RunPFCTL(fctx, "", "-a", PolicyAnchorName, "-t", tbl, "-T", "flush")
 	}
-	_, _ = s.RunPFCTL(ctx, "", "-a", PolicyAnchorName, "-F", "all")
-	_, _ = s.RunPFCTL(ctx, "", "-a", LegacyDirectBypassAnchor, "-F", "all")
+	_, _ = s.RunPFCTL(fctx, "", "-a", PolicyAnchorName, "-F", "all")
+	_, _ = s.RunPFCTL(fctx, "", "-a", LegacyDirectBypassAnchor, "-F", "all")
 	return nil
 }
 
@@ -1357,7 +1374,11 @@ func (p *PFCoordinator) runPFCTL(ctx context.Context, stdin string, args ...stri
 	res, err := cr.RunPFCTL(ctx, stdin, args...)
 	if !isSys {
 		// SystemPFRunner already logs inside RunPFCTL; avoid double logging.
-		emitPFLog(logger, args, res.ExitCode, res.Stderr, res.Duration, err)
+		logErr := err
+		if err != nil && ctx.Value(benignMissingFlushKey{}) != nil && isPFMissingTableOrAnchor(res.Stderr) {
+			logErr = nil
+		}
+		emitPFLog(logger, args, res.ExitCode, res.Stderr, res.Duration, logErr)
 	}
 	return res, err
 }
@@ -1601,6 +1622,7 @@ func (p *PFCoordinator) replaceTableLocked(ctx context.Context, tableName string
 
 // SyncBypassTables explicitly replaces all three VPN bypass tables in `co.directroute/policy`.
 // Snapshots `bt` before acquiring `pfMu` so no network/DNS I/O or table lock inversion occurs.
+// Attempts all three tables without short-circuiting on the first error.
 func (p *PFCoordinator) SyncBypassTables(ctx context.Context, bt *BypassTable) error {
 	if bt == nil {
 		return nil
@@ -1608,13 +1630,10 @@ func (p *PFCoordinator) SyncBypassTables(ctx context.Context, bt *BypassTable) e
 	snap := bt.Snapshot()
 	p.pfMu.Lock()
 	defer p.pfMu.Unlock()
-	if err := p.replaceTableLocked(ctx, TableVPNBypassPinned, snap.PinnedCIDRs()); err != nil {
-		return err
-	}
-	if err := p.replaceTableLocked(ctx, TableVPNBypassIPs, snap.DedicatedCIDRs()); err != nil {
-		return err
-	}
-	return p.replaceTableLocked(ctx, TableVPNBypassCDN, snap.CDNCIDRs())
+	errPinned := p.replaceTableLocked(ctx, TableVPNBypassPinned, snap.PinnedCIDRs())
+	errDed := p.replaceTableLocked(ctx, TableVPNBypassIPs, snap.DedicatedCIDRs())
+	errCDN := p.replaceTableLocked(ctx, TableVPNBypassCDN, snap.CDNCIDRs())
+	return errors.Join(errPinned, errDed, errCDN)
 }
 
 // SyncSingleBypassTable replaces one table (`vpn_bypass_pinned`, `vpn_bypass_ips`, `vpn_bypass_cdn`, or `doh_pinned_ips`).
@@ -1637,6 +1656,7 @@ func (p *PFCoordinator) PurgeIPv6AndSync(ctx context.Context, bt *BypassTable) (
 }
 
 // KillStatesByLabel kills all PF states matching the given label (`pfctl -k label -k <label>`).
+// Retries once after a short delay on transient timeout/error so pause-era states aren't left alive.
 func (p *PFCoordinator) KillStatesByLabel(ctx context.Context, label string) error {
 	lbl := strings.TrimSpace(label)
 	if !pfLabelRe.MatchString(lbl) {
@@ -1645,29 +1665,51 @@ func (p *PFCoordinator) KillStatesByLabel(ctx context.Context, label string) err
 	p.pfMu.Lock()
 	defer p.pfMu.Unlock()
 	res, err := p.runPFCTL(ctx, "", "-k", "label", "-k", lbl)
-	if err != nil {
-		return fmt.Errorf("pfctl -k label -k %s: %w (%s)", lbl, err, strings.TrimSpace(res.Stderr))
+	if err == nil {
+		return nil
 	}
-	return nil
+	if ctx.Err() == nil {
+		timer := time.NewTimer(killStatesRetryDelay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("pfctl -k label -k %s: %w (%s)", lbl, err, strings.TrimSpace(res.Stderr))
+		}
+		res2, err2 := p.runPFCTL(ctx, "", "-k", "label", "-k", lbl)
+		if err2 == nil {
+			return nil
+		}
+		res, err = res2, err2
+	}
+	return fmt.Errorf("pfctl -k label -k %s: %w (%s)", lbl, err, strings.TrimSpace(res.Stderr))
+}
+
+func (p *PFCoordinator) flushQuietLocked(ctx context.Context, args ...string) error {
+	fctx := withBenignMissingFlush(ctx)
+	res, err := p.runPFCTL(fctx, "", args...)
+	if err != nil && isPFMissingTableOrAnchor(res.Stderr) {
+		return nil
+	}
+	return err
 }
 
 // FlushPolicyAnchor flushes all rules and persistent tables inside `co.directroute/policy`.
+// Missing table/anchor errors are treated as benign no-ops (without WARN logs).
 func (p *PFCoordinator) FlushPolicyAnchor(ctx context.Context) error {
 	p.pfMu.Lock()
 	defer p.pfMu.Unlock()
 	for _, tbl := range []string{TableVPNBypassPinned, TableVPNBypassIPs, TableVPNBypassCDN, TableDoHPinnedIPs} {
-		_, _ = p.runPFCTL(ctx, "", "-a", PolicyAnchorName, "-t", tbl, "-T", "flush")
+		_ = p.flushQuietLocked(ctx, "-a", PolicyAnchorName, "-t", tbl, "-T", "flush")
 	}
-	_, err := p.runPFCTL(ctx, "", "-a", PolicyAnchorName, "-F", "all")
-	return err
+	return p.flushQuietLocked(ctx, "-a", PolicyAnchorName, "-F", "all")
 }
 
 // FlushLegacyBypassAnchor flushes the legacy v1.4 `dr_bypass` anchor.
 func (p *PFCoordinator) FlushLegacyBypassAnchor(ctx context.Context) error {
 	p.pfMu.Lock()
 	defer p.pfMu.Unlock()
-	_, err := p.runPFCTL(ctx, "", "-a", LegacyDirectBypassAnchor, "-F", "all")
-	return err
+	return p.flushQuietLocked(ctx, "-a", LegacyDirectBypassAnchor, "-F", "all")
 }
 
 func hasAmnAnchor(anchors []string) bool {
@@ -1957,10 +1999,10 @@ func (p *PFCoordinator) SyncBypassAnchorIfInstalled(ctx context.Context, phyIF s
 
 func (p *PFCoordinator) flushPolicyAndLegacyLocked(ctx context.Context) {
 	for _, tbl := range []string{TableVPNBypassPinned, TableVPNBypassIPs, TableVPNBypassCDN, TableDoHPinnedIPs} {
-		_, _ = p.runPFCTL(ctx, "", "-a", PolicyAnchorName, "-t", tbl, "-T", "flush")
+		_ = p.flushQuietLocked(ctx, "-a", PolicyAnchorName, "-t", tbl, "-T", "flush")
 	}
-	_, _ = p.runPFCTL(ctx, "", "-a", PolicyAnchorName, "-F", "all")
-	_, _ = p.runPFCTL(ctx, "", "-a", LegacyDirectBypassAnchor, "-F", "all")
+	_ = p.flushQuietLocked(ctx, "-a", PolicyAnchorName, "-F", "all")
+	_ = p.flushQuietLocked(ctx, "-a", LegacyDirectBypassAnchor, "-F", "all")
 }
 
 // Cleanup flushes both `co.directroute/policy` (tables + rules) and legacy `dr_bypass`
