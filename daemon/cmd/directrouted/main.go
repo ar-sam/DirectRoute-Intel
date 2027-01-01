@@ -349,6 +349,7 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 
 	app.sm = netcontrol.NewStateMachine(routes, pf, logs, app.onArm, app.onDisarm)
 	app.sm.SetAdvisoryHealth(true)
+	app.sm.SetHealthTXBytesFn(darwin.GetInterfaceTXBytes)
 	app.sm.SetPFFailClosedEnabled(os.Geteuid() == 0)
 	app.syncDoHPinnedIPs("")
 	app.sm.SetOnPolicyModeChange(func(mode netcontrol.PolicyMode) {
