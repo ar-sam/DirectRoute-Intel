@@ -116,6 +116,7 @@ type RouteTarget struct {
 	VPNDNSServers         []netip.Addr
 	VPNPIDs               []int
 	VPNTransitioning      bool
+	FailClosedDropNonDNS  bool
 	ProxyPort             int
 	ProxyPID              int
 	BlockDoH              bool
@@ -678,6 +679,7 @@ type Router struct {
 	pidOwnsSocketFn    func(darwin.ProcessIdentity, uint8, uint16, netip.Addr, uint16) bool
 	matchExcludedAppFn func(uint8, uint8, uint16, netip.Addr, uint16) (darwin.MatchedApp, bool)
 	bindDirectUDP      func(context.Context, uint32) (net.PacketConn, error)
+	dialDirectFn       func(ctx context.Context, phyIfIdx uint32, dst netip.AddrPort, timeout time.Duration) (net.Conn, error)
 	scanSF           scanSingleflight
 	browserResetNeg  *negResetLRU
 	tombstones       *socketTombstoneCache
@@ -2039,6 +2041,33 @@ func (r *Router) ingestUTUNPacket(family uint32, ipPkt []byte) {
 			return
 		}
 		proto := ipPkt[9]
+		if t := r.getTarget(); t.VPNTransitioning && t.FailClosedDropNonDNS {
+			// Q1 Fail-Closed: drop/RST ALL non-DNS packets entering utun8 so cached Fake-IPs
+			// never hang or leak. Allow only UDP/TCP port 53 to reach the local DNS Gatekeeper.
+			if proto == 17 && len(ipPkt) >= ihl+8 {
+				dstPort := binary.BigEndian.Uint16(ipPkt[ihl+2 : ihl+4])
+				if dstPort != 53 {
+					if dstPort == 443 {
+						if unreach := BuildICMPv4PortUnreachable(ipPkt); unreach != nil {
+							r.writeRawUTUNPacket(syscall.AF_INET, unreach)
+						}
+					}
+					return
+				}
+			} else if proto == 6 && len(ipPkt) >= ihl+20 {
+				dstPort := binary.BigEndian.Uint16(ipPkt[ihl+2 : ihl+4])
+				if dstPort != 53 {
+					if (ipPkt[ihl+13] & 0x04) == 0 {
+						if rst := BuildIPv4TCPRST(ipPkt); rst != nil {
+							r.writeRawUTUNPacket(syscall.AF_INET, rst)
+						}
+					}
+					return
+				}
+			} else {
+				return
+			}
+		}
 		if proto == 50 {
 			// IPsec ESP bypass (kernel/nesessionmanager/racoon): pass unconditionally via en0.
 			t := r.getTarget()
@@ -2144,6 +2173,14 @@ func (r *Router) ingestUTUNPacket(family uint32, ipPkt []byte) {
 			v6SrcPort = binary.BigEndian.Uint16(ipPkt[40:42])
 			v6DstPort = binary.BigEndian.Uint16(ipPkt[42:44])
 		}
+		if t.VPNTransitioning && t.FailClosedDropNonDNS {
+			if (v6Proto != syscall.IPPROTO_UDP && v6Proto != syscall.IPPROTO_TCP) || v6DstPort != 53 {
+				if unreach := BuildICMPv6Unreachable(ipPkt); unreach != nil {
+					r.writeRawUTUNPacket(syscall.AF_INET6, unreach)
+				}
+				return
+			}
+		}
 		act, _, _ := r.evaluateFlowAction("", dstIP, syscall.AF_INET6, v6Proto, v6SrcPort, dstIP, v6DstPort)
 		allowed := (act == policy.ActionDirect && t.HasPhysicalIPv6) || (act == policy.ActionVPN && t.VPNHasIPv6)
 		if !allowed {
@@ -2216,10 +2253,10 @@ func (r *Router) dialUpstreamTCPWithMode(flowCtx context.Context, t RouteTarget,
 			}
 			return r.dialTCPDirectCandidates(t, ips, dstPort)
 		}
-		if r.egress == nil || t.PhyIfIndex == 0 {
+		if (r.egress == nil && r.dialDirectFn == nil) || t.PhyIfIndex == 0 {
 			return nil, errors.New("no physical egress")
 		}
-		return r.dialTCPDirectWithPF(t, dialAP)
+		return r.dialTCPDirectWithPFLogged(t, dialAP, 5*time.Second, "directRaw")
 	}
 
 	// ActionVPN
@@ -2371,9 +2408,10 @@ func (r *Router) handleTCPForward(req *tcp.ForwarderRequest) {
 
 	// Fast-accept path when local handling or TLS ClientHello SNI peek is required:
 	// - Port 53 local DNS responder
-	// - Non-Fake-IP sockets owned by VPN daemon PIDs
-	// - Non-Fake-IP TLS (443/8443) requiring SNI peek before policy evaluation
-	needsEarlyAccept := dstPort == 53 || vpnOwnedRaw || (!isFakeIP && (dstPort == 443 || dstPort == 8443))
+	// - Non-Fake-IP TLS (443/8443) requiring SNI peek before policy evaluation (for non-vpnOwnedRaw flows)
+	// vpnOwnedRaw flows now use the deferred-handshake path so upstream dial failures produce
+	// a clean SYN-RST instead of a post-16B "Connection reset by peer".
+	needsEarlyAccept := dstPort == 53 || (!vpnOwnedRaw && !isFakeIP && (dstPort == 443 || dstPort == 8443))
 
 	if needsEarlyAccept {
 		var wq waiter.Queue
@@ -2399,12 +2437,12 @@ func (r *Router) handleTCPForward(req *tcp.ForwarderRequest) {
 		return
 	}
 
-	// Deferred-handshake path (Fake-IP flows including TLS 443/8443, and non-TLS raw IPs):
+	// Deferred-handshake path (vpnOwnedRaw flows, Fake-IP flows including TLS 443/8443, and non-TLS raw IPs):
 	// Resolve & dial upstream BEFORE completing the gVisor 3-way TCP handshake so any upstream
 	// DNS/dial failure returns a clean SYN-RST instead of a mid-TLS connection reset by peer.
 	// Dispatch off utunReadLoop behind a bounded semaphore so a stalled flow cannot stall all traffic.
 	defer func() { releaseFake() }()
-	if t.BlockDoH && (dstPort == 443 || dstPort == 853) && dns.IsKnownDoHHostname(fakeDomain) {
+	if !vpnOwnedRaw && t.BlockDoH && (dstPort == 443 || dstPort == 853) && dns.IsKnownDoHHostname(fakeDomain) {
 		r.removeTCPFlow(flowKey)
 		req.Complete(true)
 		return
@@ -2445,29 +2483,51 @@ func (r *Router) handleTCPForward(req *tcp.ForwarderRequest) {
 		}
 		defer releaseSem()
 
-		act, matchedApp, isExcluded := r.evaluateFlowAction(fakeDomain, evalIP, syscall.AF_INET, syscall.IPPROTO_TCP, id.RemotePort, dstIP, dstPort)
-		if act == policy.ActionBlock {
-			r.removeTCPFlow(flowKey)
-			req.Complete(true)
-			return
-		}
-
-		rc := r.routeClassFor(act, t, false)
-		classCtx, classEpoch := r.epochContextForClass(rc)
-		flowCtx, flowCancel := context.WithCancel(classCtx)
-		r.markTCPFlowDialing(flowKey, fakeDomain, evalIP, act, flowCancel)
-		r.tcpFlowsMu.Lock()
-		if st, ok := r.activeTCPFlows[flowKey]; ok {
-			st.routeClass = rc
-			st.egressEpoch = classEpoch
-			if isExcluded {
-				st.excludedAppID = matchedApp.AppID
-				st.excludedDNSMode = matchedApp.DNSMode
+		var (
+			upConn     net.Conn
+			err        error
+			flowCtx    context.Context
+			flowCancel context.CancelFunc
+		)
+		if vpnOwnedRaw {
+			if t.ProxyPID > 0 && t.VPNIfIndex == 0 && dstPort != 53 && t.OnProxyPeerDiscovered != nil && !dns.IsKnownDoHBootstrapIP(dstIP) {
+				go t.OnProxyPeerDiscovered(dstIP)
 			}
-		}
-		r.tcpFlowsMu.Unlock()
+			flowCtx, flowCancel = context.WithCancel(r.getDirectEpochCtx())
+			r.markTCPFlowDialing(flowKey, "", dstIP, policy.ActionDirect, flowCancel)
+			r.tcpFlowsMu.Lock()
+			if st, ok := r.activeTCPFlows[flowKey]; ok {
+				st.routeClass = RouteDirect
+				st.egressEpoch = r.currentDirectEpoch()
+				st.vpnOwned = true
+			}
+			r.tcpFlowsMu.Unlock()
+			upConn, err = r.dialTCPDirectWithPFLogged(t, netip.AddrPortFrom(dstIP, dstPort), 5*time.Second, "vpnOwnedRaw")
+		} else {
+			act, matchedApp, isExcluded := r.evaluateFlowAction(fakeDomain, evalIP, syscall.AF_INET, syscall.IPPROTO_TCP, id.RemotePort, dstIP, dstPort)
+			if act == policy.ActionBlock {
+				r.removeTCPFlow(flowKey)
+				req.Complete(true)
+				return
+			}
 
-		upConn, err := r.dialUpstreamTCPWithMode(flowCtx, t, act, isFakeIP, fakeDomain, dstIP, dstPort, matchedApp.DNSMode, isExcluded)
+			rc := r.routeClassFor(act, t, false)
+			classCtx, classEpoch := r.epochContextForClass(rc)
+			flowCtx, flowCancel = context.WithCancel(classCtx)
+			r.markTCPFlowDialing(flowKey, fakeDomain, evalIP, act, flowCancel)
+			r.tcpFlowsMu.Lock()
+			if st, ok := r.activeTCPFlows[flowKey]; ok {
+				st.routeClass = rc
+				st.egressEpoch = classEpoch
+				if isExcluded {
+					st.excludedAppID = matchedApp.AppID
+					st.excludedDNSMode = matchedApp.DNSMode
+				}
+			}
+			r.tcpFlowsMu.Unlock()
+
+			upConn, err = r.dialUpstreamTCPWithMode(flowCtx, t, act, isFakeIP, fakeDomain, dstIP, dstPort, matchedApp.DNSMode, isExcluded)
+		}
 		if err != nil {
 			flowCancel()
 			r.removeTCPFlow(flowKey)
@@ -2542,7 +2602,7 @@ func (r *Router) relayTCPFlowWithOwnership(flowKey tcpFlowKey, clientConn net.Co
 				go t.OnProxyPeerDiscovered(dstIP)
 			}
 			r.setTCPFlowDecision(flowKey, "", dstIP, policy.ActionDirect, true)
-			upConn, err := r.dialTCPDirectWithPF(t, netip.AddrPortFrom(dstIP, dstPort))
+			upConn, err := r.dialTCPDirectWithPFLogged(t, netip.AddrPortFrom(dstIP, dstPort), 5*time.Second, "vpnOwnedRaw")
 			if err != nil {
 				return
 			}
@@ -2561,7 +2621,7 @@ func (r *Router) relayTCPFlowWithOwnership(flowKey tcpFlowKey, clientConn net.Co
 			if ds := r.getDNS(); ds != nil && ds.IsVPNBypassIP(dstIP) {
 				if r.policy == nil || r.policy.Evaluate("", dstIP) != policy.ActionBlock {
 					r.setTCPFlowDecision(flowKey, "", dstIP, policy.ActionDirect, true)
-					upConn, err := r.dialTCPDirectWithPF(t, netip.AddrPortFrom(dstIP, dstPort))
+					upConn, err := r.dialTCPDirectWithPFLogged(t, netip.AddrPortFrom(dstIP, dstPort), 5*time.Second, "vpnBypassIP")
 					if err != nil {
 						return
 					}
@@ -4512,7 +4572,23 @@ func (r *Router) dialTCPDirectWithPF(t RouteTarget, dialAP netip.AddrPort) (net.
 	return r.dialTCPDirectWithPFTimeout(t, dialAP, 5*time.Second)
 }
 
+func (r *Router) dialTCPDirectWithPFLogged(t RouteTarget, dialAP netip.AddrPort, timeout time.Duration, reason string) (net.Conn, error) {
+	start := time.Now()
+	conn, err := r.dialTCPDirectWithPFTimeout(t, dialAP, timeout)
+	if err != nil {
+		elapsed := time.Since(start).Milliseconds()
+		r.warnRateLimited("vpn_raw_dial_err:"+dialAP.String(), "router", "%s direct dial failed: dst=%s phyIF=%s phyIfIdx=%d elapsed_ms=%d err=%v", reason, dialAP, t.PhyIFName, t.PhyIfIndex, elapsed, err)
+	}
+	return conn, err
+}
+
 func (r *Router) dialTCPDirectWithPFTimeout(t RouteTarget, dialAP netip.AddrPort, timeout time.Duration) (net.Conn, error) {
+	if r.dialDirectFn != nil {
+		if t.PhyIfIndex == 0 {
+			return nil, errors.New("no physical egress")
+		}
+		return r.dialDirectFn(r.ctx, t.PhyIfIndex, dialAP, timeout)
+	}
 	if r.egress == nil || t.PhyIfIndex == 0 {
 		return nil, errors.New("no physical egress")
 	}

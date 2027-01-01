@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -31,11 +32,12 @@ import (
 )
 
 const (
-	defaultEgressPath = "/Library/PrivilegedHelperTools/direct-egress"
-	defaultPIDFile    = "/var/run/co.directroute/directrouted.pid"
-	defaultErrLogPath = "/var/log/co.directroute/daemon.err.log"
-	daemonVersion     = "1.4.1"
-	maxPoisonDomains  = 16
+	defaultEgressPath      = "/Library/PrivilegedHelperTools/direct-egress"
+	defaultPIDFile         = "/var/run/co.directroute/directrouted.pid"
+	defaultErrLogPath      = "/var/log/co.directroute/daemon.err.log"
+	defaultBypassCachePath = "/Library/Application Support/DirectRoute3/discovered_bypass.json"
+	daemonVersion          = "1.4.1"
+	maxPoisonDomains       = 16
 )
 
 // Set at link time via -ldflags "-X main.pinnedAppCDHash=<40hex>"
@@ -103,14 +105,17 @@ type DaemonApp struct {
 	appBroadcastMu    sync.Mutex
 	appBroadcastTimer *time.Timer
 
-	customDoHURL         string
-	customDoTHost        string
-	customDoHBootstrapIP string
-	vpnDNSMode           string
-	vpnBypassDomains     []string
-	autonomousBypass     dns.DiscoveredVPNEndpoints
-	vpnTransitioning     bool
-	lastProxyFallbackLog time.Time
+	customDoHURL          string
+	customDoTHost         string
+	customDoHBootstrapIP  string
+	vpnDNSMode            string
+	vpnBypassDomains      []string
+	autonomousBypass      dns.DiscoveredVPNEndpoints
+	bypassCachePath       string
+	bypassCacheSeededByUI bool
+	policyMode            netcontrol.PolicyMode
+	vpnTransitioning      bool
+	lastProxyFallbackLog  time.Time
 
 	poisonMu        sync.Mutex
 	lastPoisonLogID uint64
@@ -267,18 +272,29 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 	logs := logbuf.New(1000)
 	routes := netcontrol.NewRouteManager(nil)
 	pf := netcontrol.NewPFCoordinator(nil)
+	pfLogFn := func(args []string, exitCode int, stderr string, dur time.Duration, err error) {
+		if err != nil {
+			logs.Warn("pf", "pfctl %v exit=%d dur=%dms err=%v stderr=%s", args, exitCode, dur.Milliseconds(), err, stderr)
+		} else {
+			logs.Info("pf", "pfctl %v exit=%d dur=%dms", args, exitCode, dur.Milliseconds())
+		}
+	}
+	netcontrol.SetPFLogger(pfLogFn)
+	pf.SetLogger(pfLogFn)
 
 	app := &DaemonApp{
-		startedAt:      time.Now(),
-		logs:           logs,
-		policy:         pol,
-		routes:         routes,
-		pf:             pf,
-		blockDoH:       true,
-		vpnDNSMode:     dns.VPNDNSModeRealIP,
-		uninstallPaths: uPaths,
-		shutdownCh:     make(chan struct{}),
-		appTracker:     darwin.NewAppTracker(),
+		startedAt:       time.Now(),
+		logs:            logs,
+		policy:          pol,
+		routes:          routes,
+		pf:              pf,
+		blockDoH:        true,
+		vpnDNSMode:      dns.VPNDNSModeRealIP,
+		bypassCachePath: defaultBypassCachePath,
+		policyMode:      netcontrol.PolicyModeArmed,
+		uninstallPaths:  uPaths,
+		shutdownCh:      make(chan struct{}),
+		appTracker:      darwin.NewAppTracker(),
 	}
 
 	app.appTracker.SetOnChange(func() {
@@ -332,6 +348,59 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 	})
 
 	app.sm = netcontrol.NewStateMachine(routes, pf, logs, app.onArm, app.onDisarm)
+	app.sm.SetAdvisoryHealth(true)
+	app.sm.SetPFFailClosedEnabled(os.Geteuid() == 0)
+	app.sm.SetOnPolicyModeChange(func(mode netcontrol.PolicyMode) {
+		app.mu.Lock()
+		app.policyMode = mode
+		dnsSrv := app.dnsSrv
+		app.mu.Unlock()
+		if dnsSrv != nil {
+			dnsSrv.SetGatekeeperMode(policyModeToGatekeeper(mode))
+		}
+	})
+	app.sm.SetOnPhysicalChange(func(snap netcontrol.Snapshot) {
+		var (
+			rtr          *router.Router
+			target       router.RouteTarget
+			updateTarget bool
+		)
+		app.mu.Lock()
+		app.phyIfIdx = snap.PhysicalIfIndex
+		app.lastPhyIF = snap.PhysicalIF
+		app.lastPhyGW = snap.PhysicalGateway
+		doh := app.dohRes
+		dnsSrv := app.dnsSrv
+		rtr = app.rtr
+		if rtr != nil {
+			tSnap := snap
+			if app.vpnTransitioning {
+				tSnap.VPNIfIndex = 0
+				tSnap.VPNIP = netip.Addr{}
+				tSnap.ActiveVPN.ProxyPort = nil
+			}
+			target = app.buildRouteTargetLocked(tSnap, app.blockDoH)
+			updateTarget = true
+		}
+		app.mu.Unlock()
+		if doh != nil {
+			doh.SetPhysicalDNS(snap.PhysicalDNS)
+		}
+		if dnsSrv != nil {
+			dnsSrv.SetHasPhysicalIPv6(snap.HasPhysicalIPv6)
+		}
+		if updateTarget && rtr != nil {
+			rtr.UpdateTarget(target)
+		}
+	})
+	app.sm.SetOnResetBypassDoHBreaker(func() {
+		app.mu.Lock()
+		doh := app.dohRes
+		app.mu.Unlock()
+		if doh != nil {
+			doh.BypassDoHBreaker().Reset()
+		}
+	})
 	app.sm.SetOnTransitionChange(func(transitioning bool, snap netcontrol.Snapshot) {
 		_, enabled, _, _, _, _, _, _ := app.sm.Snapshot()
 		vpnUp, ksEngaged := app.tempApexGateState(enabled, transitioning, snap)
@@ -374,7 +443,7 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 		}
 	})
 	app.sm.SetOnFailClosedEntry(func() {
-		app.refreshAutonomousVPNBypass()
+		app.seedOrRefreshAutonomousBypass()
 	})
 	app.sm.SetOnHookB1Trap(func(fakeIP netip.Addr) string {
 		app.mu.Lock()
@@ -450,9 +519,10 @@ func (a *DaemonApp) buildRouteTargetLocked(snap netcontrol.Snapshot, blockDoH bo
 		VPNIP:           snap.VPNIP,
 		VPNHasIPv6:      snap.ActiveVPN.HasIPv6,
 		VPNDNSServers:   append([]netip.Addr(nil), snap.VPNDNS...),
-		VPNPIDs:          append([]int(nil), snap.VPNPIDs...),
-		VPNTransitioning: a.vpnTransitioning,
-		ProxyPort:        proxyPort,
+		VPNPIDs:              append([]int(nil), snap.VPNPIDs...),
+		VPNTransitioning:     a.vpnTransitioning,
+		FailClosedDropNonDNS: a.vpnTransitioning && a.sm != nil && a.sm.PFFailClosedEnabled(),
+		ProxyPort:            proxyPort,
 		ProxyPID:        snap.ProxyPID,
 		BlockDoH:        blockDoH,
 		FakeDNSIP:       a.fakeCfg.GatewayIP,
@@ -487,6 +557,185 @@ func (a *DaemonApp) buildRouteTargetLocked(snap netcontrol.Snapshot, blockDoH bo
 				})
 			}
 		},
+	}
+}
+
+type bypassCacheFile struct {
+	Domains   []string `json:"domains"`
+	UpdatedAt string   `json:"updatedAt"`
+}
+
+func policyModeToGatekeeper(mode netcontrol.PolicyMode) dns.GatekeeperMode {
+	switch mode {
+	case netcontrol.PolicyModeFailClosed:
+		return dns.GatekeeperModeFailClosed
+	case netcontrol.PolicyModeReconnectPause:
+		return dns.GatekeeperModeReconnectPause
+	default:
+		return dns.GatekeeperModeOff
+	}
+}
+
+func validateDiscoveredBypassDomains(raw []string) (valid []string, rejected int) {
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		fqdn, ok := dns.ValidateBypassFQDN(item)
+		if !ok || dns.IsMultiTenantCDNDomain(fqdn) {
+			rejected++
+			continue
+		}
+		if _, dup := seen[fqdn]; dup {
+			continue
+		}
+		if len(valid) >= netcontrol.BypassGlobalCap {
+			rejected++
+			continue
+		}
+		seen[fqdn] = struct{}{}
+		valid = append(valid, fqdn)
+	}
+	return valid, rejected
+}
+
+func writeBypassCacheAtomic(path string, domains []string) error {
+	if path == "" {
+		return errors.New("empty bypass cache path")
+	}
+	dir := filepath.Dir(path)
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlinked bypass cache directory %s", dir)
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("mkdir bypass cache dir %s: %w", dir, err)
+		}
+	} else {
+		return err
+	}
+	_ = os.Chmod(dir, 0o700)
+
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlinked bypass cache file %s", path)
+	}
+
+	payload, err := json.Marshal(bypassCacheFile{
+		Domains:   append([]string(nil), domains...),
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+
+	tmpPath := filepath.Join(dir, fmt.Sprintf(".discovered_bypass.%d.%d.tmp", os.Getpid(), time.Now().UnixNano()))
+	fd, err := syscall.Open(tmpPath, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return fmt.Errorf("open temp bypass cache %s: %w", tmpPath, err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	f := os.NewFile(uintptr(fd), tmpPath)
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+func loadBypassCache(path string) (domains []string, exists bool, err error) {
+	if path == "" {
+		return nil, false, nil
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, true, fmt.Errorf("refusing symlinked bypass cache file %s", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, true, err
+	}
+	var parsed bypassCacheFile
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, true, err
+	}
+	valid, _ := validateDiscoveredBypassDomains(parsed.Domains)
+	return valid, true, nil
+}
+
+func (a *DaemonApp) seedOrRefreshAutonomousBypass() {
+	a.mu.Lock()
+	cachePath := a.bypassCachePath
+	seededByUI := a.bypassCacheSeededByUI
+	a.mu.Unlock()
+	if seededByUI {
+		return
+	}
+	if domains, exists, err := loadBypassCache(cachePath); exists {
+		if err != nil {
+			a.logs.Warn("dns", "failed to load bypass cache %s: %v", cachePath, err)
+			return
+		}
+		a.mu.Lock()
+		a.autonomousBypass.Domains = domains
+		eps := a.autonomousBypass
+		dnsSrv := a.dnsSrv
+		a.mu.Unlock()
+		if dnsSrv != nil {
+			dnsSrv.SetAutonomousVPNBypassEndpoints(eps)
+		}
+		if len(domains) == 0 {
+			a.logs.Warn("dns", "bypass cache %s contains 0 domains", cachePath)
+		} else {
+			a.logs.Info("dns", "loaded %d validated bypass domains from %s", len(domains), cachePath)
+		}
+		return
+	}
+	// One-shot cold-start migration bridge: cache file does not exist yet.
+	a.refreshAutonomousVPNBypass()
+	a.mu.Lock()
+	valid, rejected := validateDiscoveredBypassDomains(a.autonomousBypass.Domains)
+	a.autonomousBypass.Domains = valid
+	eps := a.autonomousBypass
+	dnsSrv := a.dnsSrv
+	a.mu.Unlock()
+	if dnsSrv != nil {
+		dnsSrv.SetAutonomousVPNBypassEndpoints(eps)
+	}
+	if cachePath != "" {
+		if werr := writeBypassCacheAtomic(cachePath, valid); werr != nil {
+			a.logs.Warn("dns", "failed to seed bypass cache %s: %v", cachePath, werr)
+		}
+	}
+	if len(valid) == 0 {
+		a.logs.Warn("dns", "cold-start VPN bypass discovery found 0 domains (rejected=%d ips=%d)", rejected, len(eps.IPs))
+	} else {
+		a.logs.Info("dns", "cold-start VPN bypass cache seeded: %d domains (rejected=%d ips=%d)", len(valid), rejected, len(eps.IPs))
 	}
 }
 
@@ -575,6 +824,37 @@ func (a *DaemonApp) wireDNSCallbacksLocked(dnsSrv *dns.Server) {
 	if dnsSrv == nil {
 		return
 	}
+	dnsSrv.SetFakeDNSIP(a.fakeCfg.GatewayIP)
+	dnsSrv.SetOnBypassIPsResolved(func(domain string, ips []netip.Addr, isCDN bool, ttl uint32) error {
+		bt := a.sm.BypassTable()
+		if bt == nil {
+			return nil
+		}
+		var dedIPs, cdnIPs []netip.Addr
+		for _, ip := range ips {
+			if isCDN || dns.IsSharedCDNIP(ip) {
+				cdnIPs = append(cdnIPs, ip)
+			} else {
+				dedIPs = append(dedIPs, ip)
+			}
+		}
+		dur := time.Duration(ttl) * time.Second
+		if len(dedIPs) > 0 {
+			bt.Add(domain, dedIPs, false, dur)
+		}
+		if len(cdnIPs) > 0 {
+			bt.Add(domain, cdnIPs, true, dur)
+		}
+		if a.sm.PFFailClosedEnabled() && a.pf != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := a.pf.SyncBypassTables(ctx, bt); err != nil {
+				a.logs.Warn("pf", "synchronous bypass table sync failed for %s: %v", domain, err)
+				return err
+			}
+		}
+		return nil
+	})
 	dnsSrv.SetOnQuery(func(qname string, action policy.Action, dohSuspected bool) {
 		if a.captureMgr != nil {
 			a.captureMgr.Record(capture.FlowEvent{
@@ -726,9 +1006,12 @@ func (a *DaemonApp) onArm(snap netcontrol.Snapshot) error {
 		}
 		a.dnsSrv = dns.NewServer(a.policy, a.fakePool, a.dohRes, a.logs)
 		a.dnsSrv.SetFlushDNSFunc(darwin.FlushSystemDNSCache)
+		a.dnsSrv.SetFakeDNSIP(a.fakeCfg.GatewayIP)
+		a.dnsSrv.SetGatekeeperMode(policyModeToGatekeeper(a.policyMode))
 		a.dnsSrv.SetVPNBypassDomains(a.vpnBypassDomains)
 		a.dnsSrv.SetAutonomousVPNBypassEndpoints(a.autonomousBypass)
 		a.dnsSrv.SetRestrictedState(a.vpnTransitioning)
+		a.sm.SetFakeDNSIP(a.fakeCfg.GatewayIP)
 		dnsChanged = true
 	}
 
@@ -1034,22 +1317,26 @@ func (a *DaemonApp) GetStatus(_ context.Context) ipc.DaemonStatus {
 
 	ver := daemonVersion
 	up := int(time.Since(a.startedAt).Seconds())
+	pauseActive, pauseRem := a.sm.ReconnectPauseStatus()
 	res := ipc.DaemonStatus{
-		State:                 st,
-		Enabled:               en,
-		ActiveVPN:             snap.ActiveVPN,
-		RuleCount:             a.policy.EnabledRuleCount(),
-		BlockDoH:              blockDoH,
-		StrictUnlisted:        a.policy.StrictUnlisted(),
-		PFActive:              pfActive,
-		PFAnchorInstalled:     pfInstalled,
-		LittleSnitchDetected:  snap.LittleSnitch,
-		DaemonVersion:         &ver,
-		UptimeSeconds:         &up,
-		StrictKillSwitch:      a.sm.StrictKillSwitch(),
-		TransitionGraceActive: a.sm.TransitionGraceActive(),
-		VPNDegraded:           a.sm.VPNDegraded(),
-		VPNBlockAlert:         a.sm.VPNBlockAlert(),
+		State:                      st,
+		Enabled:                    en,
+		ActiveVPN:                  snap.ActiveVPN,
+		RuleCount:                  a.policy.EnabledRuleCount(),
+		BlockDoH:                   blockDoH,
+		StrictUnlisted:             a.policy.StrictUnlisted(),
+		PFActive:                   pfActive,
+		PFAnchorInstalled:          pfInstalled,
+		LittleSnitchDetected:       snap.LittleSnitch,
+		DaemonVersion:              &ver,
+		UptimeSeconds:              &up,
+		StrictKillSwitch:           a.sm.StrictKillSwitch(),
+		TransitionGraceActive:      a.sm.TransitionGraceActive(),
+		VPNDegraded:                a.sm.VPNDegraded(),
+		VPNStalled:                 a.sm.VPNStalled(),
+		ReconnectPauseActive:       pauseActive,
+		ReconnectPauseRemainingSec: pauseRem,
+		VPNBlockAlert:              a.sm.VPNBlockAlert(),
 	}
 	a.mu.Lock()
 	dohRes := a.dohRes
@@ -1177,7 +1464,48 @@ func (a *DaemonApp) ApplyRuntimeOptions(_ context.Context, opts ipc.RuntimeOptio
 		}
 	}
 	bypassDoms := append([]string(nil), a.vpnBypassDomains...)
+	cachePath := a.bypassCachePath
+	cachedDiscoveredCount := len(a.autonomousBypass.Domains)
 	a.mu.Unlock()
+
+	if opts.DiscoveredVPNBypassDomains != nil {
+		scanOK := true
+		if opts.VPNBypassScanOK != nil {
+			scanOK = *opts.VPNBypassScanOK
+		}
+		cacheKept := false
+		if !scanOK {
+			// Preserve last-known-good 0600 cache when UI scan reports permission/read failure.
+			cacheKept = true
+			a.logs.Warn("dns", "discovered VPN bypass scanOK=false; preserving cached %d domains (userBypass=%d discoveredBypass=%d scanOK=false cacheKept=true)",
+				cachedDiscoveredCount, len(bypassDoms), len(opts.DiscoveredVPNBypassDomains))
+		} else {
+			valid, rejected := validateDiscoveredBypassDomains(opts.DiscoveredVPNBypassDomains)
+			if cachePath != "" {
+				if err := writeBypassCacheAtomic(cachePath, valid); err != nil {
+					a.logs.Warn("dns", "failed to write validated bypass cache %s: %v", cachePath, err)
+				}
+			}
+			a.mu.Lock()
+			a.autonomousBypass.Domains = valid
+			a.bypassCacheSeededByUI = true
+			eps := a.autonomousBypass
+			dnsSrv = a.dnsSrv
+			a.mu.Unlock()
+			if dnsSrv != nil {
+				dnsSrv.SetAutonomousVPNBypassEndpoints(eps)
+			}
+			a.logs.Info("dns", "updated VPN bypass cache: userBypass=%d discoveredBypass=%d rejected=%d scanOK=%v cacheKept=%v",
+				len(bypassDoms), len(valid), rejected, scanOK, cacheKept)
+		}
+	} else if opts.VPNBypassDomains != nil || opts.VPNBypassScanOK != nil {
+		scanOK := true
+		if opts.VPNBypassScanOK != nil {
+			scanOK = *opts.VPNBypassScanOK
+		}
+		a.logs.Info("dns", "runtime bypass options: userBypass=%d discoveredBypass=%d scanOK=%v cacheKept=%v",
+			len(bypassDoms), cachedDiscoveredCount, scanOK, !scanOK)
+	}
 
 	if dnsSrv != nil && opts.VPNBypassDomains != nil {
 		dnsSrv.SetVPNBypassDomains(bypassDoms)
@@ -1205,7 +1533,7 @@ func (a *DaemonApp) Enable(ctx context.Context, rules []policy.Rule, blockDoH, s
 	rtr := a.rtr
 	nextApps, appSeq, syncApps := a.takePendingExcludedAppsLocked()
 	a.mu.Unlock()
-	a.refreshAutonomousVPNBypass()
+	a.seedOrRefreshAutonomousBypass()
 	if syncApps {
 		a.syncExcludedApps(nextApps)
 		a.mu.Lock()
@@ -1425,7 +1753,8 @@ func (a *DaemonApp) Close(ctx context.Context) {
 		a.appTracker.Stop()
 	}
 	a.sm.StopWatcher()
-	a.sm.Disable(ctx)
+	// Normal SIGTERM / restart must NOT release pf.token (only explicit Disable/SelfUninstall calls ReleaseToken).
+	a.sm.Shutdown(ctx)
 
 	a.mu.Lock()
 	rtr := a.rtr
@@ -1554,7 +1883,7 @@ func runCleanup(ctx context.Context) error {
 		return err
 	}
 	app.StartupSweep(ctx)
-	app.refreshAutonomousVPNBypass()
+	app.seedOrRefreshAutonomousBypass()
 	app.Close(ctx)
 	return nil
 }
@@ -1592,7 +1921,7 @@ func main() {
 		os.Exit(1)
 	}
 	app.StartupSweep(ctx)
-	app.refreshAutonomousVPNBypass()
+	app.seedOrRefreshAutonomousBypass()
 
 	pm := darwin.NewPowerMonitor(func(ev darwin.PowerEvent) {
 		app.sm.OnPowerEvent(ctx, ev)

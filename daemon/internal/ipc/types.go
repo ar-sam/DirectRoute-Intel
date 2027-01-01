@@ -133,8 +133,11 @@ type DaemonStatus struct {
 	EncryptedDNSDegraded  bool                       `json:"encryptedDNSDegraded,omitempty"`
 	StrictKillSwitch      bool                       `json:"strictKillSwitch,omitempty"`
 	TransitionGraceActive bool                       `json:"transitionGraceActive,omitempty"`
-	VPNDegraded           bool                       `json:"vpnDegraded,omitempty"`
-	DNSWarning            *string                    `json:"dnsWarning,omitempty"`
+	VPNDegraded                bool                       `json:"vpnDegraded,omitempty"`
+	VPNStalled                 bool                       `json:"vpnStalled,omitempty"`
+	ReconnectPauseActive       bool                       `json:"reconnectPauseActive,omitempty"`
+	ReconnectPauseRemainingSec *int                       `json:"reconnectPauseRemainingSec,omitempty"`
+	DNSWarning                 *string                    `json:"dnsWarning,omitempty"`
 	VPNBlockAlert         *VPNBlockAlert             `json:"vpnBlockAlert,omitempty"`
 	ExcludedAppStatuses   []ExcludedAppRuntimeStatus `json:"excludedAppStatuses,omitempty"`
 }
@@ -157,22 +160,26 @@ type EnableParams struct {
 	CustomDoHURL         *string          `json:"customDoHURL,omitempty"`
 	CustomDoTHost        *string          `json:"customDoTHost,omitempty"`
 	CustomDoHBootstrapIP *string          `json:"customDoHBootstrapIP,omitempty"`
-	VPNBypassDomains     []string         `json:"vpnBypassDomains,omitempty"`
-	ExcludedApps         []ExcludedAppDTO `json:"excludedApps,omitempty"`
-	VPNDNSMode           *string          `json:"vpnDNSMode,omitempty"`
+	VPNBypassDomains           []string         `json:"vpnBypassDomains,omitempty"`
+	VPNBypassScanOK            *bool            `json:"vpnBypassScanOK,omitempty"`
+	DiscoveredVPNBypassDomains []string         `json:"discoveredVPNBypassDomains,omitempty"`
+	ExcludedApps               []ExcludedAppDTO `json:"excludedApps,omitempty"`
+	VPNDNSMode                 *string          `json:"vpnDNSMode,omitempty"`
 }
 
 type ApplyRulesParams struct {
-	Rules                []WireRule       `json:"rules"`
-	BlockDoH             bool             `json:"blockDoH"`
-	StrictKillSwitch     *bool            `json:"strictKillSwitch,omitempty"`
-	CustomProxyPort      *int             `json:"customProxyPort,omitempty"`
-	CustomDoHURL         *string          `json:"customDoHURL,omitempty"`
-	CustomDoTHost        *string          `json:"customDoTHost,omitempty"`
-	CustomDoHBootstrapIP *string          `json:"customDoHBootstrapIP,omitempty"`
-	VPNBypassDomains     []string         `json:"vpnBypassDomains,omitempty"`
-	ExcludedApps         []ExcludedAppDTO `json:"excludedApps,omitempty"`
-	VPNDNSMode           *string          `json:"vpnDNSMode,omitempty"`
+	Rules                      []WireRule       `json:"rules"`
+	BlockDoH                   bool             `json:"blockDoH"`
+	StrictKillSwitch           *bool            `json:"strictKillSwitch,omitempty"`
+	CustomProxyPort            *int             `json:"customProxyPort,omitempty"`
+	CustomDoHURL               *string          `json:"customDoHURL,omitempty"`
+	CustomDoTHost              *string          `json:"customDoTHost,omitempty"`
+	CustomDoHBootstrapIP       *string          `json:"customDoHBootstrapIP,omitempty"`
+	VPNBypassDomains           []string         `json:"vpnBypassDomains,omitempty"`
+	VPNBypassScanOK            *bool            `json:"vpnBypassScanOK,omitempty"`
+	DiscoveredVPNBypassDomains []string         `json:"discoveredVPNBypassDomains,omitempty"`
+	ExcludedApps               []ExcludedAppDTO `json:"excludedApps,omitempty"`
+	VPNDNSMode                 *string          `json:"vpnDNSMode,omitempty"`
 }
 
 type ProbeDirectURLParams struct {
