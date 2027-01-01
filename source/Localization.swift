@@ -122,6 +122,48 @@ enum L10n {
     )
   }
 
+  static func vpnStalledBadgeLabel(fa: Bool) -> String {
+    t(fa, "تونل بی‌صدا", "VPN Stalled")
+  }
+
+  static func vpnStalledAdvisory(fa: Bool) -> String {
+    t(
+      fa,
+      "تونل VPN پاسخ نمی‌دهد (بی‌صدا) — دوباره متصل شوید",
+      "VPN tunnel stalled (no incoming traffic) — reconnect VPN"
+    )
+  }
+
+  static func reconnectPauseBadgeLabel(remainingSec: Int?, fa: Bool) -> String {
+    if let sec = remainingSec, sec >= 0 {
+      return t(fa, "ReconnectPause (\(sec)s)", "ReconnectPause (\(sec)s)")
+    }
+    return t(fa, "ReconnectPause", "ReconnectPause")
+  }
+
+  static func reconnectPauseActiveMessage(remainingSec: Int?, fa: Bool) -> String {
+    if let sec = remainingSec, sec >= 0 {
+      return t(
+        fa,
+        "پنجره اتصال مجدد VPN فعال است (\(sec)s)",
+        "VPN Reconnect Window active (\(sec)s)"
+      )
+    }
+    return t(
+      fa,
+      "پنجره اتصال مجدد VPN فعال است",
+      "VPN Reconnect Window active"
+    )
+  }
+
+  static func reconnectVPNButtonLabel(fa: Bool) -> String {
+    t(
+      fa,
+      "اتصال مجدد VPN (60 ثانیه)",
+      "Reconnect VPN (60s)"
+    )
+  }
+
   static func appPathError(_ err: AppPathValidationError, fa: Bool) -> String {
     switch err {
     case .relativePath:

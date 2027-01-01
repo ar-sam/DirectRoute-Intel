@@ -249,6 +249,21 @@ private struct OverviewSectionView: View {
                   color: .green
                 )
               }
+              if store.daemonReachable && store.daemonStatus.vpnStalled {
+                StatusPill(
+                  label: L10n.vpnStalledBadgeLabel(fa: store.fa),
+                  color: .orange
+                )
+              }
+              if store.daemonReachable && store.daemonStatus.reconnectPauseActive {
+                StatusPill(
+                  label: L10n.reconnectPauseBadgeLabel(
+                    remainingSec: store.daemonStatus.reconnectPauseRemainingSec,
+                    fa: store.fa
+                  ),
+                  color: .orange
+                )
+              }
             }
             Text(masterStatusDescription)
               .font(.system(size: 13))
@@ -2720,6 +2735,23 @@ private struct CompatibilitySectionView: View {
               .foregroundColor(.red)
           }
 
+          if store.hasCompletedVPNBypassScan && !store.lastVPNBypassScanOK {
+            HStack(spacing: 6) {
+              Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundColor(.orange)
+              Text(
+                store.t(
+                  "دسترسی به برخی پوشه‌های پروفایل VPN ممکن نبود؛ کش قبلی سیستم حفظ شده است.",
+                  "Some VPN profile directories were unreadable (permission denied); the daemon cache was preserved."
+                )
+              )
+              .font(.system(size: 11))
+              .foregroundColor(.orange)
+              .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+
           if !store.settings.vpnBypassDomains.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
               Text(store.t("افزوده‌شده توسط کاربر:", "User-defined:"))
@@ -3351,13 +3383,8 @@ private struct AdvisoryBannersView: View {
             Button {
               Task { await store.pauseKillSwitch(durationSeconds: 60) }
             } label: {
-              Text(
-                store.t(
-                  "توقف موقت Kill Switch (۶۰ ثانیه)",
-                  "Pause Kill Switch (60s)"
-                )
-              )
-              .font(.system(size: 11, weight: .medium))
+              Text(L10n.reconnectVPNButtonLabel(fa: store.fa))
+                .font(.system(size: 11, weight: .medium))
             }
             .buttonStyle(.bordered)
 
@@ -3372,6 +3399,41 @@ private struct AdvisoryBannersView: View {
         }
         .padding(12)
         .background(Color.red.opacity(0.11))
+        .cornerRadius(10)
+      }
+
+      if store.daemonReachable && store.daemonStatus.reconnectPauseActive {
+        InfoBanner(
+          color: .orange,
+          icon: "clock.arrow.circlepath",
+          text: L10n.reconnectPauseActiveMessage(
+            remainingSec: store.daemonStatus.reconnectPauseRemainingSec,
+            fa: store.fa
+          )
+        )
+      }
+
+      if store.daemonReachable && store.daemonStatus.vpnStalled {
+        HStack(alignment: .center, spacing: 10) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .foregroundColor(.orange)
+          Text(L10n.vpnStalledAdvisory(fa: store.fa))
+            .font(.system(size: 12, weight: .medium))
+            .fixedSize(horizontal: false, vertical: true)
+          Spacer()
+          if !store.daemonStatus.reconnectPauseActive {
+            Button {
+              Task { await store.pauseKillSwitch(durationSeconds: 60) }
+            } label: {
+              Text(L10n.reconnectVPNButtonLabel(fa: store.fa))
+                .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+          }
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.14))
         .cornerRadius(10)
       }
 
