@@ -86,7 +86,7 @@ DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling)
 1. مقدار `SHA-256` بسته `DirectRoute-1.5.0.pkg` را بررسی کنید:
 
    ```text
-   50a1cba5027a0c508824a8e2a5daf3fd9042337f92c63185a25accd06d0fb6f1
+   9ebe16923caa43982f1db935203b16a2bea03a136b4b17800cc87cf24577f620
    ```
 
 2. به دلیل امضای محلی (`codesign --sign - --options runtime`)، برای نصب بدون خطای Gatekeeper در **macOS 15 تا 26**:
@@ -108,7 +108,7 @@ sudo ./tests/verify_live_leaks.sh --modes "happ-tun happ-proxy openvpn amnezia"
 ```
 
 > [!IMPORTANT]
-> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint `6/6`، `go test -p 2 -race -count=1` روی هر 10 پکیج Go شامل آزمون‌های fail-closed، انقضای wall-clock و epoch در `PauseKillSwitch`، `dr_dns_block` روی `! lo0` در `FailClosed`، `FailClosedDropNonDNS`، `TestResolveDirectCredentialFailClosed`، `DiscoverTUNOuterPeerIPs` و `BypassDoHBreaker`؛ آزمون‌های Swift `SwiftModelsTests`، `VPNConfigDiscoveryTests` و `DiscoveryV6Tests` با `-O -warnings-as-errors` و تأیید `CDHash` بسته `DirectRoute-1.5.0.pkg` با مقدار `be20be444c4e7b6dbf05e542925884282baa0502`، امضا، `otool -L`، `plutil` و `newsyslog.d`) در `tests/test_pkg_verify.py` موفق بوده‌اند. نصب ارتقایی زنده (`sudo installer`) و بررسی پایه PF/دیمن/شبکه روی ماشین هدف انجام شد؛ آزمون کامل `tcpdump` چند-VPN در `tests/verify_live_leaks.sh` نیازمند اجرای تعاملی با `sudo` کنار هر VPN فعال است.
+> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint `6/6`، `agy_inspector.py --fast`، `jscpd` با `1.84%` تکراری، `rumdl`، `agy-pub-audit --mode=release` با `0` خطا، `go test -p 2 -parallel 2 -race -count=1` روی هر 10 پکیج Go شامل پین‌کردن `UGSc` `/32` و حذف `RTF_WASCLONED`/`RTF_IFSCOPE`/`DefaultDoHPinnedIPs`، ترتیب شروع سرد جدول‌های PF، تایم‌اوت `5s` و retry روی `KillStatesByLabel`، rollback و fail-closed و انقضای wall-clock در `PauseKillSwitch`، `dr_dns_block` روی `! lo0` در `FailClosed`، `FailClosedDropNonDNS`، `TestResolveDirectCredentialFailClosed` و `BypassDoHBreaker`؛ آزمون‌های Swift `SwiftModelsTests`، `VPNConfigDiscoveryTests` و `DiscoveryV6Tests` با `-O -warnings-as-errors` و تأیید `CDHash` بسته `DirectRoute-1.5.0.pkg` با مقدار `be20be444c4e7b6dbf05e542925884282baa0502`، امضا، `otool -L`، `plutil` و `newsyslog.d`) در `tests/test_pkg_verify.py` موفق بوده‌اند. نصب ارتقایی زنده (`sudo installer`) و بررسی پایه PF/دیمن/شبکه روی ماشین هدف انجام شد؛ آزمون کامل `tcpdump` چند-VPN در `tests/verify_live_leaks.sh` نیازمند اجرای تعاملی با `sudo` کنار هر VPN فعال است.
 
 ## مجوز (License)
 

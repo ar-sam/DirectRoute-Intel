@@ -21,13 +21,15 @@ import (
 )
 
 type recordingPFRunner struct {
-	mu          sync.Mutex
-	events      *[]string
-	calls       []string
-	enabled     bool
-	anchors     []string
-	failApplyFC bool
-	failApplyRP bool
+	mu           sync.Mutex
+	events       *[]string
+	calls        []string
+	enabled      bool
+	anchors      []string
+	failApplyFC  bool
+	failApplyRP  bool
+	failLiveRoot bool
+	liveRefs     string
 }
 
 func (r *recordingPFRunner) record(entry string) {
@@ -78,12 +80,26 @@ func (r *recordingPFRunner) RunPFCTL(_ context.Context, stdin string, args ...st
 
 	switch joined {
 	case "-E":
+		r.mu.Lock()
+		r.liveRefs = "Token : 424242\n"
+		r.mu.Unlock()
 		return PFCommandResult{Stdout: "Token : 424242\n"}, nil
 	case "-s References":
-		return PFCommandResult{Stdout: "No ALTQ support in kernel\nToken : 424242\n"}, nil
+		r.mu.Lock()
+		refs := r.liveRefs
+		r.mu.Unlock()
+		return PFCommandResult{Stdout: "No ALTQ support in kernel\n" + refs}, nil
 	case "-sr":
+		if r.failLiveRoot {
+			return PFCommandResult{Stderr: "simulated pfctl -sr failure"}, errors.New("exit status 1")
+		}
 		return PFCommandResult{Stdout: "anchor \"co.directroute/*\"\nanchor \"com.apple/*\"\n"}, nil
 	default:
+		if strings.HasPrefix(joined, "-X ") {
+			r.mu.Lock()
+			r.liveRefs = ""
+			r.mu.Unlock()
+		}
 		return PFCommandResult{}, nil
 	}
 }
@@ -770,5 +786,243 @@ func TestPauseKillSwitchStaleTimerEpochIgnored(t *testing.T) {
 	}
 	if indexMatching(events, "pf_apply:fail_closed") >= 0 {
 		t.Fatalf("stale timer epoch must NOT apply fail_closed, got %v", events)
+	}
+}
+
+func TestExtractTUNOuterPeerIPsUGScAndFlagFiltering(t *testing.T) {
+	mkHost := func(ip [4]byte, ifIdx int, flags int) route.Message {
+		return &route.RouteMessage{
+			Index: ifIdx,
+			Flags: flags,
+			Addrs: []route.Addr{
+				syscall.RTAX_DST: &route.Inet4Addr{IP: ip},
+			},
+		}
+	}
+	mkNet := func(ip [4]byte, mask [4]byte, ifIdx int, flags int) route.Message {
+		return &route.RouteMessage{
+			Index: ifIdx,
+			Flags: flags,
+			Addrs: []route.Addr{
+				syscall.RTAX_DST:     &route.Inet4Addr{IP: ip},
+				syscall.RTAX_NETMASK: &route.Inet4Addr{IP: mask},
+			},
+		}
+	}
+
+	const (
+		ugsc    = syscall.RTF_UP | syscall.RTF_GATEWAY | syscall.RTF_STATIC | syscall.RTF_CLONING // OpenVPN real /32 peer (no RTF_HOST!)
+		ughwiig = syscall.RTF_UP | syscall.RTF_GATEWAY | syscall.RTF_HOST | syscall.RTF_WASCLONED | syscall.RTF_IFSCOPE
+		hostGW  = syscall.RTF_UP | syscall.RTF_HOST | syscall.RTF_GATEWAY
+	)
+
+	msgs := []route.Message{
+		// Real OpenVPN UGSc /32 route WITHOUT RTF_HOST -> MUST be accepted!
+		mkNet([4]byte{194, 39, 254, 87}, [4]byte{255, 255, 255, 255}, 5, ugsc),
+		// Cloned / scoped DoH & IMAP routes -> MUST be rejected!
+		mkHost([4]byte{1, 1, 1, 1}, 5, ughwiig),
+		mkHost([4]byte{8, 8, 8, 8}, 5, ughwiig),
+		mkHost([4]byte{9, 9, 9, 9}, 5, ughwiig),
+		mkHost([4]byte{86, 107, 47, 172}, 5, ughwiig),
+		// Other forbidden flags -> MUST be rejected!
+		mkHost([4]byte{198, 51, 100, 1}, 5, hostGW|syscall.RTF_LOCAL),
+		mkHost([4]byte{198, 51, 100, 2}, 5, hostGW|syscall.RTF_LLINFO),
+		mkHost([4]byte{198, 51, 100, 3}, 5, hostGW|syscall.RTF_REJECT),
+		mkHost([4]byte{198, 51, 100, 4}, 5, hostGW|syscall.RTF_BLACKHOLE),
+		mkHost([4]byte{198, 51, 100, 5}, 5, hostGW|syscall.RTF_MULTICAST),
+		mkHost([4]byte{198, 51, 100, 6}, 5, hostGW|syscall.RTF_WASCLONED),
+		mkHost([4]byte{198, 51, 100, 7}, 5, hostGW|syscall.RTF_IFSCOPE),
+		// Non-/32 netmask without RTF_HOST -> MUST be rejected!
+		mkNet([4]byte{198, 51, 100, 0}, [4]byte{255, 255, 255, 0}, 5, ugsc),
+	}
+
+	got := extractTUNOuterPeerIPsFromRIB(msgs, 5)
+	want := []netip.Addr{netip.MustParseAddr("194.39.254.87")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("expected only OpenVPN UGSc /32 peer %v, got %v", want, got)
+	}
+}
+
+func TestExtractVPNPeerIPsExcludesDefaultAndCustomDoH(t *testing.T) {
+	sm := NewStateMachine(NewRouteManager(&recordingRouteRunner{}), NewPFCoordinator(&recordingPFRunner{}), logbuf.New(10), nil, nil)
+	sm.SetCustomDoHBootstrapIP(netip.MustParseAddr("203.0.113.53"))
+	sm.SetFakeDNSIP(netip.MustParseAddr("198.19.0.1"))
+	sm.SetDoHPinnedIPs([]netip.Addr{netip.MustParseAddr("203.0.113.88")})
+
+	snap := Snapshot{
+		PhysicalIF:      "en0",
+		PhysicalGateway: netip.MustParseAddr("192.168.0.1"),
+		PhysicalDNS:     []netip.Addr{netip.MustParseAddr("203.0.113.9")},
+		ProxyRemoteIPs: []netip.Addr{
+			netip.MustParseAddr("1.1.1.1"),         // DefaultDoHPinnedIPs
+			netip.MustParseAddr("8.8.8.8"),         // DefaultDoHPinnedIPs
+			netip.MustParseAddr("9.9.9.9"),         // DefaultDoHPinnedIPs
+			netip.MustParseAddr("149.112.112.112"), // DefaultDoHPinnedIPs
+			netip.MustParseAddr("203.0.113.88"),    // sm.dohPinnedIPs
+			netip.MustParseAddr("203.0.113.53"),    // customDoHBootstrapIP
+			netip.MustParseAddr("198.19.0.1"),      // fakeDNSIP
+			netip.MustParseAddr("192.168.0.1"),     // PhysicalGateway
+			netip.MustParseAddr("203.0.113.9"),     // PhysicalDNS
+			netip.MustParseAddr("194.39.254.87"),   // valid VPN/proxy peer
+		},
+	}
+
+	got := sm.extractVPNPeerIPs(snap)
+	want := []netip.Addr{netip.MustParseAddr("194.39.254.87")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("expected only %v after DoH/infra exclusions, got %v", want, got)
+	}
+}
+
+func TestColdStartApplyPolicyBeforeSyncAndPinnedLifecycle(t *testing.T) {
+	ctx := context.Background()
+	var events []string
+	pfr := &recordingPFRunner{events: &events, enabled: true}
+	rr := &recordingRouteRunner{events: &events}
+	rm := NewRouteManager(rr)
+	rm.ifaceIndexByName = func(string) int { return 5 }
+	rm.listV4Routes = func() []routeEntry { return nil }
+	rm.listV6Routes = func() []routeEntry { return nil }
+
+	tmpDir := t.TempDir()
+	pfConf := filepath.Join(tmpDir, "pf.conf")
+	_ = os.WriteFile(pfConf, []byte("scrub-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\n"), 0o644)
+	pf := NewPFCoordinator(pfr)
+	pf.SetTokenPaths(filepath.Join(tmpDir, "pf.token"), filepath.Join(tmpDir, "pf.token.lock"))
+
+	vpnIF := "utun17"
+	var snapMu sync.Mutex
+	cur := Snapshot{
+		ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindOpenVPN, Name: "OpenVPN", Interface: &vpnIF},
+		PhysicalIF:      "en0",
+		PhysicalIfIndex: 5,
+		PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+		VPNIfIndex:      12,
+		VPNIP:           netip.MustParseAddr("10.8.0.2"),
+	}
+	peer := netip.MustParseAddr("194.39.254.87")
+
+	sm := NewStateMachine(rm, pf, logbuf.New(50), func(Snapshot) error { return nil }, nil)
+	sm.SetUTUNInfo("utun8", "198.19.0.0/16")
+	sm.SetPFConfPath(pfConf)
+	sm.SetPFFailClosedEnabled(true)
+	sm.SetFakeDNSIP(netip.MustParseAddr("198.19.0.1"))
+	sm.SetVPNPeerIPsFn(func(Snapshot) []netip.Addr { return []netip.Addr{peer} })
+	sm.flushDNSFn = func() {}
+	sm.discoverFn = func(string, bool, bool) Snapshot {
+		snapMu.Lock()
+		defer snapMu.Unlock()
+		return cur
+	}
+
+	// Cold-start Enable: ApplyPolicy(armed) MUST run before any `-t vpn_bypass_pinned -T replace`.
+	sm.Enable(ctx)
+	iApply := indexMatching(events, "pf_apply:armed")
+	iPin := indexMatching(events, "-t vpn_bypass_pinned -T replace")
+	if iApply < 0 || iPin < 0 || iPin <= iApply {
+		t.Fatalf("cold start must run ApplyPolicy before vpn_bypass_pinned replace: apply=%d pin=%d events=%v", iApply, iPin, events)
+	}
+	if !slices.Equal(sm.BypassTable().Snapshot().PinnedV4, []netip.Addr{peer}) {
+		t.Fatalf("expected pinned=%v, got %v", peer, sm.BypassTable().Snapshot().PinnedV4)
+	}
+
+	// VPN drop into FailClosed retains last verified pinned peer.
+	snapMu.Lock()
+	cur.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}
+	cur.VPNIfIndex = 0
+	cur.VPNIP = netip.Addr{}
+	snapMu.Unlock()
+	sm.handleTransitionEvent(ctx, false, false)
+	if !slices.Equal(sm.BypassTable().Snapshot().PinnedV4, []netip.Addr{peer}) {
+		t.Fatalf("FailClosed must retain last verified pinned peer %v, got %v", peer, sm.BypassTable().Snapshot().PinnedV4)
+	}
+
+	// Active non-empty discovery replaces (never unions) pinned peers.
+	newPeer := netip.MustParseAddr("198.51.100.42")
+	sm.SetVPNPeerIPsFn(func(Snapshot) []netip.Addr { return []netip.Addr{newPeer} })
+	snapMu.Lock()
+	cur.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindOpenVPN, Name: "OpenVPN", Interface: &vpnIF}
+	cur.VPNIfIndex = 13
+	cur.VPNIP = netip.MustParseAddr("10.8.0.3")
+	snapMu.Unlock()
+	sm.Reconcile(ctx)
+	if !slices.Equal(sm.BypassTable().Snapshot().PinnedV4, []netip.Addr{newPeer}) {
+		t.Fatalf("SetPinned must replace (not union) pinned peers: want [%v], got %v", newPeer, sm.BypassTable().Snapshot().PinnedV4)
+	}
+
+	// Disable clears pinned peers.
+	sm.Disable(ctx)
+	if got := sm.BypassTable().Snapshot().PinnedV4; len(got) != 0 {
+		t.Fatalf("Disable must clear pinned peers, got %v", got)
+	}
+}
+
+func TestPauseKillSwitchRollbackWhenNotFailClosed(t *testing.T) {
+	cases := []struct {
+		name           string
+		preExistingTok bool
+		failLiveRoot   bool
+		failApplyRP    bool
+		wantRelease    bool
+	}{
+		{name: "ApplyPolicyFailureReleasesNewToken", failApplyRP: true, wantRelease: true},
+		{name: "EnsureLiveRootFailureReleasesNewToken", failLiveRoot: true, wantRelease: true},
+		{name: "ApplyPolicyFailureKeepsAdoptedToken", preExistingTok: true, failApplyRP: true, wantRelease: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var events []string
+			pfr := &recordingPFRunner{
+				events:       &events,
+				enabled:      true,
+				failLiveRoot: tc.failLiveRoot,
+				failApplyRP:  tc.failApplyRP,
+			}
+			rr := &recordingRouteRunner{events: &events}
+			rm := NewRouteManager(rr)
+			tmpDir := t.TempDir()
+			pfConf := filepath.Join(tmpDir, "pf.conf")
+			_ = os.WriteFile(pfConf, []byte("scrub-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\n"), 0o644)
+			tokPath := filepath.Join(tmpDir, "pf.token")
+			lockPath := filepath.Join(tmpDir, "pf.token.lock")
+			if tc.preExistingTok {
+				_ = os.WriteFile(tokPath, []byte("424242\n"), 0o600)
+				pfr.liveRefs = "Token : 424242\n"
+			}
+			pf := NewPFCoordinator(pfr)
+			pf.SetTokenPaths(tokPath, lockPath)
+
+			sm := NewStateMachine(rm, pf, logbuf.New(50), func(Snapshot) error { return nil }, nil)
+			sm.SetUTUNInfo("utun8", "198.19.0.0/16")
+			sm.SetPFConfPath(pfConf)
+			sm.SetPFFailClosedEnabled(true)
+			sm.SetFakeDNSIP(netip.MustParseAddr("198.19.0.1"))
+			sm.mu.Lock()
+			sm.enabled = true
+			sm.state = ipc.StateArmed
+			sm.pfFailClosedActive = false
+			sm.snap = Snapshot{
+				ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone},
+				PhysicalIF:      "en0",
+				PhysicalIfIndex: 5,
+				PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+			}
+			sm.mu.Unlock()
+
+			sm.PauseKillSwitch(ctx, 60*time.Second)
+
+			gotRelease := indexMatching(events, "pfctl -X 424242") >= 0
+			if gotRelease != tc.wantRelease {
+				t.Fatalf("release token mismatch: got=%v want=%v events=%v", gotRelease, tc.wantRelease, events)
+			}
+			_, err := os.Stat(tokPath)
+			if tc.wantRelease && !os.IsNotExist(err) {
+				t.Fatalf("expected token file removed on rollback, err=%v", err)
+			}
+			if !tc.wantRelease && err != nil {
+				t.Fatalf("expected pre-existing token file kept, err=%v", err)
+			}
+		})
 	}
 }
