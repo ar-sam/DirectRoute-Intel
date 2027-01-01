@@ -1,4 +1,4 @@
-# DirectRoute نسخه 1.4.1 برای مک اینتل (macOS 12+)
+# DirectRoute نسخه 1.5.0 برای مک اینتل (macOS 12+)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
@@ -6,10 +6,19 @@
 
 DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling) برای مک اینتل (`x86_64`، macOS 12.0 به بالا) است تا وب‌سایت‌ها، سرویس‌ها و اپلیکیشن‌های انتخابی شما (مانند بانک‌ها، درگاه‌های پرداخت، سامانه‌های دولتی و سایت‌های داخلی) بدون نیاز به قطع VPN، به‌صورت مستقیم از اینترنت اصلی عبور کنند و سایر ترافیک TCP، UDP، DNS، QUIC و WebRTC به‌صورت امن داخل VPN فعال باقی بماند.
 
+## تغییرات نسخه 1.5.0 (Fail-Closed مبتنی بر PF، دروازه DNS محلی و رفع قفل اتصال مجدد VPN)
+
+- **Fail-Closed مبتنی بر PF و جداسازی صفحه فیزیکی (`netcontrol/pf.go`، `netcontrol/manager.go`):** با حذف مسیرهای `/2` هنگام قطع VPN، مسیر پیش‌فرض فیزیکی بازگردانده می‌شود تا `ovpnagent` و کلاینت‌های VPN قفل نشوند و حفاظت در قالب anchor اتمیک `co.directroute/policy` زیر بلوک `# BEGIN/END co.directroute` در `/etc/pf.conf` (بدون `load anchor`) اعمال می‌گردد. توکن `pfctl -E` با `flock(2)` نگهداری می‌شود و فقط در `Disable`/حذف برنامه با `-X` آزاد می‌شود (هرگز `pfctl -d` اجرا نمی‌شود). `Shutdown` هر 4 جدول PF، `co.directroute/policy` و `dr_bypass` قدیمی را پاک‌سازی می‌کند.
+- **`ReconnectPause` 60 ثانیه‌ای با انقضای wall-clock در sleep/wake (`manager.go`، `pf.go`):** جایگزینی teardown کامل در `pause_kill_switch` با `PolicyModeReconnectPause` (حفظ anchor و توکن، قرارگیری `<vpn_bypass_ips>` و `<vpn_bypass_cdn>` بالاتر از `dr_reconnect_pause` و لغو خودکار به محض وصل‌شدن VPN). در صورت خطای `ApplyPolicy(reconnect_pause)` مسیرهای capture حذف نمی‌شوند؛ ددلاین بدون بخش monotonic ذخیره می‌شود تا sleep سیستم تایمر را متوقف نکند، epochهای کهنه نادیده گرفته می‌شوند و در خروج با `pfctl -k label -k dr_reconnect_pause` حالت‌های PF پاک می‌شوند.
+- **دروازه DNS محلی L7 و قرنطینه CDN مشترک (`dns/vpn_bypass.go`، `dns/dns.go`، `router/stack.go`):** مسدودسازی خروجی UDP/TCP پورت‌های `53`/`853` در PF (`dr_dns_block` روی رابط فیزیکی در `Armed` و روی `! lo0` در `FailClosed` تا `utun` کهنه باعث نشت DNS نشود). درج هم‌زمان آی‌پی در `<vpn_bypass_ips>` / `<vpn_bypass_cdn>` / `<vpn_bypass_pinned>` پیش از پاسخ DNS، محدودیت TTL (`5..15s` در Fail-Closed و `1..5s` در ReconnectPause)، رد bogon/RFC1918/`10.10.34.0/24`/`FakeDNSIP`، حذف تکه‌های غیرابتدایی IPv4 در `FailClosedDropNonDNS` و breaker حالت‌دار `BypassDoHBreaker` (`60s -> 300s -> 900s`).
+- **کش پایدار اعتبارسنجی‌شده، تشخیص توقف منفعل و سخت‌سازی `direct-egress` (`cmd/directrouted/main.go`، `darwin/shim.c`، `egress/client.go`، `source/`):** ذخیره اتمیک دامنه‌های کشف‌شده توسط UI در `/Library/Application Support/DirectRoute3/discovered_bypass.json` (`0600` در پوشه `0700`)، جایگزینی پروب‌های مخرب با شمارنده 64 بیتی `NET_RT_IFLIST2` برای نمایش برچسب `VPN Stalled`، پین‌کردن آی‌پی‌های `/32` تونل فعال (`DiscoverTUNOuterPeerIPs`)، همگام‌سازی `CustomDoHBootstrapIP` با `<doh_pinned_ips>` و fail-closed در `egress/client.go` در صورت نبود `_directroute_direct` یا UID/GID برابر `0` (با حذف گروه‌های تکمیلی).
+
 ## تغییرات نسخه 1.4.1 (Hotfix: رفع کرش `SIGILL` روی CIDRهای غیرمضرب 8)
+
 - **رفع کرش فوری هنگام کلیک روی «روشن کردن» (`RuleCompiler.swift`):** عبارت `UInt8(0xFF << (8 - remBits))` (که روی `Int` شیفت می‌داد و برای CIDRهایی مثل `172.16.0.0/12`، `/20`، `/25`، `/31`، `/60`، `/65` و `/127` خطای `SIGILL` می‌داد) در هر دو تابع `ParsedIPPrefix.contains` و `maskBytes` به `let mask: UInt8 = 0xFF << (8 - remBits)` اصلاح شد و تست رگرسیون `testNonOctetAlignedCIDRs()` اضافه گردید. این نسخه جایگزین `v1.4.0` است.
 
 ## تغییرات کلیدی نسخه 1.4.0 (کشف خودکار وابستگی‌ها، گراف نسخه 6، سقف 2048 قانون و رفع اختلال `strictUnlisted`)
+
 - **کشف ترکیبی دومرحله‌ای وابستگی‌های وب‌سایت (`StaticScanner.swift`، `egress/probe.go`، `capture/session.go`، `DiscoveryReviewSheet.swift`):**
   - **مرحله 1 (پیش‌اسکن ایستای منابع):** استخراج دامنه‌های منابع اجرایی (`script`، `link`، `img`، `source`، `video`، `audio`، `iframe`، `object`، `style` و CSS `@import`/`url(...)`) با `/usr/lib/libxml2.2.dylib` (`HTML_PARSE_NONET`) و lexer خطی O(N) بدون اجرای JS و با نادیده‌گرفتن `<a href>` و `form[action]`. مسیر پیش‌فرض از اتصال فعال با خواندن جریانی (`session.bytes(for:)`، لغو صریح `task.cancel()` و `timeoutIntervalForResource`) و گزینه صریح «بررسی با اینترنت مستقیم» (`probe_direct_url` / `probe_direct_same_host_css`) همراه با هشدار نشت ISP، فیلتر کامل SSRF، سقف `2 MiB` پیش از decompression و `384 KiB`/`128 KiB` پس از آن، پاک‌سازی UTF-8، بودجه JSON `768 KiB`، پشتیبانی `zlib` و fallback DNS در حالت Standby.
   - **مرحله 2 (ثبت زنده اتصال‌ها):** RPCهای `start_capture` / `poll_capture` / `stop_capture` (پنجره پیش‌فرض `60s`، تفریق نویز `5–8s`، سقف `512` دامنه، هشدار ECH/DoH، بررسی `session_id` و watchdog یک‌ثانیه‌ای). لایه موقت `tempApexDirect` فقط در RAM با توکن CAS یکنواخت که پس از اولویت‌های 1 تا 5 بررسی می‌شود تا هرگز بر `ActionBlock` یا `ActionVPN` صریح غلبه نکند؛ جداسازی تنظیم `strictKillSwitch` از وضعیت فعال‌بودن kill-switch تا ثبت منفعل روی VPN سالم متوقف نشود.
@@ -20,12 +29,14 @@ DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling)
   - رفع باگ `defer releaseFake()`، خروج dialهای deferred TCP و `QUICAcc` از `utunReadLoop`، جداسازی context در singleflight DNS، سقف `2048` برای `aCache`، پاک‌سازی `TypeSVCB` (64)، بررسی TXID در پاسخ UDP DNS، تکه‌تکه‌کردن `pumpSOCKS5UDPReplies`، سقوط به `ErrUseFakeIPFallback` روی برخورد CIDR مستقیم و خروج `pfctl` از زیر `DaemonApp.mu`.
 
 ## تغییرات کلیدی نسخهٔ ۱٫۳٫۲ (رفع مشکل `LNA` مرورگرها با `Real-IP`، تکه‌تکه‌کردن `UDP/QUIC` و دیدپذیری خطاها)
+
 - **حالت `Real-IP` برای `ActionVPN` بدون وابستگی به تنظیمات مرورگر (`dns.go`، `main.go`، `ipc/`):** مقدار پیش‌فرض `vpnDNSMode` روی `"realIP"` قرار گرفت تا دامنه‌های عمومی و `ChatGPT` (`chatgpt.com`، `web-sandbox.oaiusercontent.com`) به‌جای آدرس مصنوعی `100.126.0.0/16`، آی‌پی واقعی عمومی از `VPNDNS` بگیرند و محدودیت `Local Network Access (LNA)` روی کادرهای sandboxed در کروم، سافاری، فایرفاکس و Electron برطرف شود. دامنه‌های `ActionDirect` برای صفر تداخل در CDN مشترک روی `Fake-IP` باقی می‌مانند؛ فیلتر امنیتی ضدنشت، سقف `TTL` (`30s` عمومی / `15s` بدون stale fallback برای `Happ 198.18.0.0/15`)، رفتار `Fail-Closed` (`SERVFAIL`)، سقوط امن `Proxy-mode` به `Fake-IP` و سقف `2048` ورودی برای `vpnDNSCache` اعمال شده است.
 - **پاک‌سازی `TypeHTTPS` (65) و اتصال `SetForwardFunc` (`dns.go`، `stack.go`، `main.go`):** فوروارد کوئری‌های غیر-`A` برای `ActionVPN` روی `IP_BOUND_IF(vpnIfIdx)` (`ForwardVPNWireQuery` با UDP + TCP/53). حذف `ipv4hint` (4)، `ech` (5) و `ipv6hint` (6 در نبود `hasVPNIPv6`) با حفظ `alpn="h3,h2"` برای اتصال سریع `HTTP/3`.
 - **`effectiveUTUNMTU` پویا و تکه‌تکه‌کردن `RFC 791` برای `UDP` (`icmp.go`، `stack.go`، `main.go`):** افزودن `BuildIPv4UDPReplyFragments` با تراز ۸ بایتی و محاسبه یک‌باره `UDP checksum` به‌همراه محاسبهٔ پویای `MTU` از `en0`/`vpnIF` در بازهٔ `[1280, 1500]`.
 - **حذف حذف‌های بی‌صدا و تله‌متری `UDP/UTUN` (`stack.go`، `nat.go`):** ثبت خطای `utunFile.Write`، شمارنده‌های اتمیک (`utunWriteErrTotal`، `utunWriteEMSGSIZE`، `utunWriteENOBUFS`، `udpDialSemDrops`، `udpPendingPktDrops`، `udpNATFullDrops`)، `TelemetrySnapshot()`، لاگ محدودشدهٔ ۵ ثانیه‌ای، افزایش ظرفیت `maxConcurrentUDPDials=64` و `maxPendingUDPPackets=16` و شاخص معکوس `vpnRealIPDomains` (`1024`) برای `EvictChangedFlows`.
 
 ## تغییرات کلیدی نسخهٔ ۱٫۳٫۱ (خودترمیمی ضدقفل و استثنای اپلیکیشن‌ها)
+
 - **خودترمیمی مسیرهای `-ifscope` و رفع ددلاک (`routes.go`):** حذف تکیه بر کش نام رابط در `EnsureIfScopeRoutesWithIP` و بررسی RIB زندهٔ کرنل در هر reconcile تا در صورت قطع و بازسازی هم‌نام `utun17` (با `ifIndex` جدید)، مسیر `default -interface <vpnIF> -ifscope <vpnIF>` فوراً بازسازی شود. شرط `vpnIP.Unmap().Is4()`، عدم تصاحب مالکیت روی `EEXIST`، رفع ددلاک `logWarn()` زیر `rm.mu`، rollback روی خطای IPv6 و اجرای `bringUTUNDownLocked()` در `FlushAll()`.
 - **تشخیص دقیق `.appex`های `packet-tunnel` و کش مالک `utun` (`proc.go`، `discover.go`، `shim.c`):** حذف تطبیق wildcard همهٔ `.appex`ها (که حدود ۶۷ اکستنشن غیرمرتبط مثل `WallpaperAerialsExtension` را اشتباهاً معاف می‌کرد) و حذف `neagent`/`nesessionmanager`؛ بررسی `Info.plist` برای `com.apple.networkextension.packet-tunnel`، ذخیرهٔ sticky مسیر مالک قبلی `utun`، کلیدبندی کش `GetUTUNOwnerPIDForIndex` بر اساس `(ifName, ifIndex)` (`10s` مثبت / `500ms` منفی) و کشف DNS واقعی OpenVPN Connect از کلیدهای `OpenVPNConnectOrig*` و `State:/Network/Global/DNS` (با فیلتر ضدنشت ISP DNS).
 - **پروب سلامت فعال تونل و بازیابی خودکار (`health.go`، `manager.go`):** تشخیص تونل زامبی روی `IP_BOUND_IF(vpnIfIdx)` با قفل `probeInFlight`، توقف پروب هنگام رشد `ifi_ibytes`، تست موازی DNS (`1000ms` با بررسی TXID) سپس TCP/443، `self-heal` با cooldown سی‌ثانیه‌ای، حالت `vpnDegraded` بدون split-brain (با هشدار/آیکون دوزبانه در UI)، بررسی بازیابی سریع (`2s → 10s`)، مصونیت در برابر تغییر ظاهری `ActiveVPN.Kind` و safety re-check در `fail-closed` (`2s → 5s`).
@@ -35,6 +46,7 @@ DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling)
 - **چرخش لاگ و سخت‌سازی RPC:** سریال‌سازی `pendingExcludedApps` با `rpcMu` و شمارندهٔ یکنوا، اعتبارسنجی DoH/DoT پیش از تغییر state، فایل PID امن (`/var/run/co.directroute/directrouted.pid`)، بازکردن مجدد `daemon.err.log` روی `SIGHUP` (`O_NOFOLLOW|O_CLOEXEC` + `Dup2`)، پیکربندی `/etc/newsyslog.d/co.directroute.conf` (`5120 KB × 5`) و سخت‌سازی `dr_realpath_nofollow` با `O_NONBLOCK` + `F_GETPATH`.
 
 ## تغییرات کلیدی نسخهٔ ۱٫۲٫۱ (جلوگیری از قفل اتصال مجدد VPNها)
+
 - **معافیت اختصاصی DNS سرورهای VPN (`VPNBypassDomainSet` و `LearnedVPNBypassSet`):** برگرداندن آی‌پی واقعی (`TTL <= 60s`، اولویت DoH/DoT با بودجهٔ `1.5s` و fallback به DHCP DNS روی `en0` با فیلتر sinkhole) در تمام حالت‌ها (`Armed`، `Grace`، `FailClosed`) با لیست ممنوعهٔ CDNهای چندمستأجری و LRU-256 / ۲۴ ساعته.
 - **استخراج امن نام سرورها (`VPNConfigDiscovery.swift`):** خواندن غیرممتاز با `O_NOFOLLOW`، سقف `256 KB` و اعتبارسنجی سختگیرانهٔ FQDN از پروفایل‌های OpenVPN Connect، WireGuard/AmneziaWG و Happ/Clash/sing-box/xray به‌همراه بخش ویرایش `vpnBypassDomains` در تنظیمات.
 - **قلاب‌های دوگانه `Hook B1`/`Hook B2` و TTL تطبیقی:** حذف شرط `!isFakeIP` در هر ۳ مسیر معافیت VPN در `stack.go` (ارتقای دامنه، ارسال TCP `RST` / ICMPv4 Port Unreachable و فلاش محدود DNS)، رهگیری و حذف روت‌های جعلی `/32` داخل محدودهٔ Fake-IP در `AF_ROUTE`، استثنای IPsec/IKEv2 (ESP `50`، UDP `500`/`4500`) و TTL برابر `5s` در `Armed` / `1s` در `Grace` و `FailClosed`.
@@ -44,6 +56,7 @@ DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling)
 ## تغییرات کلیدی نسخهٔ ۱٫۲٫۰
 
 ### تعویض لحظه‌ای و بدون قطعی VPN
+
 - **انتخاب قطعی تونل و تشخیص مالکیت واقعی `utun_control`:** جایگزینی ترتیب تصادفی `net.Interfaces()` و بررسی سراسری نام پروسس با رتبه‌بندی سه‌مرحله‌ای FIB (`PrimaryInterface` → سرویس فعال `State:/Network/Service/*/IPv4` → مالک مسیرهای `0/1` و `128/1`) و تشخیص مالک واقعی هر `utunN` از طریق سوکت `AF_SYSTEM`/`com.apple.net.utun_control` (`sc_unit == N+1` با کش ۳۰ ثانیه‌ای). پشتیبانی دقیق از حضور هم‌زمان **Happ**، **OpenVPN Connect** و **AmneziaVPN** (شامل افزودن `AmneziaVPN-service`).
 - **گسترش شنود `SCDynamicStore` و کشف DNS اختصاصی سرویس:** پایش `State:/Network/Global/{IPv4,DNS,Proxies}` به‌همراه الگوهای `Service/*`، `Interface/utun*` و `Setup:/Network/Service/*/DNS`؛ خواندن DNSهای `Setup:/` منحصراً از سرویس منطبق با رابط VPN فعال تا DNSهای قدیمی نشت نکنند.
 - **Epochهای متعامد (صفر خسارت جانبی):** جایگزینی باطل‌سازی سراسری با contextهای مستقل `vpnEpochCtx`/`directEpochCtx` و برچسب `RouteClass` روی جریان‌های TCP و UDP NAT. هنگام تغییر VPN تنها جریان‌های متصل به VPN قدیمی ریست/حذف می‌شوند و ۱۰۰٪ جریان‌های Direct (TCP و UDP/QUIC) دست‌نخورده باقی می‌مانند.
@@ -51,6 +64,7 @@ DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling)
 - **حالت Proxy تأییدشده:** تقدم مطلق `TUN > Proxy`؛ فعال‌سازی فقط زمانی که `State:/Network/Global/Proxies` به `127.0.0.1:<port>` اشاره کند یا `customProxyPort` تنظیم شده باشد و تست سلامت SOCKS5/HTTP پاس شود.
 
 ### مقاومت در برابر اینترنت ناپایدار ایران
+
 - **رنج دائمی `100.126.0.0/16` برای Fake-IP (`TTL=5s`):** حذف همیشگی تداخل با `198.18.0.0/15` اپلیکیشن Happ و پرهیز از `100.64.0.0/10` (Tailscale/CGNAT) هنگام راه‌اندازی. جایگزینی استثنای هاردکد `198.19.0.1` با آی‌پی پویای درگاه فعال و پاک‌سازی مسیرهای یتیم `198.19.0.0/16` در `StartupOrphanSweep`.
 - **Split Direct DNS و کانکشن‌پول پایدار DoH/DoT:**
   - دامنه‌های داخلی (`.ir`، پسوندهای ایرانی پیش‌فرض مثل `digikala.com`، `zarinpal.com`، `aparat.com`، `blubank.com` و قوانین دارای `dnsMode: localDHCP`) از DHCP فیزیکی `en0` با فیلتر دقیق sinkhole (`10.10.34.0/24`، `0.0.0.0`، `::`، و `127.0.0.1` غیر-localhost رد، اما RFC 1918 مشروع LAN مجاز) حل می‌شوند.
@@ -61,23 +75,28 @@ DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling)
 - **Happy Eyeballs v2 برای Direct TCP:** شماره‌گیری موازی (`250ms` stagger، گیت کردن `AAAA` روی IPv6 فیزیکی) با ارسال `RST` واقعی (`Abort()`) در صورت شکست؛ و حذف `ENOBUFS` از `shouldInvalidateRawFD`.
 
 ### پنل Menubar استاندارد macOS 12–26 و چرخهٔ حیات UI
+
 - **`KeyableMenubarPanel` (`.nonactivatingPanel` `NSPanel`):** جایگزینی `NSPopover` برای حذف دزدیدن فوکوس و پرش Space؛ پشتیبانی از تایپ آنی در Quick Add، بستن با `Esc` (بدون نیاز به مجوز TCC)، کارکرد کامل `Cmd+A/C/V/X/Z`، تغییر ارتفاع پویا رو به پایین و حفظ `contentViewController` هنگام بستن.
 - **استانداردهای macOS:** منوی برنامه‌ای `NSApp.mainMenu` (`App`/`Edit`/`Window`)، `setFrameAutosaveName` + `deminiaturize`، نمایش آیکون Dock فقط هنگام باز بودن پنجرهٔ اصلی در حالت `hiddenDock`، قفل تک‌نمونهٔ `flock()`، منوی راست‌کلیک روی `NSStatusItem`، آیکون‌های متمایز وضعیت، حذف `pfctl` هم‌زمان از باز شدن پنل، تلاش مجدد مبتنی بر وضعیت برای `autoEnableOnLaunch` و Disarm قطعی `1.5s` هنگام Quit (با context مستقل `10s` در دیمن و گزینهٔ اختیاری `keepDaemonOnQuit`).
 
 ## نصب و ارتقا (macOS 15 تا 26)
 
-مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بسته `DirectRoute-1.4.1.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x`/`v1.4.0` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن `disable` می‌کند تا هیچ مسیر یتیمی باقی نماند.
+مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بسته `DirectRoute-1.5.0.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x`/`v1.4.x` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن unload می‌کند تا هیچ مسیر یا پردازش یتیمی باقی نماند.
 
-1. مقدار `SHA-256` بسته `DirectRoute-1.4.1.pkg` را بررسی کنید:
+1. مقدار `SHA-256` بسته `DirectRoute-1.5.0.pkg` را بررسی کنید:
+
    ```text
-   1e79d84097067c440d19d415cb05a293d118abbd159e949c7f8974d2ad123960
+   50a1cba5027a0c508824a8e2a5daf3fd9042337f92c63185a25accd06d0fb6f1
    ```
+
 2. به دلیل امضای محلی (`codesign --sign - --options runtime`)، برای نصب بدون خطای Gatekeeper در **macOS 15 تا 26**:
+
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.4.1.pkg
-   sudo installer -pkg DirectRoute-1.4.1.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.5.0.pkg
+   sudo installer -pkg DirectRoute-1.5.0.pkg -target /
    open /Applications/DirectRoute.app
    ```
+
 3. برای حذف کامل، از دکمهٔ **حذف برنامه** در خود اپ یا اجرای `./Uninstall.command` استفاده کنید.
 
 ## ساخت و آزمون
@@ -89,7 +108,7 @@ sudo ./tests/verify_live_leaks.sh --modes "happ-tun happ-proxy openvpn amnezia"
 ```
 
 > [!IMPORTANT]
-> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint `6/6`، `go test -p 2 -parallel 2 -race -count=1` روی هر 10 پکیج Go شامل تست تفاضلی O(L) و بنچمارک 2048 قانون، اولویت `ActionVPN` بر `tempApexDirect`، توکن CAS، بمب gzip `12 MiB` و SSRF، رفع `defer releaseFake()`، dial غیرمسدودکننده TCP/QUIC، سقف `aCache`، پاک‌سازی `TypeSVCB`، بررسی TXID و fallback Standby؛ آزمون‌های Swift `SwiftModelsTests`، `VPNConfigDiscoveryTests` و `DiscoveryV6Tests` شامل بازیابی غیرمسدودکننده `strictUnlisted` روی `controlQueue`، مهاجرت اتمیک `v5 -> v6`، PSL و `rtlcdn.com`، `libxml2` `HTML_PARSE_NONET`، WAF و auditor؛ `swiftc -typecheck -warnings-as-errors -lxml2` و تأیید `CDHash` بسته `DirectRoute-1.4.1.pkg` با مقدار `d10ee85b9dadece2fae6f891de88e3890c137f56` و `otool -L` شامل `/usr/lib/libxml2.2.dylib`) در `./tests/run_all.sh` موفق بوده‌اند. نصب بسته (`sudo installer`) و بررسی پایه خروج VPN (`api.ipify.org`) روی ماشین هدف انجام شد؛ آزمون کامل `tcpdump` چند-VPN در `tests/verify_live_leaks.sh` نیازمند اجرای تعاملی با `sudo` کنار هر VPN فعال است.
+> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint `6/6`، `go test -p 2 -race -count=1` روی هر 10 پکیج Go شامل آزمون‌های fail-closed، انقضای wall-clock و epoch در `PauseKillSwitch`، `dr_dns_block` روی `! lo0` در `FailClosed`، `FailClosedDropNonDNS`، `TestResolveDirectCredentialFailClosed`، `DiscoverTUNOuterPeerIPs` و `BypassDoHBreaker`؛ آزمون‌های Swift `SwiftModelsTests`، `VPNConfigDiscoveryTests` و `DiscoveryV6Tests` با `-O -warnings-as-errors` و تأیید `CDHash` بسته `DirectRoute-1.5.0.pkg` با مقدار `be20be444c4e7b6dbf05e542925884282baa0502`، امضا، `otool -L`، `plutil` و `newsyslog.d`) در `tests/test_pkg_verify.py` موفق بوده‌اند. نصب ارتقایی زنده (`sudo installer`) و بررسی پایه PF/دیمن/شبکه روی ماشین هدف انجام شد؛ آزمون کامل `tcpdump` چند-VPN در `tests/verify_live_leaks.sh` نیازمند اجرای تعاملی با `sudo` کنار هر VPN فعال است.
 
 ## مجوز (License)
 

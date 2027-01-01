@@ -807,9 +807,10 @@ func RenderPolicyRules(spec PolicySpec) string {
 		TableDoHPinnedIPs, directUser, LabelDirectDNS)
 
 	// 4. Explicit DNS leak block strictly ABOVE any LAN, bypass, or reconnect_pause rules.
-	// Scope to physical interface(s) when a VPN tunnel is present (or in Armed mode) so
-	// VPN DNS queries over utun (ports 53/853) are never dropped by dr_dns_block.
-	if (mode == PolicyModeArmed || vpnIF != "") && phyExpr != "" {
+	// Scope to physical interface(s) in Armed mode (and ReconnectPause when vpnIF is active)
+	// so VPN DNS queries over utun (ports 53/853) are never dropped. In FailClosed mode,
+	// always block on ! lo0 even if a stale utun interface remains present.
+	if (mode == PolicyModeArmed || (mode == PolicyModeReconnectPause && vpnIF != "")) && phyExpr != "" {
 		fmt.Fprintf(&b, "block drop out quick on %s proto { udp, tcp } to any port { 53, 853 } label %q\n", phyExpr, LabelDNSBlock)
 	} else {
 		fmt.Fprintf(&b, "block drop out quick on ! lo0 proto { udp, tcp } to any port { 53, 853 } label %q\n", LabelDNSBlock)

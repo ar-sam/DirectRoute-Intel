@@ -27,6 +27,7 @@ type recordingPFRunner struct {
 	enabled     bool
 	anchors     []string
 	failApplyFC bool
+	failApplyRP bool
 }
 
 func (r *recordingPFRunner) record(entry string) {
@@ -59,6 +60,10 @@ func (r *recordingPFRunner) RunPFCTL(_ context.Context, stdin string, args ...st
 		switch {
 		case strings.Contains(stdin, `label "dr_reconnect_pause"`):
 			tag = "pf_apply:reconnect_pause"
+			if r.failApplyRP {
+				r.record(tag + ":err")
+				return PFCommandResult{Stderr: "simulated pfctl reconnect_pause failure"}, errors.New("exit status 1")
+			}
 		case strings.Contains(stdin, `label "dr_fail_closed_block"`):
 			tag = "pf_apply:fail_closed"
 			if r.failApplyFC {
@@ -607,5 +612,163 @@ func TestExtractTUNOuterPeerIPsFromRIBFiltersAndCaps(t *testing.T) {
 	}
 	if got[0] != netip.MustParseAddr("198.51.100.16") || got[11] != netip.MustParseAddr("198.51.100.27") {
 		t.Fatalf("expected sorted first 12 public IPs [198.51.100.16..27], got %v", got)
+	}
+}
+
+func TestPauseKillSwitchApplyPolicyFailureKeepsRoutes(t *testing.T) {
+	ctx := context.Background()
+	var events []string
+	pfr := &recordingPFRunner{events: &events, enabled: true, failApplyRP: true}
+	rr := &recordingRouteRunner{events: &events}
+	rm := NewRouteManager(rr)
+	tmpDir := t.TempDir()
+	pfConf := filepath.Join(tmpDir, "pf.conf")
+	_ = os.WriteFile(pfConf, []byte("scrub-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\n"), 0o644)
+	pf := NewPFCoordinator(pfr)
+	pf.SetTokenPaths(filepath.Join(tmpDir, "pf.token"), filepath.Join(tmpDir, "pf.token.lock"))
+
+	sm := NewStateMachine(rm, pf, logbuf.New(50), func(Snapshot) error { return nil }, nil)
+	sm.SetUTUNInfo("utun8", "198.19.0.0/16")
+	sm.SetPFConfPath(pfConf)
+	sm.SetPFFailClosedEnabled(true)
+	sm.SetFakeDNSIP(netip.MustParseAddr("198.19.0.1"))
+	sm.mu.Lock()
+	sm.enabled = true
+	sm.state = ipc.StateArmed
+	sm.pfFailClosedActive = true
+	sm.snap = Snapshot{
+		ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone},
+		PhysicalIF:      "en0",
+		PhysicalIfIndex: 5,
+		PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+	}
+	sm.mu.Unlock()
+
+	sm.PauseKillSwitch(ctx, 60*time.Second)
+
+	if indexMatching(events, "pf_apply:reconnect_pause:err") < 0 {
+		t.Fatalf("expected simulated ApplyPolicy(reconnect_pause) error, got %v", events)
+	}
+	if indexMatching(events, "route -n delete -net 0.0.0.0/2") >= 0 {
+		t.Fatalf("FlushCaptureRoutes MUST NOT run when ApplyPolicy(reconnect_pause) fails, got %v", events)
+	}
+	if active, _ := sm.ReconnectPauseStatus(); active {
+		t.Fatal("reconnectPauseActive must remain false when ApplyPolicy(reconnect_pause) fails")
+	}
+	sm.mu.RLock()
+	st := sm.state
+	sm.mu.RUnlock()
+	if st != ipc.StateArmed {
+		t.Fatalf("expected state to remain Armed on pause failure, got %s", st)
+	}
+}
+
+func TestPauseKillSwitchWallClockExpiryAcrossSleep(t *testing.T) {
+	ctx := context.Background()
+	var events []string
+	pfr := &recordingPFRunner{events: &events, enabled: true}
+	rr := &recordingRouteRunner{events: &events}
+	rm := NewRouteManager(rr)
+	tmpDir := t.TempDir()
+	pfConf := filepath.Join(tmpDir, "pf.conf")
+	_ = os.WriteFile(pfConf, []byte("scrub-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\n"), 0o644)
+	pf := NewPFCoordinator(pfr)
+	pf.SetTokenPaths(filepath.Join(tmpDir, "pf.token"), filepath.Join(tmpDir, "pf.token.lock"))
+
+	var clockMu sync.Mutex
+	curNow := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	sm := NewStateMachine(rm, pf, logbuf.New(50), func(Snapshot) error { return nil }, nil)
+	sm.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	sm.SetUTUNInfo("utun8", "198.19.0.0/16")
+	sm.SetPFConfPath(pfConf)
+	sm.SetPFFailClosedEnabled(true)
+	sm.SetStrictKillSwitch(true)
+	sm.SetFakeDNSIP(netip.MustParseAddr("198.19.0.1"))
+	downSnap := Snapshot{
+		ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone},
+		PhysicalIF:      "en0",
+		PhysicalIfIndex: 5,
+		PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+	}
+	sm.discoverFn = func(string, bool, bool) Snapshot { return downSnap }
+	sm.mu.Lock()
+	sm.enabled = true
+	sm.state = ipc.StateReconciling
+	sm.pfFailClosedActive = true
+	sm.snap = downSnap
+	sm.mu.Unlock()
+
+	// Start a 60s pause (monotonic timer won't fire in this test).
+	sm.PauseKillSwitch(ctx, 60*time.Second)
+	if active, rem := sm.ReconnectPauseStatus(); !active || rem == nil || *rem != 60 {
+		t.Fatalf("expected active=true rem=60, got active=%v rem=%v", active, rem)
+	}
+
+	// Simulate macOS sleep advancing wall clock by 75s without firing time.AfterFunc.
+	clockMu.Lock()
+	curNow = curNow.Add(75 * time.Second)
+	clockMu.Unlock()
+	pfr.mu.Lock()
+	events = nil
+	pfr.mu.Unlock()
+
+	sm.Reconcile(ctx)
+
+	if active, _ := sm.ReconnectPauseStatus(); active {
+		t.Fatal("expected ReconnectPause expired via wall-clock deadline on Reconcile after sleep")
+	}
+	if indexMatching(events, "pf_apply:fail_closed") < 0 {
+		t.Fatalf("expected pf_apply:fail_closed after wall-clock expiry, got %v", events)
+	}
+	if indexMatching(events, "pfctl -k label -k dr_reconnect_pause") < 0 {
+		t.Fatalf("expected KillStatesByLabel(dr_reconnect_pause) after expiry, got %v", events)
+	}
+}
+
+func TestPauseKillSwitchStaleTimerEpochIgnored(t *testing.T) {
+	ctx := context.Background()
+	var events []string
+	pfr := &recordingPFRunner{events: &events, enabled: true}
+	rr := &recordingRouteRunner{events: &events}
+	rm := NewRouteManager(rr)
+	tmpDir := t.TempDir()
+	pfConf := filepath.Join(tmpDir, "pf.conf")
+	_ = os.WriteFile(pfConf, []byte("scrub-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\n"), 0o644)
+	pf := NewPFCoordinator(pfr)
+	pf.SetTokenPaths(filepath.Join(tmpDir, "pf.token"), filepath.Join(tmpDir, "pf.token.lock"))
+
+	sm := NewStateMachine(rm, pf, logbuf.New(50), func(Snapshot) error { return nil }, nil)
+	sm.SetUTUNInfo("utun8", "198.19.0.0/16")
+	sm.SetPFConfPath(pfConf)
+	sm.SetPFFailClosedEnabled(true)
+	sm.SetFakeDNSIP(netip.MustParseAddr("198.19.0.1"))
+	sm.mu.Lock()
+	sm.enabled = true
+	sm.pfFailClosedActive = true
+	sm.snap = Snapshot{
+		ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone},
+		PhysicalIF:      "en0",
+		PhysicalIfIndex: 5,
+		PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+	}
+	sm.mu.Unlock()
+
+	sm.PauseKillSwitch(ctx, 60*time.Second)
+	staleEpoch := sm.transitionEpoch.Load() - 1
+	pfr.mu.Lock()
+	events = nil
+	pfr.mu.Unlock()
+
+	sm.handleReconnectPauseExpired(ctx, staleEpoch)
+
+	if active, _ := sm.ReconnectPauseStatus(); !active {
+		t.Fatal("stale timer epoch must NOT cancel active ReconnectPause")
+	}
+	if indexMatching(events, "pf_apply:fail_closed") >= 0 {
+		t.Fatalf("stale timer epoch must NOT apply fail_closed, got %v", events)
 	}
 }

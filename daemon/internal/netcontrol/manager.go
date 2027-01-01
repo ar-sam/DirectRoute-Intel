@@ -412,7 +412,7 @@ func (sm *StateMachine) ReconnectPauseStatus() (active bool, remainingSec *int) 
 	if !active || dl.IsZero() {
 		return false, nil
 	}
-	rem := int((dl.Sub(sm.now()) + time.Second - 1) / time.Second)
+	rem := int((dl.Round(0).Sub(sm.now().Round(0)) + time.Second - 1) / time.Second)
 	if rem < 0 {
 		rem = 0
 	}
@@ -833,6 +833,46 @@ func (sm *StateMachine) handleReconnectPauseExpired(ctx context.Context, expecte
 	}
 }
 
+// expireReconnectPauseIfWallClockPastLocked enforces the monotonic-stripped wall-clock
+// ReconnectPause deadline across macOS sleep/wake (where time.AfterFunc freezes on
+// CLOCK_UPTIME_RAW). Caller must hold sm.reconcileMu. Returns true if it expired.
+func (sm *StateMachine) expireReconnectPauseIfWallClockPastLocked(ctx context.Context) bool {
+	sm.mu.Lock()
+	if !sm.reconnectPauseActive || !sm.enabled || sm.quiesced || sm.reconnectPauseDeadline.IsZero() {
+		sm.mu.Unlock()
+		return false
+	}
+	if sm.now().Round(0).Before(sm.reconnectPauseDeadline.Round(0)) {
+		sm.mu.Unlock()
+		return false
+	}
+	if sm.reconnectPauseTimer != nil {
+		sm.reconnectPauseTimer.Stop()
+		sm.reconnectPauseTimer = nil
+	}
+	sm.reconnectPauseActive = false
+	sm.reconnectPauseDeadline = time.Time{}
+	snap := sm.snap
+	pfEnabled := sm.pfFailClosedEnabled
+	spec := sm.buildPolicySpecLocked(PolicyModeFailClosed, snap)
+	sm.mu.Unlock()
+
+	if pfEnabled && sm.pf != nil {
+		if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil && sm.logs != nil {
+			sm.logs.Warn("pf", "ApplyPolicy(fail_closed) after wall-clock ReconnectPause expiry failed: %v", err)
+		}
+		if err := sm.pf.KillStatesByLabel(ctx, LabelReconnectPause); err != nil && sm.logs != nil {
+			sm.logs.Warn("pf", "KillStatesByLabel(%s) failed: %v", LabelReconnectPause, err)
+		}
+	}
+	sm.emitPolicyModeChange(PolicyModeFailClosed)
+	sm.notifyStatusChange()
+	if sm.logs != nil {
+		sm.logs.Info("netcontrol", "ReconnectPause wall-clock deadline expired -> returned to PolicyModeFailClosed")
+	}
+	return true
+}
+
 // PauseKillSwitch enters PolicyModeReconnectPause (Q4) when pfFailClosedEnabled is true,
 // retaining the PF anchor + token and auto-cancelling immediately on VPN UP or returning
 // to PolicyModeFailClosed after duration. In legacy mode it retains the Standby teardown path.
@@ -841,57 +881,75 @@ func (sm *StateMachine) PauseKillSwitch(ctx context.Context, duration time.Durat
 		duration = 60 * time.Second
 	}
 	sm.reconcileMu.Lock()
-	myEpoch := sm.transitionEpoch.Add(1)
 	sm.mu.Lock()
-	sm.cancelTransitionTimerLocked()
-	if sm.pauseTimer != nil {
-		sm.pauseTimer.Stop()
-		sm.pauseTimer = nil
-	}
-	if sm.reconnectPauseTimer != nil {
-		sm.reconnectPauseTimer.Stop()
-		sm.reconnectPauseTimer = nil
-	}
 	pfEnabled := sm.pfFailClosedEnabled
 	if pfEnabled {
+		snap := sm.snap
+		pfConfPath := sm.pfConfPath
+		wasActive := sm.pfFailClosedActive
+		spec := sm.buildPolicySpecLocked(PolicyModeReconnectPause, snap)
+		cb := sm.onTransitionChange
+		sm.mu.Unlock()
+
+		// Fail-closed guard: install PF ReconnectPause policy BEFORE flushing capture routes,
+		// bumping transitionEpoch, starting timers, or flipping reconnectPauseActive.
+		if sm.pf != nil {
+			if !wasActive {
+				if _, _, err := sm.pf.AcquireToken(ctx); err != nil {
+					if sm.logs != nil {
+						sm.logs.Warn("pf", "AcquireToken failed entering ReconnectPause: %v (aborting pause)", err)
+					}
+					sm.reconcileMu.Unlock()
+					return
+				}
+				if _, err := sm.pf.EnsureRootAnchorInPFConf(ctx, pfConfPath); err != nil && sm.logs != nil {
+					sm.logs.Warn("pf", "EnsureRootAnchorInPFConf failed: %v", err)
+				}
+				if _, err := sm.pf.EnsureLiveRootAnchor(ctx); err != nil {
+					if sm.logs != nil {
+						sm.logs.Warn("pf", "EnsureLiveRootAnchor failed entering ReconnectPause: %v (aborting pause)", err)
+					}
+					sm.reconcileMu.Unlock()
+					return
+				}
+			}
+			if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil {
+				if sm.logs != nil {
+					sm.logs.Warn("pf", "ApplyPolicy(reconnect_pause) failed: %v (keeping capture routes active)", err)
+				}
+				sm.reconcileMu.Unlock()
+				return
+			}
+		}
+
+		myEpoch := sm.transitionEpoch.Add(1)
+		sm.mu.Lock()
+		sm.cancelTransitionTimerLocked()
+		if sm.pauseTimer != nil {
+			sm.pauseTimer.Stop()
+			sm.pauseTimer = nil
+		}
+		if sm.reconnectPauseTimer != nil {
+			sm.reconnectPauseTimer.Stop()
+			sm.reconnectPauseTimer = nil
+		}
 		sm.reconnectPauseActive = true
-		sm.reconnectPauseDeadline = sm.now().Add(duration)
+		// Strip monotonic reading so macOS sleep/wake cannot freeze deadline comparisons.
+		sm.reconnectPauseDeadline = sm.now().Round(0).Add(duration)
 		sm.transitionGraceActive = true
 		if sm.failClosedSince.IsZero() {
 			sm.failClosedSince = sm.now()
 		}
 		sm.enabled = true
 		sm.state = ipc.StateReconciling
-		snap := sm.snap
-		pfConfPath := sm.pfConfPath
-		wasActive := sm.pfFailClosedActive
-		spec := sm.buildPolicySpecLocked(PolicyModeReconnectPause, snap)
-		cb := sm.onTransitionChange
+		sm.pfFailClosedActive = true
+		// Keep time.AfterFunc as a monotonic upper bound against backward NTP jumps.
 		sm.reconnectPauseTimer = time.AfterFunc(duration, func() {
 			sm.handleReconnectPauseExpired(ctx, myEpoch)
 		})
 		sm.mu.Unlock()
 
-		if sm.pf != nil {
-			if !wasActive {
-				if _, _, err := sm.pf.AcquireToken(ctx); err != nil && sm.logs != nil {
-					sm.logs.Warn("pf", "AcquireToken failed entering ReconnectPause: %v", err)
-				}
-				if _, err := sm.pf.EnsureRootAnchorInPFConf(ctx, pfConfPath); err != nil && sm.logs != nil {
-					sm.logs.Warn("pf", "EnsureRootAnchorInPFConf failed: %v", err)
-				}
-				if _, err := sm.pf.EnsureLiveRootAnchor(ctx); err != nil && sm.logs != nil {
-					sm.logs.Warn("pf", "EnsureLiveRootAnchor failed: %v", err)
-				}
-			}
-			if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil && sm.logs != nil {
-				sm.logs.Warn("pf", "ApplyPolicy(reconnect_pause) failed: %v", err)
-			}
-		}
 		sm.routes.FlushCaptureRoutes(ctx)
-		sm.mu.Lock()
-		sm.pfFailClosedActive = true
-		sm.mu.Unlock()
 		sm.emitPolicyModeChange(PolicyModeReconnectPause)
 		if cb != nil {
 			cb(true, snap)
@@ -905,6 +963,17 @@ func (sm *StateMachine) PauseKillSwitch(ctx context.Context, duration time.Durat
 			sm.logs.Info("netcontrol", "ReconnectPause active for %s (PF anchor & token retained)", duration)
 		}
 		return
+	}
+
+	myEpoch := sm.transitionEpoch.Add(1)
+	sm.cancelTransitionTimerLocked()
+	if sm.pauseTimer != nil {
+		sm.pauseTimer.Stop()
+		sm.pauseTimer = nil
+	}
+	if sm.reconnectPauseTimer != nil {
+		sm.reconnectPauseTimer.Stop()
+		sm.reconnectPauseTimer = nil
 	}
 
 	sm.transitionGraceActive = false
@@ -2027,6 +2096,7 @@ func mergePhysicalAndPIDs(prev, cur Snapshot) (merged Snapshot, physChanged bool
 // purges IPv6 bypass table entries. On any physical change it updates PF $phys_if rules
 // FIRST and only THEN resets the bypass DoH circuit breaker.
 func (sm *StateMachine) refreshFailClosedPhysicalAndPIDsLocked(ctx context.Context, cur, prev Snapshot) {
+	sm.expireReconnectPauseIfWallClockPastLocked(ctx)
 	merged, physChanged, pidsChanged, v6Lost := mergePhysicalAndPIDs(prev, cur)
 	if !physChanged && !pidsChanged && prev.LittleSnitch == cur.LittleSnitch {
 		return
@@ -2587,6 +2657,7 @@ func (sm *StateMachine) applyReconcileLocked(ctx context.Context, pfActive, amnA
 	}
 
 	if snap.ActiveVPN.Kind == ipc.VPNKindNone || snap.PhysicalIF == "" || !snap.PhysicalGateway.IsValid() {
+		sm.expireReconnectPauseIfWallClockPastLocked(ctx)
 		sm.mu.RLock()
 		strictKS := sm.strictKillSwitch
 		graceActive := sm.transitionGraceActive

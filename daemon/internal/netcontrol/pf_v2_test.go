@@ -400,7 +400,7 @@ func TestRenderPolicyRulesAllModesAndOrdering(t *testing.T) {
 		"icmp6-type { routersol, routeradv, neighbrsol, neighbradv }",
 		"user _directroute_direct",
 		"to <doh_pinned_ips> port 443 user _directroute_direct",
-		`block drop out quick on en0 proto { udp, tcp } to any port { 53, 853 } label "dr_dns_block"`,
+		`block drop out quick on ! lo0 proto { udp, tcp } to any port { 53, 853 } label "dr_dns_block"`,
 		`block drop out quick on ! lo0 inet6 all label "dr_fail_closed_block"`,
 		`pass out quick on en0 to <vpn_bypass_pinned> keep state label "dr_vpn_bootstrap"`,
 		`pass out quick on en0 to <vpn_bypass_ips> keep state label "dr_vpn_bootstrap"`,
