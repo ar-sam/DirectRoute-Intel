@@ -1,6 +1,11 @@
 import Darwin
 import Foundation
 
+struct DiscoveryScanResult: Equatable, Sendable {
+  let domains: [String]
+  let scanOK: Bool
+}
+
 enum VPNConfigDiscovery {
   static let maxFileBytes: Int = 256 * 1024  // 256 KB hard cap
   static let maxDiscoveredDomains: Int = 128
@@ -81,14 +86,24 @@ enum VPNConfigDiscovery {
   /// Reads a regular file safely using O_NOFOLLOW and rejects symlinks, non-regular
   /// files, and files larger than `maxBytes`.
   static func readBoundedRegularFile(atPath path: String, maxBytes: Int = maxFileBytes) -> Data? {
+    readBoundedRegularFileWithStatus(atPath: path, maxBytes: maxBytes).data
+  }
+
+  static func readBoundedRegularFileWithStatus(
+    atPath path: String,
+    maxBytes: Int = maxFileBytes
+  ) -> (data: Data?, permissionDenied: Bool) {
     let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-    guard fd >= 0 else { return nil }
+    guard fd >= 0 else {
+      let err = errno
+      return (nil, err == EACCES || err == EPERM)
+    }
     defer { Darwin.close(fd) }
 
     var st = stat()
-    guard fstat(fd, &st) == 0 else { return nil }
-    guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
-    guard st.st_size > 0 && st.st_size <= off_t(maxBytes) else { return nil }
+    guard fstat(fd, &st) == 0 else { return (nil, false) }
+    guard (st.st_mode & S_IFMT) == S_IFREG else { return (nil, false) }
+    guard st.st_size > 0 && st.st_size <= off_t(maxBytes) else { return (nil, false) }
 
     var data = Data()
     data.reserveCapacity(Int(st.st_size))
@@ -97,7 +112,7 @@ enum VPNConfigDiscovery {
       let n = Darwin.read(fd, &buffer, buffer.count)
       if n > 0 {
         if data.count + n > maxBytes {
-          return nil
+          return (nil, false)
         }
         data.append(contentsOf: buffer[0..<n])
       } else if n == 0 {
@@ -105,15 +120,28 @@ enum VPNConfigDiscovery {
       } else if errno == EINTR {
         continue
       } else {
-        return nil
+        let err = errno
+        return (nil, err == EACCES || err == EPERM)
       }
     }
-    return data
+    return (data, false)
   }
 
   /// Unprivileged discovery across known macOS VPN profile locations.
-  static func discoverDomains(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String] {
+  static func discoverDomains(
+    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+  ) -> [String] {
+    discoverDomainsWithStatus(homeDirectory: homeDirectory).domains
+  }
+
+  /// Unprivileged discovery returning both validated server domains and whether
+  /// all existing profile directories/files were readable (`scanOK`).
+  /// Missing directories do NOT clear `scanOK`; permission errors (`EACCES`/`EPERM`) do.
+  static func discoverDomainsWithStatus(
+    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+  ) -> DiscoveryScanResult {
     var found = Set<String>()
+    var scanOK = true
     let fm = FileManager.default
 
     // 1. OpenVPN Connect profiles (*.ovpn)
@@ -122,13 +150,17 @@ enum VPNConfigDiscovery {
       homeDirectory.appendingPathComponent(".config/openvpn"),
     ]
     for dir in ovpnDirs {
-      for file in enumerateRegularFiles(in: dir, allowedExtensions: ["ovpn", "conf"], fm: fm) {
-        guard let data = readBoundedRegularFile(atPath: file.path),
-          let text = String(data: data, encoding: .utf8)
-        else { continue }
+      let enumRes = enumerateRegularFilesWithStatus(in: dir, allowedExtensions: ["ovpn", "conf"], fm: fm)
+      if !enumRes.scanOK { scanOK = false }
+      for file in enumRes.files {
+        let readRes = readBoundedRegularFileWithStatus(atPath: file.path)
+        if readRes.permissionDenied { scanOK = false }
+        guard let data = readRes.data, let text = String(data: data, encoding: .utf8) else { continue }
         for d in extractFromOpenVPN(content: text) {
           found.insert(d)
-          if found.count >= maxDiscoveredDomains { return found.sorted() }
+          if found.count >= maxDiscoveredDomains {
+            return DiscoveryScanResult(domains: found.sorted(), scanOK: scanOK)
+          }
         }
       }
     }
@@ -140,13 +172,17 @@ enum VPNConfigDiscovery {
       homeDirectory.appendingPathComponent(".config/wireguard"),
     ]
     for dir in wgDirs {
-      for file in enumerateRegularFiles(in: dir, allowedExtensions: ["conf", "vpn"], fm: fm) {
-        guard let data = readBoundedRegularFile(atPath: file.path),
-          let text = String(data: data, encoding: .utf8)
-        else { continue }
+      let enumRes = enumerateRegularFilesWithStatus(in: dir, allowedExtensions: ["conf", "vpn"], fm: fm)
+      if !enumRes.scanOK { scanOK = false }
+      for file in enumRes.files {
+        let readRes = readBoundedRegularFileWithStatus(atPath: file.path)
+        if readRes.permissionDenied { scanOK = false }
+        guard let data = readRes.data, let text = String(data: data, encoding: .utf8) else { continue }
         for d in extractFromWireGuard(content: text) {
           found.insert(d)
-          if found.count >= maxDiscoveredDomains { return found.sorted() }
+          if found.count >= maxDiscoveredDomains {
+            return DiscoveryScanResult(domains: found.sorted(), scanOK: scanOK)
+          }
         }
       }
     }
@@ -160,18 +196,22 @@ enum VPNConfigDiscovery {
       homeDirectory.appendingPathComponent(".config/xray"),
     ]
     for dir in proxyDirs {
-      for file in enumerateRegularFiles(in: dir, allowedExtensions: ["json", "yaml", "yml"], fm: fm) {
-        guard let data = readBoundedRegularFile(atPath: file.path),
-          let text = String(data: data, encoding: .utf8)
-        else { continue }
+      let enumRes = enumerateRegularFilesWithStatus(in: dir, allowedExtensions: ["json", "yaml", "yml"], fm: fm)
+      if !enumRes.scanOK { scanOK = false }
+      for file in enumRes.files {
+        let readRes = readBoundedRegularFileWithStatus(atPath: file.path)
+        if readRes.permissionDenied { scanOK = false }
+        guard let data = readRes.data, let text = String(data: data, encoding: .utf8) else { continue }
         for d in extractFromGenericConfig(content: text) {
           found.insert(d)
-          if found.count >= maxDiscoveredDomains { return found.sorted() }
+          if found.count >= maxDiscoveredDomains {
+            return DiscoveryScanResult(domains: found.sorted(), scanOK: scanOK)
+          }
         }
       }
     }
 
-    return found.sorted()
+    return DiscoveryScanResult(domains: found.sorted(), scanOK: scanOK)
   }
 
   static func extractFromOpenVPN(content: String) -> [String] {
@@ -208,28 +248,205 @@ enum VPNConfigDiscovery {
     return result
   }
 
+  /// Extracts ONLY transport `server` / `address` / `endpoint` fields from `outbounds`
+  /// and `proxies` sections. Never scrapes TLS `serverName`, `sni`, `realitySettings`,
+  /// or HTTP `Host` headers (which VLESS+Reality commonly spoofs as apple.com/microsoft.com).
   static func extractFromGenericConfig(content: String) -> [String] {
+    let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+      guard let data = trimmed.data(using: .utf8),
+        let obj = try? JSONSerialization.jsonObject(with: data)
+      else {
+        return []
+      }
+      var result: [String] = []
+      var seen = Set<String>()
+      extractFromJSONRoot(obj, into: &result, seen: &seen)
+      return result
+    }
+    return extractFromYAMLProxySections(content: content)
+  }
+
+  private static func appendCandidate(_ raw: String, into result: inout [String], seen: inout Set<String>) {
+    let host = stripEndpointPort(raw)
+    if let normalized = normalizeAcceptedDomain(host), seen.insert(normalized).inserted {
+      result.append(normalized)
+    }
+  }
+
+  private static func extractFromJSONRoot(
+    _ root: Any,
+    into result: inout [String],
+    seen: inout Set<String>
+  ) {
+    if let dict = root as? [String: Any] {
+      for sectionKey in ["outbounds", "proxies"] {
+        if let items = dict[sectionKey] as? [Any] {
+          for item in items {
+            if let entry = item as? [String: Any] {
+              extractFromJSONOutboundOrProxy(entry, into: &result, seen: &seen)
+            }
+          }
+        }
+      }
+    } else if let arr = root as? [Any] {
+      for item in arr {
+        if let dict = item as? [String: Any] {
+          extractFromJSONRoot(dict, into: &result, seen: &seen)
+        }
+      }
+    }
+  }
+
+  private static func extractFromJSONOutboundOrProxy(
+    _ entry: [String: Any],
+    into result: inout [String],
+    seen: inout Set<String>
+  ) {
+    // Only transport endpoint keys at outbound/proxy root (never streamSettings/tls/realitySettings/headers).
+    for key in ["server", "address", "endpoint"] {
+      if let raw = entry[key] as? String {
+        appendCandidate(raw, into: &result, seen: &seen)
+      }
+    }
+    guard let settings = entry["settings"] as? [String: Any] else { return }
+    for key in ["server", "address", "endpoint"] {
+      if let raw = settings[key] as? String {
+        appendCandidate(raw, into: &result, seen: &seen)
+      }
+    }
+    for arrayKey in ["vnext", "servers", "peers"] {
+      guard let nodes = settings[arrayKey] as? [Any] else { continue }
+      for node in nodes {
+        guard let nodeDict = node as? [String: Any] else { continue }
+        for key in ["address", "server", "endpoint"] {
+          if let raw = nodeDict[key] as? String {
+            appendCandidate(raw, into: &result, seen: &seen)
+          }
+        }
+      }
+    }
+  }
+
+  private static let ignoredYAMLSubkeys: Set<String> = [
+    "ws-opts",
+    "ws-headers",
+    "headers",
+    "tls",
+    "tls-opts",
+    "reality-opts",
+    "http-opts",
+    "h2-opts",
+    "grpc-opts",
+    "streamsettings",
+    "stream-settings",
+    "tlssettings",
+    "realitysettings",
+    "wssettings",
+    "httpsettings",
+    "grpcsettings",
+    "dns",
+    "hosts",
+  ]
+
+  private static func extractFromYAMLProxySections(content: String) -> [String] {
     var result: [String] = []
     var seen = Set<String>()
-    // Matches JSON `"server": "host"` / `"address": "host"` and YAML `server: host`
-    let patterns = [
-      #"(?i)"(?:server|address)"\s*:\s*"([^"\s]+)""#,
-      #"(?im)^\s*-?\s*(?:server|address)\s*:\s*['"]?([A-Za-z0-9.\-]+)['"]?\s*$"#,
-    ]
-    let nsRange = NSRange(content.startIndex..<content.endIndex, in: content)
-    for pattern in patterns {
-      guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-      for match in regex.matches(in: content, range: nsRange) {
-        guard match.numberOfRanges >= 2,
-          let range = Range(match.range(at: 1), in: content)
-        else { continue }
-        let candidate = stripEndpointPort(String(content[range]))
-        if let normalized = normalizeAcceptedDomain(candidate), seen.insert(normalized).inserted {
-          result.append(normalized)
+    var inTargetSection = false
+    var targetSectionIndent = -1
+    var ignoredBlockIndent: Int? = nil
+
+    let blockFieldRegex = try? NSRegularExpression(
+      pattern: #"(?i)^[- ]*(?:server|address|endpoint)\s*:\s*['"]?([A-Za-z0-9.\-:]+)['"]?\s*(?:#.*)?$"#
+    )
+    let flowFieldRegex = try? NSRegularExpression(
+      pattern: #"(?i)(?:[{,\s])(?:server|address|endpoint)\s*:\s*['"]?([A-Za-z0-9.\-:]+)['"]?(?=[,}\s]|$)"#
+    )
+
+    for rawLine in content.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }) {
+      let lineStr = String(rawLine)
+      let trimmed = lineStr.trimmingCharacters(in: .whitespaces)
+      if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+
+      let indent = lineStr.prefix(while: { $0 == " " || $0 == "\t" }).count
+
+      // Leaving ignored nested block when indentation returns to or above its header
+      if let igIndent = ignoredBlockIndent, indent <= igIndent {
+        ignoredBlockIndent = nil
+      }
+
+      // Leaving top-level section when indentation returns to or above section header
+      if inTargetSection && indent <= targetSectionIndent {
+        // List items aligned at the same indent as `proxies:` are still part of the section
+        if !(indent == targetSectionIndent && trimmed.hasPrefix("-")) {
+          inTargetSection = false
+          ignoredBlockIndent = nil
+        }
+      }
+
+      if !inTargetSection {
+        if indent == 0 {
+          let lower = trimmed.lowercased()
+          if lower == "proxies:" || lower == "outbounds:"
+            || lower.hasPrefix("proxies: ") || lower.hasPrefix("outbounds: ")
+          {
+            inTargetSection = true
+            targetSectionIndent = indent
+          }
+        }
+        continue
+      }
+
+      if ignoredBlockIndent != nil {
+        continue
+      }
+
+      // Check whether this line starts an ignored nested mapping (e.g. ws-opts:, headers:, reality-opts:)
+      let strippedItem = trimmed.hasPrefix("- ") ? String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces) : trimmed
+      if let colonIdx = strippedItem.firstIndex(of: ":") {
+        let keyName = strippedItem[..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
+        if ignoredYAMLSubkeys.contains(keyName) {
+          let afterColon = strippedItem[strippedItem.index(after: colonIdx)...].trimmingCharacters(in: .whitespaces)
+          if afterColon.isEmpty || afterColon.hasPrefix("#") {
+            ignoredBlockIndent = indent
+          }
+          continue
+        }
+      }
+
+      if trimmed.contains("{") && trimmed.contains("}") {
+        // Strip nested ignored flow maps like `ws-opts: { ... }` before matching transport keys
+        let sanitizedFlow = stripIgnoredFlowSubmaps(trimmed)
+        let nsRange = NSRange(sanitizedFlow.startIndex..<sanitizedFlow.endIndex, in: sanitizedFlow)
+        if let matches = flowFieldRegex?.matches(in: sanitizedFlow, range: nsRange) {
+          for match in matches where match.numberOfRanges >= 2 {
+            guard let range = Range(match.range(at: 1), in: sanitizedFlow) else { continue }
+            appendCandidate(String(sanitizedFlow[range]), into: &result, seen: &seen)
+          }
+        }
+      } else {
+        let nsRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        if let match = blockFieldRegex?.firstMatch(in: trimmed, range: nsRange),
+          match.numberOfRanges >= 2,
+          let range = Range(match.range(at: 1), in: trimmed)
+        {
+          appendCandidate(String(trimmed[range]), into: &result, seen: &seen)
         }
       }
     }
     return result
+  }
+
+  private static func stripIgnoredFlowSubmaps(_ line: String) -> String {
+    var out = line
+    for key in ignoredYAMLSubkeys {
+      guard let regex = try? NSRegularExpression(
+        pattern: "(?i)" + NSRegularExpression.escapedPattern(for: key) + #"\s*:\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"#
+      ) else { continue }
+      let range = NSRange(out.startIndex..<out.endIndex, in: out)
+      out = regex.stringByReplacingMatches(in: out, range: range, withTemplate: "")
+    }
+    return out
   }
 
   private static func stripEndpointPort(_ raw: String) -> String {
@@ -246,32 +463,45 @@ enum VPNConfigDiscovery {
     return trimmed
   }
 
-  private static func enumerateRegularFiles(
+  private static func enumerateRegularFilesWithStatus(
     in directory: URL,
     allowedExtensions: Set<String>,
     fm: FileManager
-  ) -> [URL] {
+  ) -> (files: [URL], scanOK: Bool) {
     var isDir: ObjCBool = false
-    guard fm.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue else {
-      return []
+    guard fm.fileExists(atPath: directory.path, isDirectory: &isDir) else {
+      // Missing directory is normal; only unreadable existing directories fail scanOK.
+      return ([], true)
     }
-    guard let entries = try? fm.contentsOfDirectory(
-      at: directory,
-      includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-      options: [.skipsHiddenFiles]
-    ) else {
-      return []
+    guard isDir.boolValue else {
+      return ([], true)
     }
-    var files: [URL] = []
-    for url in entries {
-      let ext = url.pathExtension.lowercased()
-      guard allowedExtensions.contains(ext) else { continue }
-      let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-      if vals?.isSymbolicLink == true { continue }
-      if vals?.isRegularFile == true {
-        files.append(url)
+    do {
+      let entries = try fm.contentsOfDirectory(
+        at: directory,
+        includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+        options: [.skipsHiddenFiles]
+      )
+      var files: [URL] = []
+      for url in entries {
+        let ext = url.pathExtension.lowercased()
+        guard allowedExtensions.contains(ext) else { continue }
+        let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        if vals?.isSymbolicLink == true { continue }
+        if vals?.isRegularFile == true {
+          files.append(url)
+        }
       }
+      return (files, true)
+    } catch {
+      let nsErr = error as NSError
+      let isPermDenied =
+        (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileReadNoPermissionError)
+        || (nsErr.domain == NSPOSIXErrorDomain && (nsErr.code == Int(EACCES) || nsErr.code == Int(EPERM)))
+        || ((nsErr.userInfo[NSUnderlyingErrorKey] as? NSError).map {
+          $0.domain == NSPOSIXErrorDomain && ($0.code == Int(EACCES) || $0.code == Int(EPERM))
+        } ?? false)
+      return ([], !isPermDenied)
     }
-    return files
   }
 }
