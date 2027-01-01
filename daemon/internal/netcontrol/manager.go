@@ -12,6 +12,7 @@ import (
 	"co.directroute/daemon/internal/darwin"
 	"co.directroute/daemon/internal/ipc"
 	"co.directroute/daemon/internal/logbuf"
+	"golang.org/x/net/route"
 )
 
 const (
@@ -100,6 +101,7 @@ type StateMachine struct {
 	bypassTable            *BypassTable
 	dohPinnedIPs           []netip.Addr
 	fakeDNSIP              netip.Addr
+	customDoHBootstrapIP   netip.Addr
 	retryAttempt           int
 	flushDNSFn             func()
 	transitionTimer        *time.Timer
@@ -327,6 +329,17 @@ func (sm *StateMachine) SetFakeDNSIP(ip netip.Addr) {
 	}
 	sm.mu.Lock()
 	sm.fakeDNSIP = ip
+	sm.mu.Unlock()
+}
+
+// SetCustomDoHBootstrapIP stores the user-configured DoH bootstrap IP excluded from
+// TUN outer VPN peer route discovery.
+func (sm *StateMachine) SetCustomDoHBootstrapIP(ip netip.Addr) {
+	if ip.IsValid() {
+		ip = ip.Unmap()
+	}
+	sm.mu.Lock()
+	sm.customDoHBootstrapIP = ip
 	sm.mu.Unlock()
 }
 
@@ -634,17 +647,113 @@ func (sm *StateMachine) emitPolicyModeChange(mode PolicyMode) {
 	}
 }
 
+const maxTUNOuterPeerIPs = 12
+
+var reservedVPNProbePrefix = netip.MustParsePrefix("10.10.34.0/24")
+
+// DiscoverTUNOuterPeerIPs extracts explicit /32 host gateway routes bound to phyIfIndex
+// from the XNU AF_INET routing table, filtering out non-global, private, 10.10.34.0/24,
+// and excluded addresses. Results are deduplicated, sorted, and capped at 12 IPs.
+func DiscoverTUNOuterPeerIPs(phyIfIndex uint32, exclude ...netip.Addr) []netip.Addr {
+	if phyIfIndex == 0 {
+		return nil
+	}
+	rib, err := route.FetchRIB(syscall.AF_INET, route.RIBTypeRoute, 0)
+	if err != nil {
+		return nil
+	}
+	msgs, err := route.ParseRIB(route.RIBTypeRoute, rib)
+	if err != nil {
+		return nil
+	}
+	return extractTUNOuterPeerIPsFromRIB(msgs, phyIfIndex, exclude...)
+}
+
+func extractTUNOuterPeerIPsFromRIB(msgs []route.Message, phyIfIndex uint32, exclude ...netip.Addr) []netip.Addr {
+	if phyIfIndex == 0 || len(msgs) == 0 {
+		return nil
+	}
+	excl := make(map[netip.Addr]struct{}, len(exclude))
+	for _, ip := range exclude {
+		if ip.IsValid() {
+			excl[ip.Unmap()] = struct{}{}
+		}
+	}
+	seen := make(map[netip.Addr]struct{})
+	var out []netip.Addr
+	for _, m := range msgs {
+		rm, ok := m.(*route.RouteMessage)
+		if !ok || len(rm.Addrs) <= syscall.RTAX_DST {
+			continue
+		}
+		if (rm.Flags&syscall.RTF_HOST) == 0 || (rm.Flags&syscall.RTF_GATEWAY) == 0 || rm.Index != int(phyIfIndex) {
+			continue
+		}
+		dstAddr, ok := rm.Addrs[syscall.RTAX_DST].(*route.Inet4Addr)
+		if !ok {
+			continue
+		}
+		ip := netip.AddrFrom4(dstAddr.IP).Unmap()
+		if !ip.IsValid() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+			continue
+		}
+		if reservedVPNProbePrefix.Contains(ip) {
+			continue
+		}
+		if _, skip := excl[ip]; skip {
+			continue
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	slices.SortFunc(out, func(a, b netip.Addr) int { return a.Compare(b) })
+	if len(out) > maxTUNOuterPeerIPs {
+		out = out[:maxTUNOuterPeerIPs]
+	}
+	return out
+}
+
 func (sm *StateMachine) extractVPNPeerIPs(snap Snapshot) []netip.Addr {
 	sm.mu.RLock()
 	fn := sm.vpnPeerIPsFn
+	bootstrapIP := sm.customDoHBootstrapIP
+	fakeDNSIP := sm.fakeDNSIP
 	sm.mu.RUnlock()
 	if fn != nil {
 		return fn(snap)
+	}
+	if snap.ActiveVPN.Interface != nil && *snap.ActiveVPN.Interface != "" && snap.PhysicalIfIndex > 0 {
+		exclude := make([]netip.Addr, 0, len(snap.PhysicalDNS)+3)
+		if snap.PhysicalGateway.IsValid() {
+			exclude = append(exclude, snap.PhysicalGateway)
+		}
+		exclude = append(exclude, snap.PhysicalDNS...)
+		if bootstrapIP.IsValid() {
+			exclude = append(exclude, bootstrapIP)
+		}
+		if fakeDNSIP.IsValid() {
+			exclude = append(exclude, fakeDNSIP)
+		}
+		if peers := DiscoverTUNOuterPeerIPs(snap.PhysicalIfIndex, exclude...); len(peers) > 0 {
+			return peers
+		}
 	}
 	if len(snap.ProxyRemoteIPs) > 0 {
 		return append([]netip.Addr(nil), snap.ProxyRemoteIPs...)
 	}
 	return nil
+}
+
+func (sm *StateMachine) pinActiveVPNPeersLocked(ctx context.Context, snap Snapshot) {
+	if peers := sm.extractVPNPeerIPs(snap); len(peers) > 0 {
+		sm.bypassTable.SetPinned(peers...)
+	}
+	if err := sm.pf.SyncBypassTables(ctx, sm.bypassTable); err != nil && sm.logs != nil {
+		sm.logs.Warn("pf", "SyncBypassTables failed pinning active VPN peers: %v", err)
+	}
 }
 
 // enterFailClosedPFLocked enforces the Q1 Armed -> Fail-Closed ordering:
@@ -669,8 +778,12 @@ func (sm *StateMachine) enterFailClosedPFLocked(ctx context.Context, snap Snapsh
 	if _, err := sm.pf.EnsureLiveRootAnchor(ctx); err != nil && sm.logs != nil {
 		sm.logs.Warn("pf", "EnsureLiveRootAnchor failed: %v", err)
 	}
-	if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil && sm.logs != nil {
-		sm.logs.Warn("pf", "ApplyPolicy(fail_closed) failed: %v", err)
+	if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil {
+		if sm.logs != nil {
+			sm.logs.Warn("pf", "ApplyPolicy(fail_closed) failed: %v (keeping capture routes active)", err)
+		}
+		sm.emitPolicyModeChange(PolicyModeFailClosed)
+		return
 	}
 	if err := sm.pf.SyncBypassTables(ctx, sm.bypassTable); err != nil && sm.logs != nil {
 		sm.logs.Warn("pf", "SyncBypassTables failed entering fail-closed: %v", err)
@@ -2569,14 +2682,9 @@ func (sm *StateMachine) applyReconcileLocked(ctx context.Context, pfActive, amnA
 		transCB(false, snap)
 	}
 
-	// Q1 Fail-Closed -> Armed Step 1: pin active VPN outer peer IP(s) outside LRU cap + SyncBypassTables.
-	if pfEnabled && sm.pf != nil && (wasPFFailClosed || wasPause || wasGrace) {
-		if peers := sm.extractVPNPeerIPs(snap); len(peers) > 0 {
-			sm.bypassTable.SetPinned(peers...)
-		}
-		if err := sm.pf.SyncBypassTables(ctx, sm.bypassTable); err != nil && sm.logs != nil {
-			sm.logs.Warn("pf", "SyncBypassTables failed returning to armed: %v", err)
-		}
+	// Q1 Fail-Closed -> Armed & cold-start Armed Step 1: pin active VPN outer peer IP(s) outside LRU cap + SyncBypassTables.
+	if pfEnabled && sm.pf != nil {
+		sm.pinActiveVPNPeersLocked(ctx, snap)
 	}
 
 	if err := sm.routes.EnsureIfScopeRoutesWithIP(ctx, snap.PhysicalIF, snap.PhysicalGateway, vpnIF, snap.VPNIP); err != nil {

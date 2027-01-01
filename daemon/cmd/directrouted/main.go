@@ -36,7 +36,7 @@ const (
 	defaultPIDFile         = "/var/run/co.directroute/directrouted.pid"
 	defaultErrLogPath      = "/var/log/co.directroute/daemon.err.log"
 	defaultBypassCachePath = "/Library/Application Support/DirectRoute3/discovered_bypass.json"
-	daemonVersion          = "1.4.1"
+	daemonVersion          = "1.5.0"
 	maxPoisonDomains       = 16
 )
 
@@ -349,6 +349,7 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 
 	app.sm = netcontrol.NewStateMachine(routes, pf, logs, app.onArm, app.onDisarm)
 	app.sm.SetAdvisoryHealth(true)
+	app.sm.SetHealthTXBytesFn(darwin.GetInterfaceTXBytes)
 	app.sm.SetPFFailClosedEnabled(os.Geteuid() == 0)
 	app.syncDoHPinnedIPs("")
 	app.sm.SetOnPolicyModeChange(func(mode netcontrol.PolicyMode) {
@@ -1441,6 +1442,11 @@ func (a *DaemonApp) ApplyRuntimeOptions(_ context.Context, opts ipc.RuntimeOptio
 		dotHost = strings.TrimSpace(*opts.CustomDoTHost)
 	}
 	if opts.CustomDoHBootstrapIP != nil {
+		if ip, perr := netip.ParseAddr(strings.TrimSpace(bootstrapIP)); perr == nil {
+			a.sm.SetCustomDoHBootstrapIP(ip)
+		} else {
+			a.sm.SetCustomDoHBootstrapIP(netip.Addr{})
+		}
 		bootstrapIP = strings.TrimSpace(*opts.CustomDoHBootstrapIP)
 	}
 	dohRes := a.dohRes
@@ -1468,6 +1474,11 @@ func (a *DaemonApp) ApplyRuntimeOptions(_ context.Context, opts ipc.RuntimeOptio
 		a.customDoTHost = dotHost
 	}
 	if opts.CustomDoHBootstrapIP != nil {
+		if ip, perr := netip.ParseAddr(strings.TrimSpace(bootstrapIP)); perr == nil {
+			a.sm.SetCustomDoHBootstrapIP(ip)
+		} else {
+			a.sm.SetCustomDoHBootstrapIP(netip.Addr{})
+		}
 		a.customDoHBootstrapIP = bootstrapIP
 	}
 	if opts.VPNBypassDomains != nil {
@@ -1493,6 +1504,11 @@ func (a *DaemonApp) ApplyRuntimeOptions(_ context.Context, opts ipc.RuntimeOptio
 	a.mu.Unlock()
 
 	if opts.CustomDoHBootstrapIP != nil {
+		if ip, perr := netip.ParseAddr(strings.TrimSpace(bootstrapIP)); perr == nil {
+			a.sm.SetCustomDoHBootstrapIP(ip)
+		} else {
+			a.sm.SetCustomDoHBootstrapIP(netip.Addr{})
+		}
 		a.syncDoHPinnedIPs(bootstrapIP)
 	}
 	if opts.DiscoveredVPNBypassDomains != nil {

@@ -2,6 +2,7 @@ package netcontrol
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -9,20 +10,23 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"co.directroute/daemon/internal/darwin"
 	"co.directroute/daemon/internal/ipc"
 	"co.directroute/daemon/internal/logbuf"
+	"golang.org/x/net/route"
 )
 
 type recordingPFRunner struct {
-	mu      sync.Mutex
-	events  *[]string
-	calls   []string
-	enabled bool
-	anchors []string
+	mu          sync.Mutex
+	events      *[]string
+	calls       []string
+	enabled     bool
+	anchors     []string
+	failApplyFC bool
 }
 
 func (r *recordingPFRunner) record(entry string) {
@@ -57,6 +61,10 @@ func (r *recordingPFRunner) RunPFCTL(_ context.Context, stdin string, args ...st
 			tag = "pf_apply:reconnect_pause"
 		case strings.Contains(stdin, `label "dr_fail_closed_block"`):
 			tag = "pf_apply:fail_closed"
+			if r.failApplyFC {
+				r.record(tag + ":err")
+				return PFCommandResult{Stderr: "simulated pfctl failure"}, errors.New("exit status 1")
+			}
 		case strings.Contains(stdin, `label "dr_armed_direct"`):
 			tag = "pf_apply:armed"
 		}
@@ -490,5 +498,114 @@ func TestArmedFailClosedReconnectPauseExactOrdering(t *testing.T) {
 	}
 	if indexMatching(events, "pfctl -X 424242") < 0 {
 		t.Fatalf("Disable must release pf.token via pfctl -X, got %v", events)
+	}
+}
+
+func TestEnterFailClosedDoesNotFlushCaptureRoutesOnApplyError(t *testing.T) {
+	ctx := context.Background()
+	var events []string
+	pfr := &recordingPFRunner{events: &events, enabled: true, failApplyFC: true}
+	rr := &recordingRouteRunner{events: &events}
+	rm := NewRouteManager(rr)
+	rm.ifaceIndexByName = func(string) int { return 5 }
+	rm.listV4Routes = func() []routeEntry { return nil }
+	rm.listV6Routes = func() []routeEntry { return nil }
+
+	tmpDir := t.TempDir()
+	pfConf := filepath.Join(tmpDir, "pf.conf")
+	_ = os.WriteFile(pfConf, []byte("scrub-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\n"), 0o644)
+
+	pf := NewPFCoordinator(pfr)
+	pf.SetTokenPaths(filepath.Join(tmpDir, "pf.token"), filepath.Join(tmpDir, "pf.token.lock"))
+
+	vpnIF := "utun17"
+	cur := Snapshot{
+		ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindOpenVPN, Name: "OpenVPN", Interface: &vpnIF},
+		PhysicalIF:      "en0",
+		PhysicalIfIndex: 5,
+		PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+		VPNIfIndex:      12,
+		VPNIP:           netip.MustParseAddr("10.8.0.2"),
+	}
+
+	sm := NewStateMachine(rm, pf, logbuf.New(50), func(Snapshot) error { return nil }, nil)
+	sm.SetUTUNInfo("utun8", "198.19.0.0/16")
+	sm.SetPFConfPath(pfConf)
+	sm.SetPFFailClosedEnabled(true)
+	sm.SetFakeDNSIP(netip.MustParseAddr("198.19.0.1"))
+	sm.flushDNSFn = func() {}
+	var gotModes []PolicyMode
+	sm.SetOnPolicyModeChange(func(m PolicyMode) {
+		gotModes = append(gotModes, m)
+	})
+	sm.discoverFn = func(string, bool, bool) Snapshot { return cur }
+
+	sm.enterFailClosedPFLocked(ctx, cur)
+
+	if indexMatching(events, "pf_apply:fail_closed:err") < 0 {
+		t.Fatalf("expected simulated ApplyPolicy(fail_closed) failure, got events=%v", events)
+	}
+	if indexMatching(events, "route -n delete -net 0.0.0.0/2") >= 0 {
+		t.Fatalf("FlushCaptureRoutes MUST NOT run when ApplyPolicy(fail_closed) fails, got events=%v", events)
+	}
+	sm.mu.RLock()
+	active := sm.pfFailClosedActive
+	sm.mu.RUnlock()
+	if active {
+		t.Fatal("pfFailClosedActive must remain false when ApplyPolicy(fail_closed) fails so fail-closed stays retryable")
+	}
+	if !slices.Contains(gotModes, PolicyModeFailClosed) {
+		t.Fatalf("expected PolicyModeFailClosed emitted on failure, got %v", gotModes)
+	}
+}
+
+func TestExtractTUNOuterPeerIPsFromRIBFiltersAndCaps(t *testing.T) {
+	mkRoute := func(ip [4]byte, ifIdx int, flags int) route.Message {
+		return &route.RouteMessage{
+			Index: ifIdx,
+			Flags: flags,
+			Addrs: []route.Addr{
+				syscall.RTAX_DST: &route.Inet4Addr{IP: ip},
+			},
+		}
+	}
+	const hostGW = syscall.RTF_HOST | syscall.RTF_GATEWAY
+	msgs := []route.Message{
+		// Should be filtered out:
+		mkRoute([4]byte{192, 168, 1, 1}, 5, hostGW),     // PhysicalGW + RFC1918
+		mkRoute([4]byte{1, 1, 1, 1}, 5, hostGW),         // PhysicalDNS
+		mkRoute([4]byte{8, 8, 8, 8}, 5, hostGW),         // CustomDoHBootstrapIP
+		mkRoute([4]byte{198, 19, 0, 1}, 5, hostGW),      // FakeDNSIP
+		mkRoute([4]byte{10, 0, 0, 1}, 5, hostGW),        // RFC1918
+		mkRoute([4]byte{172, 16, 0, 1}, 5, hostGW),      // RFC1918
+		mkRoute([4]byte{10, 10, 34, 2}, 5, hostGW),      // 10.10.34.x
+		mkRoute([4]byte{127, 0, 0, 1}, 5, hostGW),       // loopback
+		mkRoute([4]byte{169, 254, 1, 1}, 5, hostGW),     // link-local
+		mkRoute([4]byte{224, 0, 0, 1}, 5, hostGW),       // multicast
+		mkRoute([4]byte{198, 51, 100, 99}, 9, hostGW),   // wrong ifIndex
+		mkRoute([4]byte{198, 51, 100, 98}, 5, syscall.RTF_GATEWAY), // not RTF_HOST
+		mkRoute([4]byte{198, 51, 100, 97}, 5, syscall.RTF_HOST),    // not RTF_GATEWAY
+		// Duplicate valid IP:
+		mkRoute([4]byte{203, 0, 113, 20}, 5, hostGW),
+		mkRoute([4]byte{203, 0, 113, 20}, 5, hostGW),
+	}
+	// Add 14 more unique public IPs (total 15 unique valid -> must cap at 12, sorted ascending).
+	for i := 1; i <= 14; i++ {
+		msgs = append(msgs, mkRoute([4]byte{198, 51, 100, byte(30 - i)}, 5, hostGW))
+	}
+
+	got := extractTUNOuterPeerIPsFromRIB(
+		msgs,
+		5,
+		netip.MustParseAddr("192.168.1.1"),
+		netip.MustParseAddr("1.1.1.1"),
+		netip.MustParseAddr("8.8.8.8"),
+		netip.MustParseAddr("198.19.0.1"),
+	)
+	if len(got) != 12 {
+		t.Fatalf("expected cap at 12 IPs, got %d: %v", len(got), got)
+	}
+	if got[0] != netip.MustParseAddr("198.51.100.16") || got[11] != netip.MustParseAddr("198.51.100.27") {
+		t.Fatalf("expected sorted first 12 public IPs [198.51.100.16..27], got %v", got)
 	}
 }
