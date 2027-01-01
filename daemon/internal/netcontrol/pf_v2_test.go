@@ -400,7 +400,7 @@ func TestRenderPolicyRulesAllModesAndOrdering(t *testing.T) {
 		"icmp6-type { routersol, routeradv, neighbrsol, neighbradv }",
 		"user _directroute_direct",
 		"to <doh_pinned_ips> port 443 user _directroute_direct",
-		`block drop out quick proto { udp, tcp } to any port { 53, 853 } label "dr_dns_block"`,
+		`block drop out quick on en0 proto { udp, tcp } to any port { 53, 853 } label "dr_dns_block"`,
 		`block drop out quick on ! lo0 inet6 all label "dr_fail_closed_block"`,
 		`pass out quick on en0 to <vpn_bypass_pinned> keep state label "dr_vpn_bootstrap"`,
 		`pass out quick on en0 to <vpn_bypass_ips> keep state label "dr_vpn_bootstrap"`,
@@ -444,7 +444,7 @@ func TestRenderPolicyRulesAllModesAndOrdering(t *testing.T) {
 		t.Fatalf("expected custom CDN ports in reconnect_pause:\n%s", rpRules)
 	}
 
-	// 3. Armed: dr_armed_direct + VPN iface pass.
+	// 3. Armed: dr_armed_direct + VPN iface pass + DNS leak block scoped to phyIF only.
 	armSpec := baseSpec
 	armSpec.Mode = PolicyModeArmed
 	armRules := RenderPolicyRules(armSpec)
@@ -454,6 +454,15 @@ func TestRenderPolicyRulesAllModesAndOrdering(t *testing.T) {
 	}
 	if !strings.Contains(armRules, "pass out quick on utun7 all keep state") {
 		t.Fatalf("missing VPNIF pass rule in Armed mode:\n%s", armRules)
+	}
+	if !strings.Contains(armRules, `block drop out quick on en0 proto { udp, tcp } to any port { 53, 853 } label "dr_dns_block"`) {
+		t.Fatalf("expected DNS leak block scoped to en0 in Armed mode:\n%s", armRules)
+	}
+	if strings.Contains(armRules, `block drop out quick proto { udp, tcp } to any port { 53, 853 }`) {
+		t.Fatalf("Armed mode must NOT emit unscoped DNS block that drops VPN DNS on utun:\n%s", armRules)
+	}
+	if strings.Contains(armRules, `block drop out quick on utun7 proto { udp, tcp } to any port { 53, 853 }`) {
+		t.Fatalf("Armed mode must NOT block DNS on vpnIF utun7:\n%s", armRules)
 	}
 
 	// Validate all 3 modes against macOS pfctl -n -f - (read-only dry-run).
