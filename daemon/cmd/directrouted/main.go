@@ -350,6 +350,7 @@ func NewDaemonApp(egressPath string, uPaths UninstallPaths) (*DaemonApp, error) 
 	app.sm = netcontrol.NewStateMachine(routes, pf, logs, app.onArm, app.onDisarm)
 	app.sm.SetAdvisoryHealth(true)
 	app.sm.SetPFFailClosedEnabled(os.Geteuid() == 0)
+	app.syncDoHPinnedIPs("")
 	app.sm.SetOnPolicyModeChange(func(mode netcontrol.PolicyMode) {
 		app.mu.Lock()
 		app.policyMode = mode
@@ -737,6 +738,29 @@ func (a *DaemonApp) seedOrRefreshAutonomousBypass() {
 	} else {
 		a.logs.Info("dns", "cold-start VPN bypass cache seeded: %d domains (rejected=%d ips=%d)", len(valid), rejected, len(eps.IPs))
 	}
+}
+
+func (a *DaemonApp) syncDoHPinnedIPs(customBootstrap string) {
+	if a.sm == nil {
+		return
+	}
+	ips := netcontrol.DefaultDoHPinnedIPs()
+	if raw := strings.TrimSpace(customBootstrap); raw != "" {
+		if addr, err := netip.ParseAddr(raw); err == nil {
+			addr = addr.Unmap()
+			dup := false
+			for _, existing := range ips {
+				if existing.Unmap() == addr {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				ips = append(ips, addr)
+			}
+		}
+	}
+	a.sm.SetDoHPinnedIPs(ips)
 }
 
 func (a *DaemonApp) refreshAutonomousVPNBypass() {
@@ -1468,6 +1492,9 @@ func (a *DaemonApp) ApplyRuntimeOptions(_ context.Context, opts ipc.RuntimeOptio
 	cachedDiscoveredCount := len(a.autonomousBypass.Domains)
 	a.mu.Unlock()
 
+	if opts.CustomDoHBootstrapIP != nil {
+		a.syncDoHPinnedIPs(bootstrapIP)
+	}
 	if opts.DiscoveredVPNBypassDomains != nil {
 		scanOK := true
 		if opts.VPNBypassScanOK != nil {
@@ -1883,7 +1910,6 @@ func runCleanup(ctx context.Context) error {
 		return err
 	}
 	app.StartupSweep(ctx)
-	app.seedOrRefreshAutonomousBypass()
 	app.Close(ctx)
 	return nil
 }

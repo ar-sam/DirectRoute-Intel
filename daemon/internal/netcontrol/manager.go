@@ -155,7 +155,9 @@ type watchSignal struct {
 	fromSCDynamicStore bool
 }
 
-func defaultDoHPinnedIPs() []netip.Addr {
+// DefaultDoHPinnedIPs returns the built-in public DoH resolver IPs permitted inside
+// <doh_pinned_ips> for _directroute_direct.
+func DefaultDoHPinnedIPs() []netip.Addr {
 	return []netip.Addr{
 		netip.MustParseAddr("1.1.1.1"),
 		netip.MustParseAddr("1.0.0.1"),
@@ -170,6 +172,10 @@ func defaultDoHPinnedIPs() []netip.Addr {
 		netip.MustParseAddr("2620:fe::fe"),
 		netip.MustParseAddr("2620:fe::9"),
 	}
+}
+
+func defaultDoHPinnedIPs() []netip.Addr {
+	return DefaultDoHPinnedIPs()
 }
 
 func NewStateMachine(routes *RouteManager, pf *PFCoordinator, logs *logbuf.Buffer, onArm func(Snapshot) error, onDisarm func()) *StateMachine {
@@ -324,11 +330,31 @@ func (sm *StateMachine) SetFakeDNSIP(ip netip.Addr) {
 	sm.mu.Unlock()
 }
 
-// SetDoHPinnedIPs overrides the pinned DoH server IPs rendered in <doh_pinned_ips>.
+// DoHPinnedIPs returns a copy of the currently configured <doh_pinned_ips> list.
+func (sm *StateMachine) DoHPinnedIPs() []netip.Addr {
+	sm.mu.RLock()
+	out := append([]netip.Addr(nil), sm.dohPinnedIPs...)
+	sm.mu.RUnlock()
+	return out
+}
+
+// SetDoHPinnedIPs overrides the pinned DoH server IPs rendered in <doh_pinned_ips>
+// and immediately syncs the PF table when PF fail-closed mode is active.
 func (sm *StateMachine) SetDoHPinnedIPs(ips []netip.Addr) {
 	sm.mu.Lock()
 	sm.dohPinnedIPs = append([]netip.Addr(nil), ips...)
+	pfEnabled := sm.pfFailClosedEnabled
+	pfActive := sm.pfFailClosedActive
 	sm.mu.Unlock()
+
+	if pfEnabled && pfActive && sm.pf != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cidrs := formatDoHCIDRs(ips)
+		if err := sm.pf.SyncSingleBypassTable(ctx, TableDoHPinnedIPs, cidrs); err != nil && sm.logs != nil {
+			sm.logs.Warn("pf", "SyncSingleBypassTable(%s) failed: %v", TableDoHPinnedIPs, err)
+		}
+	}
 }
 
 // BypassTable returns the bounded PF bypass table manager.
@@ -1692,8 +1718,10 @@ func (sm *StateMachine) refreshPFAndAnchor(ctx context.Context) {
 	sm.mu.RLock()
 	enabled := sm.enabled
 	quiesced := sm.quiesced
+	vpnKind := sm.snap.ActiveVPN.Kind
+	vpnIF := sm.snap.ActiveVPN.Interface
 	sm.mu.RUnlock()
-	if !enabled || quiesced {
+	if !enabled || quiesced || vpnKind == ipc.VPNKindNone || vpnIF == nil || *vpnIF == "" {
 		return
 	}
 
@@ -2272,18 +2300,16 @@ func (sm *StateMachine) teardown(ctx context.Context, explicitDisable bool) {
 	sm.routes.FlushAll(fctx)
 	fcancel()
 	pctx, pcancel := context.WithTimeout(ctx, 1*time.Second)
-	if explicitDisable && pfEnabled && sm.pf != nil {
-		if err := sm.pf.FlushPolicyAnchor(pctx); err != nil && sm.logs != nil {
-			sm.logs.Warn("pf", "FlushPolicyAnchor failed: %v", err)
-		}
-		if err := sm.pf.FlushLegacyBypassAnchor(pctx); err != nil && sm.logs != nil {
-			sm.logs.Warn("pf", "FlushLegacyBypassAnchor failed: %v", err)
-		}
-		if err := sm.pf.ReleaseToken(pctx); err != nil && sm.logs != nil {
-			sm.logs.Warn("pf", "ReleaseToken failed: %v", err)
+	if sm.pf != nil {
+		// Cleanup flushes co.directroute/policy (all 4 tables + rules) and legacy dr_bypass
+		// WITHOUT releasing pf.token so SIGTERM/restart never orphans fail-closed block rules.
+		sm.pf.Cleanup(pctx)
+		if explicitDisable && pfEnabled {
+			if err := sm.pf.ReleaseToken(pctx); err != nil && sm.logs != nil {
+				sm.logs.Warn("pf", "ReleaseToken failed: %v", err)
+			}
 		}
 	}
-	sm.pf.Cleanup(pctx)
 	pcancel()
 	if sm.onDisarm != nil {
 		sm.onDisarm()
