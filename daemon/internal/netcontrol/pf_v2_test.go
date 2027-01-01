@@ -770,3 +770,150 @@ func TestCleanupFlushesPolicyAndLegacyWithoutReleasingToken(t *testing.T) {
 	}
 }
 
+func TestSyncBypassTablesDoesNotShortCircuit(t *testing.T) {
+	ctx := context.Background()
+	var attempted []string
+	runner := &fakePFCommandRunner{
+		handler: func(_ string, args []string) (PFCommandResult, error) {
+			joined := strings.Join(args, " ")
+			attempted = append(attempted, joined)
+			if strings.Contains(joined, TableVPNBypassPinned) {
+				return PFCommandResult{ExitCode: 255, Stderr: "pfctl: Table does not exist."}, errors.New("exit status 255")
+			}
+			if strings.Contains(joined, TableVPNBypassCDN) {
+				return PFCommandResult{ExitCode: 1, Stderr: "cdn err"}, errors.New("exit status 1")
+			}
+			return PFCommandResult{}, nil
+		},
+	}
+	coord := NewPFCoordinator(runner)
+	bt := NewBypassTable()
+	bt.Pin(netip.MustParseAddr("194.39.254.87"))
+	bt.Add("ded.example.com", []netip.Addr{netip.MustParseAddr("203.0.113.10")}, false, 600*time.Second)
+	bt.Add("cdn.example.com", []netip.Addr{netip.MustParseAddr("198.51.100.10")}, true, 600*time.Second)
+
+	err := coord.SyncBypassTables(ctx, bt)
+	if err == nil {
+		t.Fatal("expected joined error from SyncBypassTables")
+	}
+	if !strings.Contains(err.Error(), TableVPNBypassPinned) || !strings.Contains(err.Error(), TableVPNBypassCDN) {
+		t.Fatalf("expected errors from both failing tables, got %v", err)
+	}
+	if len(attempted) != 3 {
+		t.Fatalf("expected all 3 tables attempted without short-circuit, got %d: %v", len(attempted), attempted)
+	}
+}
+
+func TestFlushPolicyAnchorIgnoresMissingTableOrAnchor(t *testing.T) {
+	ctx := context.Background()
+	runner := &fakePFCommandRunner{
+		handler: func(_ string, args []string) (PFCommandResult, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "-T flush") {
+				return PFCommandResult{ExitCode: 255, Stderr: "pfctl: Table does not exist."}, errors.New("exit status 255")
+			}
+			if strings.Contains(joined, "-F all") {
+				return PFCommandResult{ExitCode: 255, Stderr: "pfctl: Anchor does not exist."}, errors.New("exit status 255")
+			}
+			return PFCommandResult{}, nil
+		},
+	}
+	coord := NewPFCoordinator(runner)
+	var warnCount int
+	coord.SetLogger(func(args []string, exitCode int, stderr string, dur time.Duration, err error) {
+		if err != nil {
+			warnCount++
+		}
+	})
+
+	if err := coord.FlushPolicyAnchor(ctx); err != nil {
+		t.Fatalf("FlushPolicyAnchor must treat missing table/anchor as benign, got %v", err)
+	}
+	if err := coord.FlushLegacyBypassAnchor(ctx); err != nil {
+		t.Fatalf("FlushLegacyBypassAnchor must treat missing anchor as benign, got %v", err)
+	}
+	coord.Cleanup(ctx)
+	if warnCount != 0 {
+		t.Fatalf("expected zero WARN logs during missing-table/anchor flushes, got %d", warnCount)
+	}
+
+	// Non-cleanup SyncSingleBypassTable must still surface Table does not exist loudly.
+	if err := coord.SyncSingleBypassTable(ctx, TableVPNBypassPinned, nil); err == nil {
+		t.Fatal("expected SyncSingleBypassTable to return error on missing table")
+	}
+	if warnCount == 0 {
+		t.Fatal("expected SyncSingleBypassTable missing table to emit WARN error to logger")
+	}
+}
+
+type failingQueryPFRunner struct {
+	err error
+}
+
+func (f failingQueryPFRunner) QueryInfo(context.Context) (bool, []string, error) {
+	return false, nil, f.err
+}
+func (f failingQueryPFRunner) InstallBypassAnchor(context.Context, string, string) error { return nil }
+func (f failingQueryPFRunner) RemoveBypassAnchor(context.Context) error                  { return nil }
+
+func TestRefreshPreservesStateOnTimeoutError(t *testing.T) {
+	if defaultPFCTLTimeout != 5*time.Second {
+		t.Fatalf("expected defaultPFCTLTimeout=5s, got %v", defaultPFCTLTimeout)
+	}
+	ctx := context.Background()
+	coord := NewPFCoordinator(failingQueryPFRunner{err: context.DeadlineExceeded})
+	coord.mu.Lock()
+	coord.active = true
+	coord.amnAnchor = true
+	coord.anchorInstalled = true
+	coord.mu.Unlock()
+
+	var notified bool
+	coord.SetOnStatusChange(func(bool, bool, bool) { notified = true })
+
+	active, amn, inst := coord.Refresh(ctx)
+	if !active || !amn || !inst || notified {
+		t.Fatalf("expected prior PF state preserved without notification on timeout: active=%v amn=%v inst=%v notified=%v",
+			active, amn, inst, notified)
+	}
+}
+
+func TestKillStatesByLabelRetriesOnceOnError(t *testing.T) {
+	ctx := context.Background()
+
+	// Succeeds on retry (attempt 2).
+	var attempts int
+	runner1 := &fakePFCommandRunner{
+		handler: func(_ string, args []string) (PFCommandResult, error) {
+			attempts++
+			if attempts == 1 {
+				return PFCommandResult{ExitCode: -1, Stderr: "timeout"}, context.DeadlineExceeded
+			}
+			return PFCommandResult{}, nil
+		},
+	}
+	coord1 := NewPFCoordinator(runner1)
+	if err := coord1.KillStatesByLabel(ctx, LabelReconnectPause); err != nil {
+		t.Fatalf("expected retry to succeed, got %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected exactly 2 attempts, got %d", attempts)
+	}
+
+	// Fails both attempts -> returns error after 2 attempts.
+	attempts = 0
+	runner2 := &fakePFCommandRunner{
+		handler: func(_ string, args []string) (PFCommandResult, error) {
+			attempts++
+			return PFCommandResult{ExitCode: 1, Stderr: "boom"}, errors.New("exit status 1")
+		},
+	}
+	coord2 := NewPFCoordinator(runner2)
+	if err := coord2.KillStatesByLabel(ctx, LabelReconnectPause); err == nil {
+		t.Fatal("expected error when both attempts fail")
+	}
+	if attempts != 2 {
+		t.Fatalf("expected exactly 2 attempts before failing, got %d", attempts)
+	}
+}
+
