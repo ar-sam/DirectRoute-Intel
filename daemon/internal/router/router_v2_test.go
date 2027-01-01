@@ -264,3 +264,77 @@ func TestFailClosedDropNonDNSOnUTUN(t *testing.T) {
 		t.Fatalf("expected RCodeRefused from fail-closed DNS gatekeeper, got %v", rcode)
 	}
 }
+
+func TestFailClosedDropsNonFakeDNSAndNonInitialFragments(t *testing.T) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer pr.Close()
+
+	eng, _ := policy.NewEngine(nil, false)
+	pool, _ := dns.NewFakeIPPool(netip.MustParsePrefix("198.19.0.0/16"), 100)
+	dnsSrv := dns.NewServer(eng, pool, nil, nil)
+	dnsSrv.SetGatekeeperMode(dns.GatekeeperModeFailClosed)
+
+	r, err := NewRouter(pw, eng, pool, dnsSrv, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+	r.wg.Add(1)
+	go r.gvisorWriteLoop()
+
+	r.UpdateTarget(RouteTarget{
+		PhyIFName:            "en0",
+		PhyIfIndex:           5,
+		VPNTransitioning:     true,
+		FailClosedDropNonDNS: true,
+		FakeDNSIP:            netip.MustParseAddr("198.19.0.1"),
+	})
+
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x5566, RecursionDesired: true})
+	_ = b.StartQuestions()
+	_ = b.Question(dnsmessage.Question{
+		Name:  dnsmessage.MustNewName("leak.example.com."),
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	})
+	qWire, _ := b.Finish()
+
+	// 1. Fake-IP UDP/53 packet with dstIP != FakeDNSIP MUST be dropped (no reply).
+	otherFakeDNS := makeRawIPv4UDP([4]byte{198, 19, 0, 2}, [4]byte{198, 19, 0, 50}, 50054, 53, qWire)
+	r.ingestUTUNPacket(syscall.AF_INET, otherFakeDNS)
+
+	// 2. Non-initial IPv4 fragment (offset=1) even targeting FakeDNSIP:53 MUST be dropped.
+	fragDNS := makeRawIPv4UDP([4]byte{198, 19, 0, 2}, [4]byte{198, 19, 0, 1}, 50055, 53, qWire)
+	binary.BigEndian.PutUint16(fragDNS[6:8], 0x0001) // non-zero fragment offset
+	r.ingestUTUNPacket(syscall.AF_INET, fragDNS)
+
+	// 3. Fake-IP TCP/53 packet with dstIP != FakeDNSIP MUST get immediate TCP RST.
+	otherFakeTCP53 := makeRawIPv4TCP([4]byte{198, 19, 0, 2}, [4]byte{198, 19, 0, 50}, 50056, 53, 10, 20, 0x02, nil)
+	r.ingestUTUNPacket(syscall.AF_INET, otherFakeTCP53)
+
+	_ = pr.SetReadDeadline(time.Now().Add(1 * time.Second))
+	buf := make([]byte, 256)
+	n, err := pr.Read(buf)
+	if err != nil || n < 44 || buf[4+9] != 6 || (buf[4+33]&0x04) == 0 {
+		t.Fatalf("expected TCP RST for non-FakeDNSIP TCP/53 (proving prior UDP packets were dropped), got n=%d proto=%d err=%v", n, buf[4+9], err)
+	}
+
+	// 4. IPv6 UDP/53 packet during Fail-Closed MUST be dropped with ICMPv6 Destination Unreachable.
+	v6DNS := make([]byte, 48)
+	v6DNS[0] = 0x60
+	binary.BigEndian.PutUint16(v6DNS[4:6], 8)
+	v6DNS[6] = syscall.IPPROTO_UDP
+	v6DNS[7] = 64
+	v6DNS[23] = 1
+	v6DNS[39] = 2
+	binary.BigEndian.PutUint16(v6DNS[40:42], 50057)
+	binary.BigEndian.PutUint16(v6DNS[42:44], 53)
+	r.ingestUTUNPacket(syscall.AF_INET6, v6DNS)
+	n, err = pr.Read(buf)
+	if err != nil || n < 50 || binary.BigEndian.Uint32(buf[:4]) != syscall.AF_INET6 || buf[4+6] != 58 {
+		t.Fatalf("expected ICMPv6 Unreachable for IPv6 UDP/53 in fail-closed, got n=%d err=%v", n, err)
+	}
+}

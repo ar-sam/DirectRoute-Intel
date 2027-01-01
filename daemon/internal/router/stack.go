@@ -2042,11 +2042,20 @@ func (r *Router) ingestUTUNPacket(family uint32, ipPkt []byte) {
 		}
 		proto := ipPkt[9]
 		if t := r.getTarget(); t.VPNTransitioning && t.FailClosedDropNonDNS {
-			// Q1 Fail-Closed: drop/RST ALL non-DNS packets entering utun8 so cached Fake-IPs
-			// never hang or leak. Allow only UDP/TCP port 53 to reach the local DNS Gatekeeper.
+			// Trap 13 / Q1 Fail-Closed: drop non-initial IPv4 fragments immediately and
+			// drop/RST ALL non-DNS packets entering utun8. When FakeDNSIP is set, allow ONLY
+			// dstIP == FakeDNSIP && dstPort == 53 to reach the local DNS Gatekeeper.
+			flagsFrag := binary.BigEndian.Uint16(ipPkt[6:8])
+			if (flagsFrag & 0x1fff) != 0 {
+				return
+			}
+			var d4 [4]byte
+			copy(d4[:], ipPkt[16:20])
+			dstIP := netip.AddrFrom4(d4)
+			fakeIPOK := !t.FakeDNSIP.IsValid() || dstIP == t.FakeDNSIP
 			if proto == 17 && len(ipPkt) >= ihl+8 {
 				dstPort := binary.BigEndian.Uint16(ipPkt[ihl+2 : ihl+4])
-				if dstPort != 53 {
+				if dstPort != 53 || !fakeIPOK {
 					if dstPort == 443 {
 						if unreach := BuildICMPv4PortUnreachable(ipPkt); unreach != nil {
 							r.writeRawUTUNPacket(syscall.AF_INET, unreach)
@@ -2056,7 +2065,7 @@ func (r *Router) ingestUTUNPacket(family uint32, ipPkt []byte) {
 				}
 			} else if proto == 6 && len(ipPkt) >= ihl+20 {
 				dstPort := binary.BigEndian.Uint16(ipPkt[ihl+2 : ihl+4])
-				if dstPort != 53 {
+				if dstPort != 53 || !fakeIPOK {
 					if (ipPkt[ihl+13] & 0x04) == 0 {
 						if rst := BuildIPv4TCPRST(ipPkt); rst != nil {
 							r.writeRawUTUNPacket(syscall.AF_INET, rst)
@@ -2174,7 +2183,7 @@ func (r *Router) ingestUTUNPacket(family uint32, ipPkt []byte) {
 			v6DstPort = binary.BigEndian.Uint16(ipPkt[42:44])
 		}
 		if t.VPNTransitioning && t.FailClosedDropNonDNS {
-			if (v6Proto != syscall.IPPROTO_UDP && v6Proto != syscall.IPPROTO_TCP) || v6DstPort != 53 {
+			if (v6Proto != syscall.IPPROTO_UDP && v6Proto != syscall.IPPROTO_TCP) || v6DstPort != 53 || !t.FakeDNSIP.IsValid() || dstIP != t.FakeDNSIP {
 				if unreach := BuildICMPv6Unreachable(ipPkt); unreach != nil {
 					r.writeRawUTUNPacket(syscall.AF_INET6, unreach)
 				}

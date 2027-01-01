@@ -52,7 +52,7 @@ private struct SidebarView: View {
         VStack(alignment: .leading, spacing: 2) {
           Text("DirectRoute")
             .font(.system(size: 16, weight: .semibold))
-          Text("v1.4.1")
+          Text("v1.5.0")
             .font(.system(size: 11))
             .foregroundColor(.secondary)
         }
