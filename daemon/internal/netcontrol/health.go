@@ -26,6 +26,7 @@ const (
 
 	healthStallWarmup   = 30 * time.Second
 	healthStallDuration = 25 * time.Second
+	healthStallMaxTXGap = 10 * time.Second
 )
 
 var healthDegradedBackoff = []time.Duration{
@@ -53,10 +54,11 @@ type TunnelHealth struct {
 	lastRXBytes uint64
 	hasRXBytes  bool
 	lastRXAt    time.Time
-	lastTXBytes uint64
-	hasTXBytes  bool
-	stallSince  time.Time
-	stalled     bool
+	lastTXBytes     uint64
+	hasTXBytes      bool
+	lastTXAdvanceAt time.Time
+	stallSince      time.Time
+	stalled         bool
 
 	wakeGraceUntil   time.Time
 	passiveFails     []time.Time
@@ -141,6 +143,7 @@ func (h *TunnelHealth) Reset() {
 	h.lastRXAt = time.Time{}
 	h.lastTXBytes = 0
 	h.hasTXBytes = false
+	h.lastTXAdvanceAt = time.Time{}
 	h.stallSince = time.Time{}
 	h.stalled = false
 	h.passiveFails = nil
@@ -185,6 +188,7 @@ func (h *TunnelHealth) UpdateTunnel(vpnIF string, vpnIfIdx uint32, vpnDNS []neti
 		h.lastRXAt = now
 		h.hasTXBytes = false
 		h.lastTXBytes = 0
+		h.lastTXAdvanceAt = time.Time{}
 		h.stallSince = time.Time{}
 		h.stalled = false
 	}
@@ -232,6 +236,7 @@ func (h *TunnelHealth) RecordRXSuccess() (recovered bool) {
 	h.lastRXAt = now
 	h.passiveFails = nil
 	h.consecProbeFails = 0
+	h.lastTXAdvanceAt = time.Time{}
 	h.stallSince = time.Time{}
 	h.stalled = false
 	if h.degraded {
@@ -295,6 +300,7 @@ func (h *TunnelHealth) CheckRXProgress() (advanced bool, recovered bool) {
 		h.lastRXBytes = cur
 		h.lastRXAt = now
 		h.passiveFails = nil
+		h.lastTXAdvanceAt = time.Time{}
 		h.stallSince = time.Time{}
 		h.stalled = false
 		advanced = true
@@ -312,8 +318,9 @@ func (h *TunnelHealth) CheckRXProgress() (advanced bool, recovered bool) {
 }
 
 // CheckStall inspects passive TX and RX byte counters to detect a one-way tunnel stall.
-// Requires 30s post-connect warmup and >= 25s of continuous TX advancing with RX unchanged.
-// Any RX byte increase clears stall state immediately.
+// Requires 30s post-connect warmup and >= 25s of continuous TX advancing (gap between
+// TX advances <= healthStallMaxTXGap) with RX unchanged. Isolated TX packets or idle
+// periods reset the stall window; any RX byte increase clears stall state immediately.
 func (h *TunnelHealth) CheckStall(now time.Time) bool {
 	h.mu.Lock()
 	vpnIF := h.vpnIF
@@ -353,6 +360,7 @@ func (h *TunnelHealth) CheckStall(now time.Time) bool {
 			h.lastRXBytes = rxCur
 			h.lastRXAt = now
 			h.passiveFails = nil
+			h.lastTXAdvanceAt = time.Time{}
 			h.stallSince = time.Time{}
 			h.stalled = false
 			if txOK {
@@ -373,6 +381,7 @@ func (h *TunnelHealth) CheckStall(now time.Time) bool {
 			h.lastTXBytes = txCur
 			h.hasTXBytes = true
 		}
+		h.lastTXAdvanceAt = time.Time{}
 		h.stallSince = time.Time{}
 		h.stalled = false
 		return false
@@ -384,11 +393,15 @@ func (h *TunnelHealth) CheckStall(now time.Time) bool {
 
 	if txOK && txCur > h.lastTXBytes && (!rxOK || rxCur == h.lastRXBytes) {
 		h.lastTXBytes = txCur
-		if h.stallSince.IsZero() {
+		if h.stallSince.IsZero() || (!h.lastTXAdvanceAt.IsZero() && now.Sub(h.lastTXAdvanceAt) > healthStallMaxTXGap) {
 			h.stallSince = now
 		} else if now.Sub(h.stallSince) >= healthStallDuration {
 			h.stalled = true
 		}
+		h.lastTXAdvanceAt = now
+	} else if !h.stalled && !h.lastTXAdvanceAt.IsZero() && now.Sub(h.lastTXAdvanceAt) > healthStallMaxTXGap {
+		h.stallSince = time.Time{}
+		h.lastTXAdvanceAt = time.Time{}
 	}
 
 	return h.stalled
@@ -441,6 +454,7 @@ func (h *TunnelHealth) RecordProbeResult(vpnIF string, vpnIfIdx uint32, alive bo
 		h.consecProbeFails = 0
 		h.passiveFails = nil
 		h.lastRXAt = now
+		h.lastTXAdvanceAt = time.Time{}
 		h.stallSince = time.Time{}
 		h.stalled = false
 		h.nextProbeAt = now.Add(healthIdleProbeAfter)
