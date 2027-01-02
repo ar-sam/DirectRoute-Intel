@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.2] - 2027-01-02
+
+### Security
+
+- Closed plaintext DNS leak during `ReconnectPause`: `handleReconnectPausePassThrough` (`dns/dns.go`) now enforces `policy.DNSModeEncrypted` for unlisted domains, `s.policy == nil`, and explicit `ActionVPN`/`ActionBlock` rules, failing closed with `SERVFAIL` when DoH/DoT is unavailable.
+- Tightened `allowPhysicalDHCPFallback` (`dns/dns.go`) to require explicit `policy.ActionDirect` whenever a policy is attached (default-deny for unlisted domains).
+- Hardened `queryUDP` (`dns/dns.go`) to verify the echoed Question section (normalized QNAME, QTYPE, QCLASS) in addition to TXID and source IP, and made `matchesExpectedAddr` fail closed on `nil`, invalid, non-`*net.UDPAddr`, and typed-nil addresses.
+
+### Fixed
+
+- Added missing bogon prefixes `192.0.0.0/24`, `100::/64`, and `2001:db8::/32` to `IsSinkholedOrBogonIP`.
+- Removed the duplicate `[WARN]` prefix from `warnFallbackUsed`.
+- Returned `unmapped fake-ip (no domain/SNI)` cleanly in `router/stack.go` when `isFakeIP` has an empty host instead of emitting `vpn dns resolve failed for :` warnings during `utun` re-arming.
+
 ## [1.5.1] - 2027-01-02
 
 ### Added
