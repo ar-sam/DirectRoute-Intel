@@ -647,6 +647,131 @@ static bool dr_is_all_zero(const uint8_t *b, size_t n) {
   return true;
 }
 
+int32_t dr_scan_pid_peers(int32_t pid, const uint8_t phys_ip4[4],
+                          int32_t has_phys_ip4, dr_pid_peer_t *out,
+                          int32_t max_out, int32_t *out_count) {
+  if (pid <= 0 || out == NULL || max_out <= 0 || out_count == NULL) {
+    return -1;
+  }
+  if (has_phys_ip4 != 0 && phys_ip4 == NULL) {
+    return -1;
+  }
+  *out_count = 0;
+
+  int fd_bytes = proc_pidinfo((pid_t)pid, PROC_PIDLISTFDS, 0, NULL, 0);
+  if (fd_bytes < 0) {
+    return -1;
+  }
+  if (fd_bytes == 0) {
+    return 0;
+  }
+  int fd_cap = fd_bytes / (int)sizeof(struct proc_fdinfo) + 16;
+  if (fd_cap < 32) {
+    fd_cap = 32;
+  }
+  if (fd_cap > 16384) {
+    fd_cap = 16384;
+  }
+  struct proc_fdinfo *fds =
+      (struct proc_fdinfo *)calloc((size_t)fd_cap, sizeof(struct proc_fdinfo));
+  if (fds == NULL) {
+    return -1;
+  }
+  int got_bytes = proc_pidinfo((pid_t)pid, PROC_PIDLISTFDS, 0, fds,
+                               fd_cap * (int)sizeof(struct proc_fdinfo));
+  if (got_bytes <= 0) {
+    free(fds);
+    return 0;
+  }
+  int nfds = got_bytes / (int)sizeof(struct proc_fdinfo);
+
+  int32_t written = 0;
+  for (int j = 0; j < nfds && written < max_out; j++) {
+    if (fds[j].proc_fdtype != PROX_FDTYPE_SOCKET) {
+      continue;
+    }
+    struct socket_fdinfo si;
+    memset(&si, 0, sizeof(si));
+    int sret = proc_pidfdinfo((pid_t)pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO,
+                              &si, (int)sizeof(si));
+    if (sret != (int)sizeof(si)) {
+      continue;
+    }
+    if (si.psi.soi_kind != SOCKINFO_TCP && si.psi.soi_kind != SOCKINFO_IN) {
+      continue;
+    }
+
+    const struct in_sockinfo *ini = NULL;
+    uint8_t proto = 0;
+    if (si.psi.soi_kind == SOCKINFO_TCP) {
+      if (si.psi.soi_proto.pri_tcp.tcpsi_state != TSI_S_ESTABLISHED) {
+        continue;
+      }
+      ini = &si.psi.soi_proto.pri_tcp.tcpsi_ini;
+      proto = IPPROTO_TCP;
+    } else {
+      if ((uint8_t)si.psi.soi_protocol != IPPROTO_UDP) {
+        continue;
+      }
+      ini = &si.psi.soi_proto.pri_in;
+      proto = IPPROTO_UDP;
+    }
+
+    uint16_t rport = ntohs((uint16_t)ini->insi_fport);
+    if (rport == 0) {
+      continue;
+    }
+
+    uint8_t family = 0;
+    uint8_t raddr[16];
+    memset(raddr, 0, sizeof(raddr));
+    if (ini->insi_vflag & INI_IPV4) {
+      uint8_t r4[4];
+      memcpy(r4, &ini->insi_faddr.ina_46.i46a_addr4.s_addr, 4);
+      if (dr_is_all_zero(r4, 4)) {
+        continue;
+      }
+      if (has_phys_ip4 != 0) {
+        uint8_t l4[4];
+        memcpy(l4, &ini->insi_laddr.ina_46.i46a_addr4.s_addr, 4);
+        if (memcmp(l4, phys_ip4, 4) != 0) {
+          continue;
+        }
+      }
+      family = AF_INET;
+      memcpy(raddr, r4, 4);
+    } else if (ini->insi_vflag & INI_IPV6) {
+      uint8_t r6[16];
+      memcpy(r6, &ini->insi_faddr.ina_6, 16);
+      if (dr_is_all_zero(r6, 16)) {
+        continue;
+      }
+      if (has_phys_ip4 != 0 && dr_is_v4_mapped_v6(r6)) {
+        uint8_t l6[16];
+        memcpy(l6, &ini->insi_laddr.ina_6, 16);
+        if (!dr_is_v4_mapped_v6(l6) || memcmp(l6 + 12, phys_ip4, 4) != 0) {
+          continue;
+        }
+      }
+      family = AF_INET6;
+      memcpy(raddr, r6, 16);
+    } else {
+      continue;
+    }
+
+    dr_pid_peer_t *ep = &out[written++];
+    memset(ep, 0, sizeof(*ep));
+    ep->family = family;
+    ep->proto = proto;
+    ep->remote_port = rport;
+    memcpy(ep->remote_addr, raddr, 16);
+  }
+
+  free(fds);
+  *out_count = written;
+  return 0;
+}
+
 int32_t dr_get_process_identity(int32_t pid, dr_proc_identity_t *out) {
   if (pid <= 0 || out == NULL) {
     return -1;

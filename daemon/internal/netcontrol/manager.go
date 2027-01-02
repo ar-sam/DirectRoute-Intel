@@ -114,8 +114,10 @@ type StateMachine struct {
 	onPhysicalChange       func(Snapshot)
 	onPolicyModeChange     func(PolicyMode)
 	onResetBypassDoHBreaker func()
-	vpnPeerIPsFn           func(Snapshot) []netip.Addr
-	failClosedCheckCount   int
+	vpnPeerIPsFn            func(Snapshot) []netip.Addr
+	vpnPeerEndpointsFn      func(Snapshot) []darwin.PeerEndpoint
+	pinnedEndpoints         []darwin.PeerEndpoint
+	failClosedCheckCount    int
 
 	watchdogMu    sync.Mutex
 	wdDrops       []time.Time
@@ -297,6 +299,13 @@ func (sm *StateMachine) SetOnResetBypassDoHBreaker(fn func()) {
 func (sm *StateMachine) SetVPNPeerIPsFn(fn func(Snapshot) []netip.Addr) {
 	sm.mu.Lock()
 	sm.vpnPeerIPsFn = fn
+	sm.mu.Unlock()
+}
+
+// SetVPNPeerEndpointsFn overrides discovery of proto+port-scoped active VPN peer endpoints.
+func (sm *StateMachine) SetVPNPeerEndpointsFn(fn func(Snapshot) []darwin.PeerEndpoint) {
+	sm.mu.Lock()
+	sm.vpnPeerEndpointsFn = fn
 	sm.mu.Unlock()
 }
 
@@ -652,6 +661,7 @@ func (sm *StateMachine) buildPolicySpecLocked(mode PolicyMode, snap Snapshot) Po
 		FakeDNSIP:       sm.fakeDNSIP,
 		DirectUser:      DirectUserName,
 		DoHPinnedIPs:    append([]netip.Addr(nil), sm.dohPinnedIPs...),
+		PinnedEndpoints: append([]darwin.PeerEndpoint(nil), sm.pinnedEndpoints...),
 		HasPhysicalIPv6: snap.HasPhysicalIPv6,
 	}
 }
@@ -755,16 +765,7 @@ func extractTUNOuterPeerIPsFromRIB(msgs []route.Message, phyIfIndex uint32, excl
 	return out
 }
 
-func (sm *StateMachine) extractVPNPeerIPs(snap Snapshot) []netip.Addr {
-	sm.mu.RLock()
-	fn := sm.vpnPeerIPsFn
-	bootstrapIP := sm.customDoHBootstrapIP
-	fakeDNSIP := sm.fakeDNSIP
-	dohPinned := append([]netip.Addr(nil), sm.dohPinnedIPs...)
-	sm.mu.RUnlock()
-	if fn != nil {
-		return fn(snap)
-	}
+func buildVPNPeerExcludeList(snap Snapshot, bootstrapIP, fakeDNSIP netip.Addr, dohPinned []netip.Addr) []netip.Addr {
 	defaults := DefaultDoHPinnedIPs()
 	exclude := make([]netip.Addr, 0, len(snap.PhysicalDNS)+len(defaults)+len(dohPinned)+3)
 	if snap.PhysicalGateway.IsValid() {
@@ -779,6 +780,20 @@ func (sm *StateMachine) extractVPNPeerIPs(snap Snapshot) []netip.Addr {
 	}
 	exclude = append(exclude, defaults...)
 	exclude = append(exclude, dohPinned...)
+	return exclude
+}
+
+func (sm *StateMachine) extractVPNPeerIPs(snap Snapshot) []netip.Addr {
+	sm.mu.RLock()
+	fn := sm.vpnPeerIPsFn
+	bootstrapIP := sm.customDoHBootstrapIP
+	fakeDNSIP := sm.fakeDNSIP
+	dohPinned := append([]netip.Addr(nil), sm.dohPinnedIPs...)
+	sm.mu.RUnlock()
+	if fn != nil {
+		return fn(snap)
+	}
+	exclude := buildVPNPeerExcludeList(snap, bootstrapIP, fakeDNSIP, dohPinned)
 	if snap.ActiveVPN.Interface != nil && *snap.ActiveVPN.Interface != "" && snap.PhysicalIfIndex > 0 {
 		if peers := DiscoverTUNOuterPeerIPs(snap.PhysicalIfIndex, exclude...); len(peers) > 0 {
 			return peers
@@ -806,9 +821,31 @@ func (sm *StateMachine) extractVPNPeerIPs(snap Snapshot) []netip.Addr {
 	return nil
 }
 
+func (sm *StateMachine) extractVPNPeerEndpoints(snap Snapshot) []darwin.PeerEndpoint {
+	sm.mu.RLock()
+	fn := sm.vpnPeerEndpointsFn
+	bootstrapIP := sm.customDoHBootstrapIP
+	fakeDNSIP := sm.fakeDNSIP
+	dohPinned := append([]netip.Addr(nil), sm.dohPinnedIPs...)
+	sm.mu.RUnlock()
+	if fn != nil {
+		return fn(snap)
+	}
+	if snap.VPNUTUNOwnerPID <= 0 || snap.ActiveVPN.Interface == nil || *snap.ActiveVPN.Interface == "" {
+		return nil
+	}
+	exclude := buildVPNPeerExcludeList(snap, bootstrapIP, fakeDNSIP, dohPinned)
+	return darwin.DiscoverRemotePeerEndpointsForPID(snap.VPNUTUNOwnerPID, snap.PhysicalIP, exclude...)
+}
+
 func (sm *StateMachine) updatePinnedVPNPeers(snap Snapshot) {
 	if peers := sm.extractVPNPeerIPs(snap); len(peers) > 0 {
 		sm.bypassTable.SetPinned(peers...)
+	}
+	if eps := sm.extractVPNPeerEndpoints(snap); len(eps) > 0 {
+		sm.mu.Lock()
+		sm.pinnedEndpoints = append([]darwin.PeerEndpoint(nil), eps...)
+		sm.mu.Unlock()
 	}
 }
 
@@ -2190,6 +2227,9 @@ func (sm *StateMachine) refreshFailClosedPhysicalAndPIDsLocked(ctx context.Conte
 
 	sm.mu.Lock()
 	sm.snap = merged
+	if prev.PhysicalIF != cur.PhysicalIF || prev.PhysicalGateway != cur.PhysicalGateway {
+		sm.pinnedEndpoints = nil
+	}
 	pfEnabled := sm.pfFailClosedEnabled
 	pfActive := sm.pfFailClosedActive
 	pauseActive := sm.reconnectPauseActive
@@ -2308,6 +2348,10 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 			if vpnDropped {
 				sm.waitingSince = now
 			}
+			if (prevSnap.PhysicalIF != "" && snap.PhysicalIF != "" && prevSnap.PhysicalIF != snap.PhysicalIF) ||
+				(prevSnap.PhysicalGateway.IsValid() && snap.PhysicalGateway.IsValid() && prevSnap.PhysicalGateway != snap.PhysicalGateway) {
+				sm.pinnedEndpoints = nil
+			}
 			sm.snap = snap
 			sm.pfActive = pfActive
 			sm.amnAnchor = amnAnchor
@@ -2353,6 +2397,26 @@ func (sm *StateMachine) handleTransitionEvent(ctx context.Context, fromSC bool, 
 		}
 
 		// Not previously Armed: transition cleanly without disturbing an already-clean Standby.
+		if vpnDropped && curState == ipc.StateStandby {
+			hooksActive := (sm.pf != nil && sm.pf.AnchorInstalled()) || (sm.routes != nil && sm.routes.HasCaptureInstalled())
+			if !hooksActive {
+				sm.mu.Lock()
+				statusChanged := sm.pfActive != pfActive || sm.amnAnchor != amnAnchor || sm.pfInstalled != pfInstalled || snapshotStatusChanged(sm.snap, snap)
+				sm.snap = snap
+				sm.pfActive = pfActive
+				sm.amnAnchor = amnAnchor
+				sm.pfInstalled = pfInstalled
+				if sm.waitingSince.IsZero() {
+					sm.waitingSince = sm.now()
+				}
+				sm.mu.Unlock()
+				if statusChanged {
+					sm.notifyStatusChange()
+				}
+				return false, false
+			}
+		}
+
 		myEpoch := sm.transitionEpoch.Add(1)
 		sm.mu.Lock()
 		sm.cancelTransitionTimerLocked()
@@ -2545,6 +2609,7 @@ func (sm *StateMachine) teardown(ctx context.Context, explicitDisable bool) erro
 	sm.reconnectPauseDeadline = time.Time{}
 	sm.pfFailClosedActive = false
 	sm.failClosedCheckCount = 0
+	sm.pinnedEndpoints = nil
 	sm.resetRetryBackoffLocked()
 	sm.cancelTransitionTimerLocked()
 	if sm.pauseTimer != nil {
@@ -2883,6 +2948,14 @@ func (sm *StateMachine) applyReconcileLocked(ctx context.Context, pfActive, amnA
 		transCB(false, snap)
 	}
 
+	// Clear stale proto+port pins if physical interface or gateway changed.
+	if (prevSnap.PhysicalIF != "" && snap.PhysicalIF != "" && prevSnap.PhysicalIF != snap.PhysicalIF) ||
+		(prevSnap.PhysicalGateway.IsValid() && snap.PhysicalGateway.IsValid() && prevSnap.PhysicalGateway != snap.PhysicalGateway) {
+		sm.mu.Lock()
+		sm.pinnedEndpoints = nil
+		sm.mu.Unlock()
+	}
+
 	// Q1 Fail-Closed -> Armed & cold-start Armed Step 1: pin active VPN outer peer IP(s) outside LRU cap.
 	// On cold start (tables not yet created by ApplyPolicy), update in-memory only and let ApplyPolicy
 	// create+populate the persistent tables to avoid `Table does not exist` errors.
@@ -3164,6 +3237,7 @@ func snapshotTargetsChanged(a, b Snapshot) bool {
 		a.PhysicalGateway != b.PhysicalGateway ||
 		a.VPNIfIndex != b.VPNIfIndex ||
 		a.VPNIP != b.VPNIP ||
+		a.VPNUTUNOwnerPID != b.VPNUTUNOwnerPID ||
 		a.ProxyPID != b.ProxyPID ||
 		!equalIntPtr(a.ActiveVPN.ProxyPort, b.ActiveVPN.ProxyPort) ||
 		!slices.Equal(a.VPNPIDs, b.VPNPIDs) ||

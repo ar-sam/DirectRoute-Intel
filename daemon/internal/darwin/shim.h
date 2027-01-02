@@ -64,6 +64,13 @@ typedef struct dr_sock_endpoint {
   char proc_name[64];
 } dr_sock_endpoint_t;
 
+typedef struct dr_pid_peer {
+  uint8_t family; /* AF_INET=2, AF_INET6=30 */
+  uint8_t proto;  /* IPPROTO_TCP=6, IPPROTO_UDP=17 */
+  uint16_t remote_port;
+  uint8_t remote_addr[16];
+} dr_pid_peer_t;
+
 /* Peer verification via LOCAL_PEERTOKEN + csops_audittoken */
 dr_peer_info_t dr_inspect_peer_fd(int fd);
 int32_t dr_get_console_uid(uid_t *out_uid);
@@ -78,6 +85,9 @@ void dr_netwatch_stop(void);
 
 /* Process & socket inspection via proc_pidinfo */
 int32_t dr_scan_sockets(dr_sock_endpoint_t *out, int32_t max_out, int32_t *out_count);
+int32_t dr_scan_pid_peers(int32_t pid, const uint8_t phys_ip4[4],
+                          int32_t has_phys_ip4, dr_pid_peer_t *out,
+                          int32_t max_out, int32_t *out_count);
 int32_t dr_list_processes(dr_proc_info_t *out, int32_t max_out, int32_t *out_count);
 int32_t dr_get_process_identity(int32_t pid, dr_proc_identity_t *out);
 int32_t dr_pid_owns_socket(int32_t pid, uint64_t start_tvsec,

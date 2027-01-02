@@ -425,6 +425,12 @@ func (rm *RouteManager) RecentlyMutated(within time.Duration) bool {
 	return !rm.lastMutAt.IsZero() && time.Since(rm.lastMutAt) < within
 }
 
+func (rm *RouteManager) HasCaptureInstalled() bool {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	return rm.captureInstalled
+}
+
 func (rm *RouteManager) InstallCaptureRoutes(ctx context.Context, utunName string) error {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
