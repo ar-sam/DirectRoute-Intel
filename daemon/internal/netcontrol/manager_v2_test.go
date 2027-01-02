@@ -397,7 +397,10 @@ func TestArmedFailClosedReconnectPauseExactOrdering(t *testing.T) {
 	sm.SetPFConfPath(pfConf)
 	sm.SetPFFailClosedEnabled(true)
 	sm.SetFakeDNSIP(netip.MustParseAddr("198.19.0.1"))
-	sm.SetVPNPeerIPsFn(func(Snapshot) []netip.Addr {
+	sm.SetVPNPeerIPsFn(func(s Snapshot) []netip.Addr {
+		if s.VPNIfIndex == 13 {
+			return []netip.Addr{netip.MustParseAddr("198.51.100.78")}
+		}
 		return []netip.Addr{netip.MustParseAddr("198.51.100.77")}
 	})
 	sm.flushDNSFn = func() {
@@ -475,7 +478,7 @@ func TestArmedFailClosedReconnectPauseExactOrdering(t *testing.T) {
 		t.Fatal("expected ReconnectPause auto-cancelled on VPN UP")
 	}
 	btSnap := sm.BypassTable().Snapshot()
-	if !slices.Contains(btSnap.PinnedV4, netip.MustParseAddr("198.51.100.77")) {
+	if !slices.Contains(btSnap.PinnedV4, netip.MustParseAddr("198.51.100.78")) {
 		t.Fatalf("expected active VPN peer pinned outside LRU cap, got %v", btSnap.PinnedV4)
 	}
 	iPinSync := indexMatching(events, "-t vpn_bypass_pinned -T replace")
@@ -1024,5 +1027,266 @@ func TestPauseKillSwitchRollbackWhenNotFailClosed(t *testing.T) {
 				t.Fatalf("expected pre-existing token file kept, err=%v", err)
 			}
 		})
+	}
+}
+
+type slowFlushRouteRunner struct {
+	delay time.Duration
+	mu    sync.Mutex
+	calls int
+}
+
+func (r *slowFlushRouteRunner) RunRoute(_ context.Context, _ ...string) error {
+	r.mu.Lock()
+	first := r.calls == 0
+	r.calls++
+	r.mu.Unlock()
+	if first && r.delay > 0 {
+		time.Sleep(r.delay)
+	}
+	return nil
+}
+
+func (r *slowFlushRouteRunner) RunIfconfig(_ context.Context, _ ...string) error {
+	return nil
+}
+
+type deadlineCheckingPFRunner struct {
+	mu               sync.Mutex
+	flushAllAttempts int
+	sawPolicyFlush   bool
+	sawLegacyFlush   bool
+	sawRelease       bool
+	sawTableFlush    bool
+	minFlushRem      time.Duration
+	failAttempts     int
+	liveRefs         string
+}
+
+func (r *deadlineCheckingPFRunner) QueryInfo(context.Context) (bool, []string, error) {
+	return true, nil, nil
+}
+func (r *deadlineCheckingPFRunner) InstallBypassAnchor(context.Context, string, string) error {
+	return nil
+}
+func (r *deadlineCheckingPFRunner) RemoveBypassAnchor(context.Context) error { return nil }
+
+func (r *deadlineCheckingPFRunner) RunPFCTL(ctx context.Context, _ string, args ...string) (PFCommandResult, error) {
+	joined := strings.Join(args, " ")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if strings.Contains(joined, "-T flush") {
+		r.sawTableFlush = true
+	}
+	switch {
+	case joined == "-a co.directroute/policy -F all":
+		r.flushAllAttempts++
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl)
+			if r.minFlushRem == 0 || rem < r.minFlushRem {
+				r.minFlushRem = rem
+			}
+		}
+		if r.flushAllAttempts <= r.failAttempts {
+			return PFCommandResult{ExitCode: 1, Stderr: "simulated busy"}, errors.New("exit status 1")
+		}
+		r.sawPolicyFlush = true
+		return PFCommandResult{}, nil
+	case joined == "-a dr_bypass -F all":
+		r.sawLegacyFlush = true
+		return PFCommandResult{}, nil
+	case strings.HasPrefix(joined, "-X "):
+		r.sawRelease = true
+		r.liveRefs = ""
+		return PFCommandResult{}, nil
+	case joined == "-s References":
+		return PFCommandResult{Stdout: r.liveRefs}, nil
+	default:
+		return PFCommandResult{}, nil
+	}
+}
+
+func TestDisableSlowPFCTLAndSlowRouteFlushIndependentBudgets(t *testing.T) {
+	dir := t.TempDir()
+	tokPath := filepath.Join(dir, "pf.token")
+	lockPath := filepath.Join(dir, "pf.token.lock")
+	if err := os.WriteFile(tokPath, []byte("555555\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rr := &slowFlushRouteRunner{delay: 1500 * time.Millisecond}
+	rm := NewRouteManager(rr)
+	rm.mu.Lock()
+	rm.captureInstalled = true
+	rm.mu.Unlock()
+
+	pfr := &deadlineCheckingPFRunner{liveRefs: "Token : 555555\n"}
+	pf := NewPFCoordinator(pfr)
+	pf.SetCommandRunner(pfr)
+	pf.SetTokenPaths(tokPath, lockPath)
+	pf.mu.Lock()
+	pf.token = 555555
+	pf.anchorInstalled = true
+	pf.mu.Unlock()
+
+	sm := NewStateMachine(rm, pf, logbuf.New(50), nil, nil)
+	sm.flushDNSFn = func() {}
+	sm.SetPFFailClosedEnabled(true)
+
+	// Pass an already-canceled context to prove explicit Disable detaches via WithoutCancel.
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+
+	if err := sm.DisableWithError(cctx); err != nil {
+		t.Fatalf("DisableWithError: %v", err)
+	}
+
+	pfr.mu.Lock()
+	defer pfr.mu.Unlock()
+	if pfr.sawTableFlush {
+		t.Fatal("Cleanup must emit zero -T flush calls")
+	}
+	if !pfr.sawPolicyFlush || !pfr.sawLegacyFlush || !pfr.sawRelease {
+		t.Fatalf("missing teardown calls: policy=%v legacy=%v release=%v",
+			pfr.sawPolicyFlush, pfr.sawLegacyFlush, pfr.sawRelease)
+	}
+	if pfr.minFlushRem < 4*time.Second {
+		t.Fatalf("expected pfctl flush ctx remaining deadline >= 4s despite slow FlushAll, got %v", pfr.minFlushRem)
+	}
+	if sm.PFDirty() {
+		t.Fatal("expected PFDirty=false after successful Disable")
+	}
+}
+
+func TestDisableCleanupRetryAndNoFalseGreen(t *testing.T) {
+	t.Run("transient fail on attempt 1 succeeds on attempt 2", func(t *testing.T) {
+		dir := t.TempDir()
+		tokPath := filepath.Join(dir, "pf.token")
+		lockPath := filepath.Join(dir, "pf.token.lock")
+		if err := os.WriteFile(tokPath, []byte("777777\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		pfr := &deadlineCheckingPFRunner{failAttempts: 1, liveRefs: "Token : 777777\n"}
+		pf := NewPFCoordinator(pfr)
+		pf.SetCommandRunner(pfr)
+		pf.SetTokenPaths(tokPath, lockPath)
+		pf.mu.Lock()
+		pf.token = 777777
+		pf.anchorInstalled = true
+		pf.mu.Unlock()
+
+		rm := NewRouteManager(&recordingRouteRunner{})
+		sm := NewStateMachine(rm, pf, logbuf.New(50), nil, nil)
+		sm.flushDNSFn = func() {}
+		sm.SetPFFailClosedEnabled(true)
+
+		if err := sm.DisableWithError(context.Background()); err != nil {
+			t.Fatalf("expected nil after retry success, got %v", err)
+		}
+		if pfr.flushAllAttempts != 2 {
+			t.Fatalf("expected 2 flush attempts, got %d", pfr.flushAllAttempts)
+		}
+		if !pfr.sawRelease {
+			t.Fatal("expected token released after retry success")
+		}
+		if sm.PFDirty() {
+			t.Fatal("expected PFDirty=false after retry success")
+		}
+	})
+
+	t.Run("persistent failure returns error and sets pfDirty and lastError", func(t *testing.T) {
+		dir := t.TempDir()
+		tokPath := filepath.Join(dir, "pf.token")
+		lockPath := filepath.Join(dir, "pf.token.lock")
+		if err := os.WriteFile(tokPath, []byte("888888\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		pfr := &deadlineCheckingPFRunner{failAttempts: 5, liveRefs: "Token : 888888\n"}
+		pf := NewPFCoordinator(pfr)
+		pf.SetCommandRunner(pfr)
+		pf.SetTokenPaths(tokPath, lockPath)
+		pf.mu.Lock()
+		pf.token = 888888
+		pf.anchorInstalled = true
+		pf.mu.Unlock()
+
+		rm := NewRouteManager(&recordingRouteRunner{})
+		sm := NewStateMachine(rm, pf, logbuf.New(50), nil, nil)
+		sm.flushDNSFn = func() {}
+		sm.SetPFFailClosedEnabled(true)
+
+		err := sm.DisableWithError(context.Background())
+		if err == nil {
+			t.Fatal("expected non-nil error on persistent flush failure")
+		}
+		if pfr.flushAllAttempts != 2 {
+			t.Fatalf("expected 2 flush attempts, got %d", pfr.flushAllAttempts)
+		}
+		if !sm.PFDirty() {
+			t.Fatal("expected PFDirty=true on persistent flush failure")
+		}
+		_, _, _, _, _, lastErr, _, _ := sm.Snapshot()
+		if lastErr == "" {
+			t.Fatal("expected non-empty lastError on failed Disable")
+		}
+	})
+}
+
+func TestSetDoHPinnedIPsStateGating(t *testing.T) {
+	var events []string
+	pfr := &recordingPFRunner{events: &events, enabled: true}
+	pf := NewPFCoordinator(pfr)
+	pf.SetCommandRunner(pfr)
+	rm := NewRouteManager(&recordingRouteRunner{})
+	sm := NewStateMachine(rm, pf, logbuf.New(50), nil, nil)
+	sm.flushDNSFn = func() {}
+	sm.SetPFFailClosedEnabled(true)
+
+	countDoHSyncs := func() int {
+		pfr.mu.Lock()
+		defer pfr.mu.Unlock()
+		n := 0
+		for _, c := range pfr.calls {
+			if strings.Contains(c, TableDoHPinnedIPs) {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1. Standby -> 0 pfctl calls even if anchorInstalled were true.
+	pf.mu.Lock()
+	pf.anchorInstalled = true
+	pf.mu.Unlock()
+	sm.mu.Lock()
+	sm.enabled = false
+	sm.state = ipc.StateStandby
+	sm.pfFailClosedActive = false
+	sm.mu.Unlock()
+	sm.SetDoHPinnedIPs([]netip.Addr{netip.MustParseAddr("1.1.1.1")})
+	if got := countDoHSyncs(); got != 0 {
+		t.Fatalf("Standby must emit 0 doh_pinned_ips syncs, got %d", got)
+	}
+
+	// 2. Armed (pfFailClosedActive == false, anchorInstalled == true) -> syncs <doh_pinned_ips>.
+	sm.mu.Lock()
+	sm.enabled = true
+	sm.state = ipc.StateArmed
+	sm.pfFailClosedActive = false
+	sm.mu.Unlock()
+	sm.SetDoHPinnedIPs([]netip.Addr{netip.MustParseAddr("8.8.8.8")})
+	if got := countDoHSyncs(); got != 1 {
+		t.Fatalf("Armed must sync doh_pinned_ips (want 1), got %d", got)
+	}
+
+	// 3. FailClosed (pfFailClosedActive == true, anchorInstalled == true) -> syncs <doh_pinned_ips>.
+	sm.mu.Lock()
+	sm.pfFailClosedActive = true
+	sm.mu.Unlock()
+	sm.SetDoHPinnedIPs([]netip.Addr{netip.MustParseAddr("9.9.9.9")})
+	if got := countDoHSyncs(); got != 2 {
+		t.Fatalf("FailClosed must sync doh_pinned_ips (want 2), got %d", got)
 	}
 }

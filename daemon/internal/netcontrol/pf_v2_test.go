@@ -748,7 +748,6 @@ func TestCleanupFlushesPolicyAndLegacyWithoutReleasingToken(t *testing.T) {
 
 	calls := runner.snapshotCalls()
 	var sawPolicyFlush, sawLegacyFlush bool
-	flushedTables := make(map[string]bool)
 	for _, c := range calls {
 		joined := strings.Join(c.args, " ")
 		switch joined {
@@ -757,16 +756,14 @@ func TestCleanupFlushesPolicyAndLegacyWithoutReleasingToken(t *testing.T) {
 		case "-a dr_bypass -F all":
 			sawLegacyFlush = true
 		default:
-			for _, tbl := range []string{TableVPNBypassPinned, TableVPNBypassIPs, TableVPNBypassCDN, TableDoHPinnedIPs} {
-				if joined == fmt.Sprintf("-a co.directroute/policy -t %s -T flush", tbl) {
-					flushedTables[tbl] = true
-				}
+			if strings.Contains(joined, "-T flush") {
+				t.Fatalf("Cleanup must NOT emit redundant -T flush call: %q", joined)
 			}
 		}
 	}
-	if !sawPolicyFlush || !sawLegacyFlush || len(flushedTables) != 4 {
-		t.Fatalf("Cleanup missing expected flushes (policy=%v legacy=%v tables=%v): %+v",
-			sawPolicyFlush, sawLegacyFlush, flushedTables, calls)
+	if !sawPolicyFlush || !sawLegacyFlush {
+		t.Fatalf("Cleanup missing expected flushes (policy=%v legacy=%v): %+v",
+			sawPolicyFlush, sawLegacyFlush, calls)
 	}
 }
 
@@ -837,8 +834,22 @@ func TestFlushPolicyAnchorIgnoresMissingTableOrAnchor(t *testing.T) {
 		t.Fatalf("expected zero WARN logs during missing-table/anchor flushes, got %d", warnCount)
 	}
 
-	// Non-cleanup SyncSingleBypassTable must still surface Table does not exist loudly.
+	// Post-Cleanup SyncSingleBypassTable must be rejected as stale (no WARN pfctl call).
 	if err := coord.SyncSingleBypassTable(ctx, TableVPNBypassPinned, nil); err == nil {
+		t.Fatal("expected SyncSingleBypassTable post-Cleanup to be rejected as stale")
+	}
+	if warnCount != 0 {
+		t.Fatalf("expected zero WARN logs during missing-table/anchor flushes and stale post-Cleanup reject, got %d", warnCount)
+	}
+
+	// Non-cleanup SyncSingleBypassTable on a live coordinator must still surface Table does not exist loudly.
+	coord2 := NewPFCoordinator(runner)
+	coord2.SetLogger(func(args []string, exitCode int, stderr string, dur time.Duration, err error) {
+		if err != nil {
+			warnCount++
+		}
+	})
+	if err := coord2.SyncSingleBypassTable(ctx, TableVPNBypassPinned, nil); err == nil {
 		t.Fatal("expected SyncSingleBypassTable to return error on missing table")
 	}
 	if warnCount == 0 {
@@ -914,6 +925,281 @@ func TestKillStatesByLabelRetriesOnceOnError(t *testing.T) {
 	}
 	if attempts != 2 {
 		t.Fatalf("expected exactly 2 attempts before failing, got %d", attempts)
+	}
+}
+
+type ctxPFCommandRunner struct {
+	handler func(ctx context.Context, stdin string, args []string) (PFCommandResult, error)
+}
+
+func (r *ctxPFCommandRunner) RunPFCTL(ctx context.Context, stdin string, args ...string) (PFCommandResult, error) {
+	return r.handler(ctx, stdin, args)
+}
+
+func (r *ctxPFCommandRunner) QueryInfo(context.Context) (bool, []string, error) {
+	return true, nil, nil
+}
+func (r *ctxPFCommandRunner) InstallBypassAnchor(context.Context, string, string) error { return nil }
+func (r *ctxPFCommandRunner) RemoveBypassAnchor(context.Context) error                  { return nil }
+
+func TestReleaseTokenIdempotencyAndNoLeak(t *testing.T) {
+	const liveTok uint64 = 18000000000000000777
+	tokStr := fmt.Sprintf("%d", liveTok)
+
+	t.Run("retained when -X fails and References still lists token", func(t *testing.T) {
+		dir := t.TempDir()
+		tokPath := filepath.Join(dir, "pf.token")
+		lockPath := filepath.Join(dir, "pf.token.lock")
+		if err := os.WriteFile(tokPath, []byte(tokStr+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var sawRefWithFreshBudget bool
+		runner := &ctxPFCommandRunner{
+			handler: func(ctx context.Context, _ string, args []string) (PFCommandResult, error) {
+				joined := strings.Join(args, " ")
+				switch joined {
+				case "-X " + tokStr:
+					return PFCommandResult{ExitCode: -1, Stderr: "timeout"}, context.DeadlineExceeded
+				case "-s References":
+					dl, ok := ctx.Deadline()
+					if ok && time.Until(dl) >= 4*time.Second && ctx.Err() == nil {
+						sawRefWithFreshBudget = true
+					}
+					return PFCommandResult{Stdout: "1 100 pfctl token " + tokStr + "\n"}, nil
+				default:
+					return PFCommandResult{}, nil
+				}
+			},
+		}
+		coord := NewPFCoordinator(runner)
+		coord.SetTokenPaths(tokPath, lockPath)
+		coord.mu.Lock()
+		coord.token = liveTok
+		coord.mu.Unlock()
+
+		// Pass an already-canceled caller ctx to confirm independent 5s child budgets.
+		cctx, ccancel := context.WithCancel(context.Background())
+		ccancel()
+
+		if err := coord.ReleaseToken(cctx); err == nil {
+			t.Fatal("expected error when -X fails and token remains in References")
+		}
+		if !sawRefWithFreshBudget {
+			t.Fatal("expected -s References to receive an independent 5s non-canceled context")
+		}
+		if _, err := os.Stat(tokPath); err != nil {
+			t.Fatalf("expected token file retained when token still live, got %v", err)
+		}
+		coord.mu.Lock()
+		memTok := coord.token
+		coord.mu.Unlock()
+		if memTok != liveTok {
+			t.Fatalf("expected in-memory token retained (%d), got %d", liveTok, memTok)
+		}
+	})
+
+	t.Run("cleared when -X fails and References omits token", func(t *testing.T) {
+		dir := t.TempDir()
+		tokPath := filepath.Join(dir, "pf.token")
+		lockPath := filepath.Join(dir, "pf.token.lock")
+		if err := os.WriteFile(tokPath, []byte(tokStr+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		runner := &ctxPFCommandRunner{
+			handler: func(_ context.Context, _ string, args []string) (PFCommandResult, error) {
+				joined := strings.Join(args, " ")
+				switch joined {
+				case "-X " + tokStr:
+					return PFCommandResult{ExitCode: 1, Stderr: "pfctl: Invalid argument"}, errors.New("exit status 1")
+				case "-s References":
+					return PFCommandResult{Stdout: "No ALTQ support in kernel\n"}, nil
+				default:
+					return PFCommandResult{}, nil
+				}
+			},
+		}
+		coord := NewPFCoordinator(runner)
+		coord.SetTokenPaths(tokPath, lockPath)
+		coord.mu.Lock()
+		coord.token = liveTok
+		coord.mu.Unlock()
+
+		if err := coord.ReleaseToken(context.Background()); err != nil {
+			t.Fatalf("expected nil error when token absent from References, got %v", err)
+		}
+		if _, err := os.Stat(tokPath); !os.IsNotExist(err) {
+			t.Fatalf("expected token file removed, got err=%v", err)
+		}
+		coord.mu.Lock()
+		memTok := coord.token
+		coord.mu.Unlock()
+		if memTok != 0 {
+			t.Fatalf("expected in-memory token cleared, got %d", memTok)
+		}
+	})
+}
+
+func TestDisableCancelsInFlightSyncBypassTables(t *testing.T) {
+	started := make(chan struct{})
+	var mu sync.Mutex
+	var blockReplace bool
+	var cleanupDone bool
+	var postCleanupWrites int
+
+	runner := &ctxPFCommandRunner{
+		handler: func(ctx context.Context, _ string, args []string) (PFCommandResult, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "-T replace") {
+				mu.Lock()
+				block := blockReplace
+				after := cleanupDone
+				if after {
+					postCleanupWrites++
+				}
+				mu.Unlock()
+				if block && !after {
+					select {
+					case <-started:
+					default:
+						close(started)
+					}
+					<-ctx.Done()
+					return PFCommandResult{ExitCode: -1, Stderr: "canceled"}, ctx.Err()
+				}
+				return PFCommandResult{}, nil
+			}
+			if joined == "-a co.directroute/policy -F all" {
+				mu.Lock()
+				cleanupDone = true
+				mu.Unlock()
+			}
+			return PFCommandResult{}, nil
+		},
+	}
+
+	coord := NewPFCoordinator(runner)
+	bt := NewBypassTable()
+	bt.Pin(netip.MustParseAddr("198.51.100.42"))
+
+	if err := coord.ApplyPolicy(context.Background(), PolicySpec{
+		Mode:       PolicyModeFailClosed,
+		PhysicalIF: "en0",
+		UTUNName:   "utun9",
+		FakeDNSIP:  netip.MustParseAddr("198.19.0.2"),
+	}, bt); err != nil {
+		t.Fatalf("ApplyPolicy: %v", err)
+	}
+
+	// Arm blocking only after ApplyPolicy succeeds so the in-flight SyncBypassTables blocks.
+	mu.Lock()
+	blockReplace = true
+	mu.Unlock()
+
+	// Mutate pinned table so SyncBypassTables issues a dirty replace that blocks.
+	bt.Pin(netip.MustParseAddr("198.51.100.43"))
+
+	syncErrCh := make(chan error, 1)
+	go func() {
+		syncErrCh <- coord.SyncBypassTables(context.Background(), bt)
+	}()
+
+	<-started
+	start := time.Now()
+	if err := coord.CleanupWithError(context.Background()); err != nil {
+		t.Fatalf("CleanupWithError: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("expected CleanupWithError to cancel in-flight SyncBypassTables < 250ms, took %v", elapsed)
+	}
+
+	if err := <-syncErrCh; err == nil {
+		t.Fatal("expected canceled error from aborted SyncBypassTables")
+	}
+
+	// Any stale write attempted post-Cleanup must be rejected without calling pfctl.
+	bt.Pin(netip.MustParseAddr("198.51.100.44"))
+	if err := coord.SyncBypassTables(context.Background(), bt); err == nil {
+		t.Fatal("expected post-Cleanup SyncBypassTables to be rejected")
+	}
+
+	mu.Lock()
+	pcw := postCleanupWrites
+	mu.Unlock()
+	if pcw != 0 {
+		t.Fatalf("expected 0 post-Cleanup pfctl writes, got %d", pcw)
+	}
+}
+
+func TestSyncBypassTablesDirtyTableDiffAndCacheHit(t *testing.T) {
+	ctx := context.Background()
+	runner := &fakePFCommandRunner{}
+	coord := NewPFCoordinator(runner)
+
+	bt := NewBypassTable()
+	bt.Pin(netip.MustParseAddr("198.51.100.7"))
+	bt.Add("vpn.example.com", []netip.Addr{netip.MustParseAddr("203.0.113.8")}, false, 600*time.Second)
+
+	if err := coord.ApplyPolicy(ctx, PolicySpec{
+		Mode:       PolicyModeFailClosed,
+		PhysicalIF: "en0",
+		UTUNName:   "utun9",
+		FakeDNSIP:  netip.MustParseAddr("198.19.0.2"),
+	}, bt); err != nil {
+		t.Fatalf("ApplyPolicy: %v", err)
+	}
+
+	// Clear calls after ApplyPolicy.
+	runner.mu.Lock()
+	runner.calls = nil
+	runner.mu.Unlock()
+
+	// Cache hit: identical snapshot must send 0 pfctl calls.
+	if err := coord.SyncBypassTables(ctx, bt); err != nil {
+		t.Fatalf("SyncBypassTables cache hit: %v", err)
+	}
+	if got := len(runner.snapshotCalls()); got != 0 {
+		t.Fatalf("expected 0 pfctl calls on cache hit, got %d: %+v", got, runner.snapshotCalls())
+	}
+
+	// Mutate ONLY dedicated table -> must emit exactly 1 pfctl call (for vpn_bypass_ips).
+	bt.Add("vpn2.example.com", []netip.Addr{netip.MustParseAddr("203.0.113.9")}, false, 600*time.Second)
+	if err := coord.SyncBypassTables(ctx, bt); err != nil {
+		t.Fatalf("SyncBypassTables dirty 1 table: %v", err)
+	}
+	calls := runner.snapshotCalls()
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 pfctl call for single dirty table, got %d: %+v", len(calls), calls)
+	}
+	if !strings.Contains(strings.Join(calls[0].args, " "), TableVPNBypassIPs) {
+		t.Fatalf("expected update for %s, got %v", TableVPNBypassIPs, calls[0].args)
+	}
+
+	// Repeat identical snapshot -> 0 calls again.
+	runner.mu.Lock()
+	runner.calls = nil
+	runner.mu.Unlock()
+	if err := coord.SyncBypassTables(ctx, bt); err != nil {
+		t.Fatalf("SyncBypassTables repeat: %v", err)
+	}
+	if got := len(runner.snapshotCalls()); got != 0 {
+		t.Fatalf("expected 0 pfctl calls on repeated snapshot, got %d", got)
+	}
+
+	// FlushPolicyAnchor clears cache so next sync writes all 3 tables.
+	if err := coord.FlushPolicyAnchor(ctx); err != nil {
+		t.Fatalf("FlushPolicyAnchor: %v", err)
+	}
+	runner.mu.Lock()
+	runner.calls = nil
+	runner.mu.Unlock()
+	if err := coord.SyncBypassTables(ctx, bt); err != nil {
+		t.Fatalf("SyncBypassTables post-flush: %v", err)
+	}
+	if got := len(runner.snapshotCalls()); got != 3 {
+		t.Fatalf("expected 3 pfctl calls after FlushPolicyAnchor cleared cache, got %d", got)
 	}
 }
 
