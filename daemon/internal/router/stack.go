@@ -4568,10 +4568,29 @@ func (r *Router) lookupGraceFakeDomain(ip netip.Addr) (string, bool) {
 
 // isCandidateFakePoolVPNRange distinguishes e.g. Happ's own 198.18.0.0/15 Fake-IP range from orphaned DirectRoute Fake-IPs.
 func (r *Router) isCandidateFakePoolVPNRange(t RouteTarget, dstIP netip.Addr) bool {
-	if !t.VPNIP.IsValid() {
+	if !t.VPNIP.IsValid() || !dstIP.IsValid() {
 		return false
 	}
-	if netip.MustParsePrefix("198.18.0.0/15").Contains(t.VPNIP.Unmap()) && netip.MustParsePrefix("198.18.0.0/15").Contains(dstIP.Unmap()) {
+	dst := dstIP.Unmap()
+	r.targetMu.RLock()
+	activePool := r.pool
+	gracePools := r.gracePools
+	var excluded bool
+	if activePool != nil && activePool.Prefix().IsValid() && activePool.Prefix().Contains(dst) {
+		excluded = true
+	} else {
+		for _, gp := range gracePools {
+			if gp != nil && gp.Prefix().IsValid() && gp.Prefix().Contains(dst) {
+				excluded = true
+				break
+			}
+		}
+	}
+	r.targetMu.RUnlock()
+	if excluded {
+		return false
+	}
+	if happFakeIPPrefix.Contains(t.VPNIP.Unmap()) && happFakeIPPrefix.Contains(dst) {
 		return true
 	}
 	return false
