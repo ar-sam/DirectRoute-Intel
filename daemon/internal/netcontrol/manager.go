@@ -2,6 +2,7 @@ package netcontrol
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"slices"
 	"sync"
@@ -97,6 +98,7 @@ type StateMachine struct {
 	reconnectPauseTimer    *time.Timer
 	pfFailClosedEnabled    bool
 	pfFailClosedActive     bool
+	pfDirty                bool
 	pfConfPath             string
 	bypassTable            *BypassTable
 	dohPinnedIPs           []netip.Addr
@@ -352,22 +354,38 @@ func (sm *StateMachine) DoHPinnedIPs() []netip.Addr {
 }
 
 // SetDoHPinnedIPs overrides the pinned DoH server IPs rendered in <doh_pinned_ips>
-// and immediately syncs the PF table when PF fail-closed mode is active.
+// and immediately syncs the PF table whenever PF policy is active (Armed, FailClosed,
+// or ReconnectPause — never Standby).
 func (sm *StateMachine) SetDoHPinnedIPs(ips []netip.Addr) {
 	sm.mu.Lock()
 	sm.dohPinnedIPs = append([]netip.Addr(nil), ips...)
 	pfEnabled := sm.pfFailClosedEnabled
-	pfActive := sm.pfFailClosedActive
+	enabled := sm.enabled
+	quiesced := sm.quiesced
 	sm.mu.Unlock()
 
-	if pfEnabled && pfActive && sm.pf != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if pfEnabled && enabled && !quiesced && sm.pf != nil && sm.pf.AnchorInstalled() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		cidrs := formatDoHCIDRs(ips)
 		if err := sm.pf.SyncSingleBypassTable(ctx, TableDoHPinnedIPs, cidrs); err != nil && sm.logs != nil {
 			sm.logs.Warn("pf", "SyncSingleBypassTable(%s) failed: %v", TableDoHPinnedIPs, err)
 		}
 	}
+}
+
+// PFDirty reports whether the last PF teardown or token release failed.
+func (sm *StateMachine) PFDirty() bool {
+	sm.mu.RLock()
+	v := sm.pfDirty
+	sm.mu.RUnlock()
+	return v
+}
+
+func (sm *StateMachine) clearPFDirty() {
+	sm.mu.Lock()
+	sm.pfDirty = false
+	sm.mu.Unlock()
 }
 
 // BypassTable returns the bounded PF bypass table manager.
@@ -839,6 +857,7 @@ func (sm *StateMachine) enterFailClosedPFLocked(ctx context.Context, snap Snapsh
 	sm.routes.FlushCaptureRoutes(ctx)
 	sm.mu.Lock()
 	sm.pfFailClosedActive = true
+	sm.pfDirty = false
 	sm.mu.Unlock()
 	sm.emitPolicyModeChange(PolicyModeFailClosed)
 }
@@ -864,8 +883,12 @@ func (sm *StateMachine) handleReconnectPauseExpired(ctx context.Context, expecte
 	sm.mu.Unlock()
 
 	if pfEnabled && sm.pf != nil {
-		if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil && sm.logs != nil {
-			sm.logs.Warn("pf", "ApplyPolicy(fail_closed) after ReconnectPause expiry failed: %v", err)
+		if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil {
+			if sm.logs != nil {
+				sm.logs.Warn("pf", "ApplyPolicy(fail_closed) after ReconnectPause expiry failed: %v", err)
+			}
+		} else {
+			sm.clearPFDirty()
 		}
 		if err := sm.pf.KillStatesByLabel(ctx, LabelReconnectPause); err != nil && sm.logs != nil {
 			sm.logs.Warn("pf", "KillStatesByLabel(%s) failed: %v", LabelReconnectPause, err)
@@ -903,8 +926,12 @@ func (sm *StateMachine) expireReconnectPauseIfWallClockPastLocked(ctx context.Co
 	sm.mu.Unlock()
 
 	if pfEnabled && sm.pf != nil {
-		if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil && sm.logs != nil {
-			sm.logs.Warn("pf", "ApplyPolicy(fail_closed) after wall-clock ReconnectPause expiry failed: %v", err)
+		if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil {
+			if sm.logs != nil {
+				sm.logs.Warn("pf", "ApplyPolicy(fail_closed) after wall-clock ReconnectPause expiry failed: %v", err)
+			}
+		} else {
+			sm.clearPFDirty()
 		}
 		if err := sm.pf.KillStatesByLabel(ctx, LabelReconnectPause); err != nil && sm.logs != nil {
 			sm.logs.Warn("pf", "KillStatesByLabel(%s) failed: %v", LabelReconnectPause, err)
@@ -978,6 +1005,7 @@ func (sm *StateMachine) PauseKillSwitch(ctx context.Context, duration time.Durat
 				sm.reconcileMu.Unlock()
 				return
 			}
+			sm.clearPFDirty()
 		}
 
 		myEpoch := sm.transitionEpoch.Add(1)
@@ -2183,8 +2211,12 @@ func (sm *StateMachine) refreshFailClosedPhysicalAndPIDsLocked(ctx context.Conte
 		}
 	}
 	if physChanged && pfEnabled && pfActive && sm.pf != nil {
-		if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil && sm.logs != nil {
-			sm.logs.Warn("pf", "ApplyPolicy(%s) on physical change failed: %v", mode, err)
+		if err := sm.pf.ApplyPolicy(ctx, spec, sm.bypassTable); err != nil {
+			if sm.logs != nil {
+				sm.logs.Warn("pf", "ApplyPolicy(%s) on physical change failed: %v", mode, err)
+			}
+		} else {
+			sm.clearPFDirty()
 		}
 	}
 	// Reset DoH breaker STRICTLY AFTER updating PF $phys_if rules!
@@ -2477,16 +2509,26 @@ func (sm *StateMachine) Enable(ctx context.Context) {
 }
 
 func (sm *StateMachine) Disable(ctx context.Context) {
-	sm.teardown(ctx, true)
+	_ = sm.DisableWithError(ctx)
+}
+
+// DisableWithError performs explicit teardown and returns any PF cleanup or token release error.
+func (sm *StateMachine) DisableWithError(ctx context.Context) error {
+	return sm.teardown(ctx, true)
 }
 
 // Shutdown tears down watchers, routes, utun, and DNS on normal daemon restart/SIGTERM
 // WITHOUT releasing the persistent pf.token (only explicit Disable/SelfUninstall releases it).
 func (sm *StateMachine) Shutdown(ctx context.Context) {
-	sm.teardown(ctx, false)
+	_ = sm.teardown(ctx, false)
 }
 
-func (sm *StateMachine) teardown(ctx context.Context, explicitDisable bool) {
+func (sm *StateMachine) teardown(ctx context.Context, explicitDisable bool) error {
+	baseCtx := ctx
+	if explicitDisable {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+
 	sm.reconcileMu.Lock()
 	sm.transitionEpoch.Add(1)
 	sm.mu.Lock()
@@ -2524,12 +2566,12 @@ func (sm *StateMachine) teardown(ctx context.Context, explicitDisable bool) {
 	darwin.InvalidateUTUNOwnerCache("")
 	sm.emitPolicyModeChange(PolicyModeArmed)
 
-	// Strict zero-lockout teardown order (bounded < 3.5s total so Swift 5s disarm never times out):
+	// Strict zero-lockout teardown order with independent child timeouts:
 	// 1. Clear ephemeral DNS + flush mDNSResponder BEFORE stopping dnsSrv (avoids ECONNREFUSED negative cache).
 	// 2. Notify zeroed Snapshot{} so router drops targets & stops dialing.
-	// 3. Flush capture routes, DirectRoute-owned -ifscope routes, and bring utun8 down.
-	// 4. PF cleanup (explicit Disable/SelfUninstall flushes policy + legacy dr_bypass + releases pf.token;
-	//    normal SIGTERM/Shutdown NEVER calls ReleaseToken!) & onDisarm.
+	// 3. Flush capture routes, DirectRoute-owned -ifscope routes, and bring utun8 down (4s).
+	// 4. PF cleanup (12s) + on explicit Disable/SelfUninstall ReleaseToken (6s independent budget);
+	//    normal SIGTERM/Shutdown NEVER calls ReleaseToken!
 	_ = darwin.ClearEphemeralDNS()
 	if sm.flushDNSFn != nil {
 		sm.flushDNSFn()
@@ -2537,22 +2579,50 @@ func (sm *StateMachine) teardown(ctx context.Context, explicitDisable bool) {
 	if cb != nil {
 		cb(false, Snapshot{ActiveVPN: ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}})
 	}
-	fctx, fcancel := context.WithTimeout(ctx, 2*time.Second)
+	fctx, fcancel := context.WithTimeout(baseCtx, 4*time.Second)
 	sm.routes.FlushAll(fctx)
 	fcancel()
-	pctx, pcancel := context.WithTimeout(ctx, 1*time.Second)
 	sm.bypassTable.SetPinned()
+
+	var joinedErr error
 	if sm.pf != nil {
-		// Cleanup flushes co.directroute/policy (all 4 tables + rules) and legacy dr_bypass
-		// WITHOUT releasing pf.token so SIGTERM/restart never orphans fail-closed block rules.
-		sm.pf.Cleanup(pctx)
-		if explicitDisable && pfEnabled {
-			if err := sm.pf.ReleaseToken(pctx); err != nil && sm.logs != nil {
-				sm.logs.Warn("pf", "ReleaseToken failed: %v", err)
+		var errs []error
+		cleanupCtx, cleanupCancel := context.WithTimeout(baseCtx, 12*time.Second)
+		if err := sm.pf.CleanupWithError(cleanupCtx); err != nil {
+			errs = append(errs, err)
+			if sm.logs != nil {
+				sm.logs.Warn("pf", "[ERROR] CleanupWithError failed: %v", err)
 			}
 		}
+		cleanupCancel()
+
+		if explicitDisable && pfEnabled {
+			releaseCtx, releaseCancel := context.WithTimeout(baseCtx, 6*time.Second)
+			if err := sm.pf.ReleaseToken(releaseCtx); err != nil {
+				errs = append(errs, err)
+				if sm.logs != nil {
+					sm.logs.Warn("pf", "[ERROR] ReleaseToken failed: %v", err)
+				}
+			}
+			releaseCancel()
+		}
+
+		if len(errs) > 0 {
+			joinedErr = errors.Join(errs...)
+			sm.mu.Lock()
+			sm.pfDirty = true
+			sm.lastError = joinedErr.Error()
+			sm.mu.Unlock()
+		} else {
+			sm.mu.Lock()
+			sm.pfDirty = false
+			sm.mu.Unlock()
+		}
+	} else {
+		sm.mu.Lock()
+		sm.pfDirty = false
+		sm.mu.Unlock()
 	}
-	pcancel()
 	if sm.onDisarm != nil {
 		sm.onDisarm()
 	}
@@ -2562,6 +2632,7 @@ func (sm *StateMachine) teardown(ctx context.Context, explicitDisable bool) {
 	sm.bumpPolicyEpoch("disable")
 	sm.signalModeChange()
 	sm.notifyStatusChange()
+	return joinedErr
 }
 
 func (sm *StateMachine) OnPowerEvent(ctx context.Context, ev darwin.PowerEvent) {
@@ -2874,8 +2945,12 @@ func (sm *StateMachine) applyReconcileLocked(ctx context.Context, pfActive, amnA
 				sm.logs.Warn("pf", "EnsureLiveRootAnchor failed: %v", err)
 			}
 		}
-		if err := sm.pf.ApplyPolicy(ctx, armedSpec, sm.bypassTable); err != nil && sm.logs != nil {
-			sm.logs.Warn("pf", "ApplyPolicy(armed) failed: %v", err)
+		if err := sm.pf.ApplyPolicy(ctx, armedSpec, sm.bypassTable); err != nil {
+			if sm.logs != nil {
+				sm.logs.Warn("pf", "ApplyPolicy(armed) failed: %v", err)
+			}
+		} else {
+			sm.clearPFDirty()
 		}
 		if wasPFFailClosed || wasPause || wasGrace {
 			if err := sm.pf.KillStatesByLabel(ctx, LabelReconnectPause); err != nil && sm.logs != nil {

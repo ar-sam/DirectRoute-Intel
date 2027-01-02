@@ -871,7 +871,7 @@ func (a *DaemonApp) wireDNSCallbacksLocked(dnsSrv *dns.Server) {
 			bt.Add(domain, cdnIPs, true, dur)
 		}
 		if a.sm.PFFailClosedEnabled() && a.pf != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
 			if err := a.pf.SyncBypassTables(ctx, bt); err != nil {
 				a.logs.Warn("pf", "synchronous bypass table sync failed for %s: %v", domain, err)
@@ -1609,8 +1609,8 @@ func (a *DaemonApp) Enable(ctx context.Context, rules []policy.Rule, blockDoH, s
 func (a *DaemonApp) Disable(ctx context.Context) (ipc.DaemonStatus, error) {
 	a.logs.Info("ipc", "disable requested")
 	a.clearDNSPoisonNotice()
-	a.sm.Disable(ctx)
-	return a.GetStatus(ctx), nil
+	err := a.sm.DisableWithError(ctx)
+	return a.GetStatus(ctx), err
 }
 
 func (a *DaemonApp) PauseKillSwitch(ctx context.Context, durationSeconds int) (ipc.DaemonStatus, error) {
@@ -1713,7 +1713,7 @@ func (a *DaemonApp) SelfUninstall(ctx context.Context, removeUserData bool) (ipc
 			time.Sleep(150 * time.Millisecond)
 			removeAllIfNonEmpty(p.SocketDir)
 			if os.Geteuid() == 0 {
-				uctx, ucancel := context.WithTimeout(context.Background(), 2*time.Second)
+				uctx, ucancel := context.WithTimeout(context.Background(), 15*time.Second)
 				_ = exec.CommandContext(uctx, "/bin/launchctl", "bootout", "system/co.directroute.daemon").Run()
 				ucancel()
 			}
