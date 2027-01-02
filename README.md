@@ -1,10 +1,15 @@
-# DirectRoute 1.5.0 for Intel macOS 12+
+# DirectRoute 1.5.1 for Intel macOS 12+
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 [فارسی](README-fa.md) · [Technical Audit (FA)](AUDIT-fa.md) · [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases/latest) · [License](LICENSE)
 
 DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling utility built so selected websites, services, and applications (such as Iranian banking portals, government services, and local platforms) bypass your VPN directly over your physical connection, while all other TCP, UDP, DNS, QUIC, and WebRTC traffic remains protected inside your active VPN.
+
+## What's New in v1.5.1 (Iran Outage Direct DNS Resilience & Happ `198.19/16` Disjointness)
+
+- **Strict-Filtered Physical DHCP Fallback for `ActionDirect` + `dnsMode: "auto"` (`dns/dns.go`):** When international DoH/DoT (`853`/`443`) is blackholed during ISP/regional outages (or both encrypted breakers are open), `ActionDirect` rules with `dnsMode: "auto"` now fall back to physical `en0` DHCP UDP/53 (`1500ms` bounded budget) with strict `IsSinkholedOrBogonIP` filtering (`ip.Unmap()`, mixed-answer taint-all rejection across `10.10.34.0/24`, RFC 1918, `100.64.0.0/10`, `198.18.0.0/15`, TEST-NETs, and non-global IPv6), TXID + source-IP verification in `queryUDP`, `[5s, 60s]` TTL clamping, cache provenance (`fallback bool`, never overwriting unexpired encrypted answers, flushed on breaker recovery), and rate-limited `[WARN]` logging (`1/60s`). Strictly **never** falls back on `dnsMode: "encrypted"`, `ActionVPN`, `ActionBlock`, `ErrDNSSinkholed`, or authentic encrypted `NXDOMAIN`/`NOERROR`/`NODATA`.
+- **Disjoint Fake-IP Pool Guard vs Happ (`router/stack.go`):** Updated `isCandidateFakePoolVPNRange` to unconditionally exclude `r.pool.Prefix()` and `r.gracePools[i].Prefix()` so evicted/post-restart DirectRoute fallback Fake-IPs in `198.19.0.0/16` are never misclassified as Happ `198.18.0.0/15` Fake-IPs.
 
 ## What's New in v1.5.0 (PF-Only Fail-Closed, Local DNS Gatekeeper & Reconnect Anti-Lockout)
 
@@ -104,19 +109,19 @@ DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling util
 
 ## Installation & macOS 15–26 Gatekeeper Note
 
-DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.5.0.pkg`. Upgrading from `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x`/`v1.4.x` gracefully unloads the running daemon in `preinstall` before replacing binaries.
+DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.5.1.pkg`. Upgrading from `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x`/`v1.4.x`/`v1.5.0` gracefully unloads the running daemon in `preinstall` before replacing binaries.
 
-1. Verify the SHA-256 checksum of `DirectRoute-1.5.0.pkg`:
+1. Verify the SHA-256 checksum of `DirectRoute-1.5.1.pkg`:
 
    ```text
-   ad81c7b0b9c87c075f961c63412f6a52a5a5c3fc16b9f752ebc4a66a32d2c105
+   8920717e27113c27ab2655f8f5bcb5646a2d6520d19c22093d78425cd1ec298a
    ```
 
 2. Because binaries are ad-hoc signed (`codesign --sign - --options runtime`) and the `.pkg` is not Apple-notarized, Gatekeeper on **macOS 15–26** may block double-clicking a downloaded `.pkg`. Install from Terminal after clearing quarantine (or use **System Settings → Privacy & Security → Open Anyway**):
 
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.5.0.pkg
-   sudo installer -pkg DirectRoute-1.5.0.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.5.1.pkg
+   sudo installer -pkg DirectRoute-1.5.1.pkg -target /
    open /Applications/DirectRoute.app
    ```
 
@@ -143,7 +148,7 @@ DirectRoute requires administrator privileges **once during installation** via `
   ```
 
 > [!IMPORTANT]
-> **Verification boundary:** Automated shell lint (`6/6`), `agy_inspector.py --fast`, `jscpd` (`2.23%` across core Happ files), `rumdl`, `agy-pub-audit --mode=release` (`0` errors), Go `-p 2 -parallel 2 -race -count=1` tests across all 10 testable packages (`directrouted`, `capture`, `darwin`, `dns`, `egress`, `ipc`, `netcontrol`, `policy`, `router`, `sni` — including Happ `IP_BOUND_IF` proto+port `ownerPID` peer pinning/`dr_scan_pid_peers`/`!net.FlagUp` rejection/Standby anti-spam, `Disable()` independent budgets/`-F all` retry/`opCtx` preemption/`ReleaseToken` idempotency/`lastSynced` dirty-diff cache/`SetDoHPinnedIPs` state gating, `UGSc` `/32` peer pinning with `RTF_WASCLONED`/`RTF_IFSCOPE`/`DefaultDoHPinnedIPs` exclusion, cold-start `ApplyPolicy` table ordering, `pfctl` 5s timeout & `KillStatesByLabel` retry, `PauseKillSwitch` rollback/fail-closed/wall-clock-expiry/epoch tests, `FailClosed` `dr_dns_block` on `! lo0`, `FailClosedDropNonDNS`, `TestResolveDirectCredentialFailClosed`, and `BypassDoHBreaker`), Swift `SwiftModelsTests`, `VPNConfigDiscoveryTests`, & `DiscoveryV6Tests` (`-O -warnings-as-errors`), `pfctl -n -f -` dry-run syntax validation (IPv4/IPv6/multi-IF), and `DirectRoute-1.5.0.pkg` `CDHash` (`be20be444c4e7b6dbf05e542925884282baa0502`)/signature/`otool -L`/`plutil`/`newsyslog.d` checks pass in `tests/test_pkg_verify.py`. Live upgrade installation (`sudo installer`), OpenVPN `UGSc` pinning (`[185.94.99.70 194.39.254.87]`), live Happ `Tunnel.appex` `dr_scan_pid_peers` pinning (`[{tcp 94.184.10.211 2086}]`), clean `Disable()` (`Status: Disabled`, zero leaked PF tokens), and Happ TUN/SOCKS5 egress (`149.102.229.178`) were verified on the target Intel macOS host; full multi-VPN `tcpdump` capture tests in `tests/verify_live_leaks.sh` require interactive root execution alongside each active VPN client.
+> **Verification boundary:** Automated shell lint (`6/6`), `agy_inspector.py --fast`, `jscpd` (`3.64%` across `dns.go`/`stack.go`), `rumdl`, `agy-pub-audit --mode=release` (`0` errors), Go `-p 2 -parallel 2 -race -count=1` tests across all 10 testable packages (including `v1.5.1` `TestDirectEncryptedModeNeverFallsBackToUDP`, `TestDirectAutoModeFallsBackToPhysicalDHCPOnOutage`, `TestDirectAutoModeAuthenticNXDOMAINNoFallback`, `TestIsCandidateFakePoolVPNRangeExcludesDirectRoutePool`, plus all `v1.5.0` PF/Happ/Disable regression tests), and `DirectRoute-1.5.1.pkg` `CDHash` (`417dd02c5557802483fc738c83bc890777bd2a58`)/signature/`otool -L`/`plutil`/`newsyslog.d` checks pass in `tests/test_pkg_verify.py`. Live upgrade installation (`sudo installer`), Happ coexistence (`149.102.229.178`), and PF hygiene were verified on the target Intel macOS host; full multi-VPN `tcpdump` capture tests in `tests/verify_live_leaks.sh` require interactive root execution alongside each active VPN client.
 
 ## License
 

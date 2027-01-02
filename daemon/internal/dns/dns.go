@@ -44,6 +44,10 @@ const (
 	defaultResolveBudget = 2200 * time.Millisecond
 	minRealACacheTTL     = 30 * time.Second
 	maxRealACacheTTL     = 300 * time.Second
+	minFallbackACacheTTL = 5 * time.Second
+	maxFallbackACacheTTL = 60 * time.Second
+	fallbackWarnInterval = 60 * time.Second
+	fallbackUDPBudget    = 1500 * time.Millisecond
 	staleIfErrorTTL      = 15 * time.Minute
 	staleServeTTLSec     = uint32(5)
 )
@@ -64,6 +68,7 @@ var (
 var happFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
 
 var sinkholeBogonPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("10.10.34.0/24"),
 	netip.MustParsePrefix("10.0.0.0/8"),
 	netip.MustParsePrefix("127.0.0.0/8"),
 	netip.MustParsePrefix("0.0.0.0/8"),
@@ -72,6 +77,19 @@ var sinkholeBogonPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("192.168.0.0/16"),
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
+var sinkholeBogonPrefixesV6 = []netip.Prefix{
+	netip.MustParsePrefix("::/128"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("ff00::/8"),
 }
 
 var iranianSinkholePrefix = netip.MustParsePrefix("10.10.34.0/24")
@@ -169,15 +187,24 @@ func IsDomesticSinkholedIP(ip netip.Addr, qname string) bool {
 }
 
 // IsSinkholedOrBogonIP returns true for RFC1918, loopback, link-local, CGNAT,
-// 0.0.0.0/8, and benchmark 198.18.0.0/15 addresses (including Iranian ISP sinkholes
-// such as 10.10.34.34-36) that must never be accepted for public FQDNs.
+// 0.0.0.0/8, TEST-NETs, multicast/reserved, and benchmark 198.18.0.0/15 addresses
+// (including Iranian ISP sinkholes such as 10.10.34.34-36) that must never be
+// accepted for public FQDNs.
 func IsSinkholedOrBogonIP(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return true
 	}
 	ip = ip.Unmap()
 	if !ip.Is4() {
-		return ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsPrivate()
+		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsPrivate() || ip.IsMulticast() {
+			return true
+		}
+		for _, p := range sinkholeBogonPrefixesV6 {
+			if p.Contains(ip) {
+				return true
+			}
+		}
+		return false
 	}
 	for _, p := range sinkholeBogonPrefixes {
 		if p.Contains(ip) {
@@ -623,6 +650,7 @@ type aCacheEntry struct {
 	ips        []netip.Addr
 	expiresAt  time.Time
 	staleUntil time.Time
+	fallback   bool
 }
 
 type inflightCall struct {
@@ -720,13 +748,13 @@ type PhysicalDoHResolver struct {
 	dialer       DirectDialer
 	sessionCache tls.ClientSessionCache
 
-	mu            sync.RWMutex
-	policy        *policy.Engine
-	dohEndpoints  []dohEndpoint
-	dotEndpoints  []dotEndpoint
-	dohClients    map[dohEndpoint]*dohPooledClient
-	dotConns      map[dotEndpoint]*dotConn
-	udpFallback   []netip.AddrPort
+	mu               sync.RWMutex
+	policy           *policy.Engine
+	dohEndpoints     []dohEndpoint
+	dotEndpoints     []dotEndpoint
+	dohClients       map[dohEndpoint]*dohPooledClient
+	dotConns         map[dotEndpoint]*dotConn
+	udpFallback      []netip.AddrPort
 	dohBreaker       breakerState
 	dotBreaker       breakerState
 	bypassDoHBreaker *BypassDoHBreaker
@@ -734,6 +762,9 @@ type PhysicalDoHResolver struct {
 	aCache           map[string]aCacheEntry
 	inflight         map[string]*inflightCall
 	cooldownSteps    []time.Duration
+	logs             *logbuf.Buffer
+	lastFallbackWarn time.Time
+	fallbackCount    uint64
 
 	nowFn       func() time.Time
 	headStart   time.Duration
@@ -797,6 +828,32 @@ func (r *PhysicalDoHResolver) SetPolicy(pol *policy.Engine) {
 	r.mu.Lock()
 	r.policy = pol
 	r.mu.Unlock()
+}
+
+// SetLogger attaches an optional ring-buffer logger for rate-limited fallback warnings.
+func (r *PhysicalDoHResolver) SetLogger(logs *logbuf.Buffer) {
+	r.mu.Lock()
+	r.logs = logs
+	r.mu.Unlock()
+}
+
+func (r *PhysicalDoHResolver) warnFallbackUsed(qname string, cause error) {
+	now := r.now()
+	r.mu.Lock()
+	r.fallbackCount++
+	logs := r.logs
+	if logs == nil {
+		r.mu.Unlock()
+		return
+	}
+	if !r.lastFallbackWarn.IsZero() && now.Sub(r.lastFallbackWarn) < fallbackWarnInterval {
+		r.mu.Unlock()
+		return
+	}
+	total := r.fallbackCount
+	r.lastFallbackWarn = now
+	r.mu.Unlock()
+	logs.Warn("dns", "[WARN] encrypted DNS unavailable; falling back to physical DHCP UDP/53 domain=%s cause=%v total=%d", qname, cause, total)
 }
 
 // SetCustomEncryptedUpstreams configures optional custom DoH URL and/or DoT host with an
@@ -997,6 +1054,36 @@ func (r *PhysicalDoHResolver) isDomesticForDNSWithMode(qname, dnsMode string) bo
 	return IsDomesticDomain(qname)
 }
 
+func (r *PhysicalDoHResolver) isExplicitEncryptedMode(qname, dnsMode string) bool {
+	if dnsMode == policy.DNSModeEncrypted {
+		return true
+	}
+	if dnsMode == policy.DNSModeLocalDHCP {
+		return false
+	}
+	r.mu.RLock()
+	pol := r.policy
+	r.mu.RUnlock()
+	return pol != nil && pol.LookupDNSMode(qname) == policy.DNSModeEncrypted
+}
+
+func (r *PhysicalDoHResolver) allowPhysicalDHCPFallback(qname, dnsMode string) bool {
+	if r.isExplicitEncryptedMode(qname, dnsMode) {
+		return false
+	}
+	r.mu.RLock()
+	pol := r.policy
+	r.mu.RUnlock()
+	if pol != nil {
+		if expAct, explicit := pol.EvaluateExplicit(qname, netip.Addr{}); explicit {
+			if expAct == policy.ActionVPN || expAct == policy.ActionBlock {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 type transportOutcome struct {
 	kind   string
 	resp   []byte
@@ -1020,7 +1107,8 @@ func parseSingleQuestion(wireQuery []byte) (dnsmessage.Header, dnsmessage.Questi
 }
 
 // ExtractValidARecords parses all IPv4 A records from a wire DNS response.
-// For non-local FQDNs, any sinkholed or bogon IPv4 triggers ErrDNSSinkholed.
+// For non-local FQDNs, any sinkholed or bogon IPv4/IPv6 answer rejects the entire
+// response with ErrDNSSinkholed (no cherry-picking surviving IPs).
 func ExtractValidARecords(raw []byte, qname string) ([]netip.Addr, uint32, error) {
 	var p dnsmessage.Parser
 	if _, err := p.Start(raw); err != nil {
@@ -1035,18 +1123,21 @@ func ExtractValidARecords(raw []byte, qname string) ([]netip.Addr, uint32, error
 	var minTTL uint32
 	checkBogon := !policy.IsProtectedLocalHost(qname)
 	for _, a := range ans {
-		ar, ok := a.Body.(*dnsmessage.AResource)
-		if !ok {
-			continue
+		switch body := a.Body.(type) {
+		case *dnsmessage.AResource:
+			ip := netip.AddrFrom4(body.A)
+			if checkBogon && IsSinkholedOrBogonIP(ip) {
+				return nil, 0, ErrDNSSinkholed
+			}
+			if len(ips) == 0 || a.Header.TTL < minTTL {
+				minTTL = a.Header.TTL
+			}
+			ips = append(ips, ip)
+		case *dnsmessage.AAAAResource:
+			if checkBogon && IsSinkholedOrBogonIP(netip.AddrFrom16(body.AAAA)) {
+				return nil, 0, ErrDNSSinkholed
+			}
 		}
-		ip := netip.AddrFrom4(ar.A)
-		if checkBogon && IsSinkholedOrBogonIP(ip) {
-			return nil, 0, ErrDNSSinkholed
-		}
-		if len(ips) == 0 || a.Header.TTL < minTTL {
-			minTTL = a.Header.TTL
-		}
-		ips = append(ips, ip)
 	}
 	return ips, minTTL, nil
 }
@@ -1087,7 +1178,15 @@ func (r *PhysicalDoHResolver) validateWireResponse(resp []byte, qname string, is
 	if len(resp) < 12 {
 		return nil, 0, errors.New("short dns response")
 	}
-	if !isTypeA || qname == "" {
+	if qname == "" {
+		return nil, 0, nil
+	}
+	if !isTypeA {
+		if !domestic && !policy.IsProtectedLocalHost(qname) {
+			if _, _, err := ExtractValidARecords(resp, qname); err != nil {
+				return nil, 0, err
+			}
+		}
 		return nil, 0, nil
 	}
 	if domestic {
@@ -1097,6 +1196,10 @@ func (r *PhysicalDoHResolver) validateWireResponse(resp []byte, qname string, is
 }
 
 func (r *PhysicalDoHResolver) cacheRealA(qname string, ips []netip.Addr, minTTL uint32, domestic bool) {
+	r.cacheRealAWithProvenance(qname, ips, minTTL, domestic, false)
+}
+
+func (r *PhysicalDoHResolver) cacheRealAWithProvenance(qname string, ips []netip.Addr, minTTL uint32, domestic bool, fallback bool) {
 	if qname == "" || len(ips) == 0 || policy.IsProtectedLocalHost(qname) {
 		return
 	}
@@ -1110,23 +1213,51 @@ func (r *PhysicalDoHResolver) cacheRealA(qname string, ips []netip.Addr, minTTL 
 		}
 	}
 	ttl := time.Duration(minTTL) * time.Second
-	if ttl < minRealACacheTTL {
-		ttl = minRealACacheTTL
-	} else if ttl > maxRealACacheTTL {
-		ttl = maxRealACacheTTL
+	if fallback {
+		if ttl < minFallbackACacheTTL {
+			ttl = minFallbackACacheTTL
+		} else if ttl > maxFallbackACacheTTL {
+			ttl = maxFallbackACacheTTL
+		}
+	} else {
+		if ttl < minRealACacheTTL {
+			ttl = minRealACacheTTL
+		} else if ttl > maxRealACacheTTL {
+			ttl = maxRealACacheTTL
+		}
 	}
 	cp := append([]netip.Addr(nil), ips...)
 	now := r.now()
+	staleUntil := now.Add(ttl + staleIfErrorTTL)
+	if fallback {
+		staleUntil = now.Add(ttl)
+	}
 	r.mu.Lock()
 	if r.aCache == nil {
 		r.aCache = make(map[string]aCacheEntry)
 	}
+	if fallback {
+		if cur, ok := r.aCache[qname]; ok && !cur.fallback && now.Before(cur.expiresAt) {
+			r.mu.Unlock()
+			return
+		}
+	}
 	r.setACacheLocked(qname, aCacheEntry{
 		ips:        cp,
 		expiresAt:  now.Add(ttl),
-		staleUntil: now.Add(ttl + staleIfErrorTTL),
+		staleUntil: staleUntil,
+		fallback:   fallback,
 	}, now)
 	r.mu.Unlock()
+}
+
+// flushFallbackCacheLocked removes all UDP-fallback cached answers. Caller must hold r.mu.
+func (r *PhysicalDoHResolver) flushFallbackCacheLocked() {
+	for k, ent := range r.aCache {
+		if ent.fallback {
+			delete(r.aCache, k)
+		}
+	}
 }
 
 // setACacheLocked inserts ent into r.aCache while enforcing maxACacheEntries with
@@ -1255,8 +1386,12 @@ func (r *PhysicalDoHResolver) ResolveDirectWithMode(ctx context.Context, wireQue
 		if budget <= 0 {
 			budget = defaultResolveBudget
 		}
+		sharedBudget := budget
+		if !r.isDomesticForDNSWithMode(qname, dnsMode) && r.allowPhysicalDHCPFallback(qname, dnsMode) {
+			sharedBudget += fallbackUDPBudget
+		}
 		go func() {
-			sharedCtx, sharedCancel := context.WithTimeout(context.Background(), budget)
+			sharedCtx, sharedCancel := context.WithTimeout(context.Background(), sharedBudget)
 			defer sharedCancel()
 			resp, ips, minTTL, err := r.resolveUncachedWithMode(sharedCtx, qname, cacheKey, isTypeA, dnsMode, wireQuery)
 			call.resp = resp
@@ -1314,8 +1449,33 @@ func (r *PhysicalDoHResolver) resolveUncachedWithMode(ctx context.Context, qname
 		return resp, ips, minTTL, nil
 	}
 
-	// Non-Iranian Direct domains (or DNSMode=encrypted): STRICTLY encrypted DoH/DoT ONLY.
-	// NO plaintext UDP/53 fallback!
+	// Non-Iranian Direct domains (or DNSMode=encrypted): try encrypted DoH/DoT first.
+	// Physical DHCP UDP/53 fallback (with strict IsSinkholedOrBogonIP filtering and
+	// provenance caching) is permitted ONLY when !isExplicitEncryptedMode and not an
+	// explicit ActionVPN/ActionBlock domain.
+	tryFallback := func(origErr error) ([]byte, []netip.Addr, uint32, error) {
+		if !r.allowPhysicalDHCPFallback(qname, dnsMode) {
+			return nil, nil, 0, origErr
+		}
+		fbCtx, fbCancel := context.WithTimeout(ctx, fallbackUDPBudget)
+		defer fbCancel()
+		r.warnFallbackUsed(qname, origErr)
+		resp, ips, minTTL, ferr := r.runUDPFallback(fbCtx, qname, isTypeA, false, wireQuery)
+		if ferr != nil {
+			if errors.Is(ferr, ErrDNSSinkholed) {
+				return nil, nil, 0, ErrDNSSinkholed
+			}
+			return nil, nil, 0, origErr
+		}
+		minSec := uint32(minFallbackACacheTTL / time.Second)
+		maxSec := uint32(maxFallbackACacheTTL / time.Second)
+		resp = clampWireResponseTTL(resp, minSec, maxSec)
+		if isTypeA && len(ips) > 0 {
+			r.cacheRealAWithProvenance(cacheKey, ips, minTTL, false, true)
+		}
+		return resp, ips, minTTL, nil
+	}
+
 	now := r.now()
 	r.mu.Lock()
 	dohAllowed, dohProbe := r.dohBreaker.allow(now)
@@ -1323,7 +1483,7 @@ func (r *PhysicalDoHResolver) resolveUncachedWithMode(ctx context.Context, qname
 	r.mu.Unlock()
 
 	if !dohAllowed && !dotAllowed {
-		return nil, nil, 0, ErrEncryptedDNSUnavailable
+		return tryFallback(ErrEncryptedDNSUnavailable)
 	}
 
 	raceCtx, raceCancel := context.WithCancel(resolveCtx)
@@ -1385,9 +1545,13 @@ func (r *PhysicalDoHResolver) resolveUncachedWithMode(ctx context.Context, qname
 			}
 		}
 
+		wasOpenOrHalfOpen := !r.dohBreaker.openUntil.IsZero() || r.dohBreaker.halfOpen || !r.dotBreaker.openUntil.IsZero() || r.dotBreaker.halfOpen
 		switch winKind {
 		case "doh":
 			r.dohBreaker.recordSuccess()
+			if wasOpenOrHalfOpen {
+				r.flushFallbackCacheLocked()
+			}
 			if dotStarted {
 				if dotFinished && dotErr != nil && !errors.Is(dotErr, context.Canceled) {
 					r.dotBreaker.recordFailure(tNow, steps)
@@ -1399,6 +1563,9 @@ func (r *PhysicalDoHResolver) resolveUncachedWithMode(ctx context.Context, qname
 			}
 		case "dot":
 			r.dotBreaker.recordSuccess()
+			if wasOpenOrHalfOpen {
+				r.flushFallbackCacheLocked()
+			}
 			if dohStarted {
 				if dohFinished && dohErr != nil && !errors.Is(dohErr, context.Canceled) {
 					r.dohBreaker.recordFailure(tNow, steps)
@@ -1461,13 +1628,14 @@ func (r *PhysicalDoHResolver) resolveUncachedWithMode(ctx context.Context, qname
 				if sawSinkhole {
 					return nil, nil, 0, ErrDNSSinkholed
 				}
-				if dohErr != nil {
-					return nil, nil, 0, dohErr
+				origErr := dohErr
+				if origErr == nil {
+					origErr = dotErr
 				}
-				if dotErr != nil {
-					return nil, nil, 0, dotErr
+				if origErr == nil {
+					origErr = ErrEncryptedDNSUnavailable
 				}
-				return nil, nil, 0, ErrEncryptedDNSUnavailable
+				return tryFallback(origErr)
 			}
 
 		case <-headTimer.C:
@@ -1482,7 +1650,10 @@ func (r *PhysicalDoHResolver) resolveUncachedWithMode(ctx context.Context, qname
 			if sawSinkhole {
 				return nil, nil, 0, ErrDNSSinkholed
 			}
-			return nil, nil, 0, resolveCtx.Err()
+			if ctx.Err() != nil {
+				return nil, nil, 0, ctx.Err()
+			}
+			return tryFallback(resolveCtx.Err())
 		}
 	}
 }
@@ -1762,11 +1933,20 @@ func (r *PhysicalDoHResolver) queryDoT(ctx context.Context, ep dotEndpoint, wire
 }
 
 func (r *PhysicalDoHResolver) queryUDP(ctx context.Context, ep netip.AddrPort, wireQuery []byte) ([]byte, error) {
+	if len(wireQuery) < 2 {
+		return nil, errors.New("short dns query")
+	}
+	wantID := binary.BigEndian.Uint16(wireQuery[0:2])
+	wantIP := ep.Addr().Unmap()
+
 	conn, err := r.dialer.DialUDPDirect(ctx, ep)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
+	if !matchesExpectedAddr(conn.RemoteAddr(), wantIP) {
+		return nil, errors.New("dns udp remote ip mismatch")
+	}
 	dl := time.Now().Add(2 * time.Second)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 		dl = ctxDL
@@ -1776,11 +1956,45 @@ func (r *PhysicalDoHResolver) queryUDP(ctx context.Context, ep netip.AddrPort, w
 		return nil, err
 	}
 	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
+	var (
+		n     int
+		raddr net.Addr
+	)
+	if pc, ok := conn.(net.PacketConn); ok {
+		n, raddr, err = pc.ReadFrom(buf)
+	} else {
+		n, err = conn.Read(buf)
+	}
 	if err != nil {
 		return nil, err
 	}
+	if raddr != nil && !matchesExpectedAddr(raddr, wantIP) {
+		return nil, errors.New("dns udp source ip mismatch")
+	}
+	if n < 12 {
+		return nil, errors.New("short dns udp response")
+	}
+	if buf[2]&0x80 == 0 {
+		return nil, errors.New("dns udp packet is not a response")
+	}
+	if binary.BigEndian.Uint16(buf[0:2]) != wantID {
+		return nil, errors.New("dns udp txid mismatch")
+	}
 	return buf[:n], nil
+}
+
+func matchesExpectedAddr(addr net.Addr, wantIP netip.Addr) bool {
+	if addr == nil || !wantIP.IsValid() {
+		return true
+	}
+	if ua, ok := addr.(*net.UDPAddr); ok {
+		got, ok2 := netip.AddrFromSlice(ua.IP)
+		return ok2 && got.Unmap() == wantIP
+	}
+	if ap, err := netip.ParseAddrPort(addr.String()); err == nil {
+		return ap.Addr().Unmap() == wantIP
+	}
+	return true
 }
 
 type bypassAFlight struct {
@@ -1833,8 +2047,13 @@ type Server struct {
 }
 
 func NewServer(pol *policy.Engine, pool *FakeIPPool, upstream UpstreamResolver, logs *logbuf.Buffer) *Server {
-	if pr, ok := upstream.(*PhysicalDoHResolver); ok && pol != nil {
-		pr.SetPolicy(pol)
+	if pr, ok := upstream.(*PhysicalDoHResolver); ok {
+		if pol != nil {
+			pr.SetPolicy(pol)
+		}
+		if logs != nil {
+			pr.SetLogger(logs)
+		}
 	}
 	return &Server{
 		policy:             pol,

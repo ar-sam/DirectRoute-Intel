@@ -1909,3 +1909,57 @@ func TestPopulateResetTargetsDeterministicCap(t *testing.T) {
 		t.Fatalf("expected tcpDialSem cap %d", maxConcurrentTCPDials)
 	}
 }
+
+func TestIsCandidateFakePoolVPNRangeExcludesDirectRoutePool(t *testing.T) {
+	pol, err := policy.NewEngine(nil, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	pool19819, err := dns.NewFakeIPPool(netip.MustParsePrefix("198.19.0.0/16"), 2)
+	if err != nil {
+		t.Fatalf("NewFakeIPPool 198.19.0.0/16: %v", err)
+	}
+	srv := dns.NewServer(pol, pool19819, nil, nil)
+	r, err := NewRouter(nil, pol, pool19819, srv, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	happTarget := RouteTarget{VPNIP: netip.MustParseAddr("198.18.0.1")}
+	activeIP := netip.MustParseAddr("198.19.0.19")
+	happIP := netip.MustParseAddr("198.18.1.42")
+
+	// Allocate and evict inside 198.19.0.0/16; both active and evicted must return false.
+	allocIP, err := pool19819.Allocate("github.com")
+	if err != nil {
+		t.Fatalf("Allocate github.com: %v", err)
+	}
+	if r.isCandidateFakePoolVPNRange(happTarget, allocIP) {
+		t.Fatalf("expected active DirectRoute pool IP %s excluded from Happ VPN Fake-IP range", allocIP)
+	}
+	if r.isCandidateFakePoolVPNRange(happTarget, activeIP) {
+		t.Fatalf("expected evicted/post-restart DirectRoute pool IP %s excluded from Happ VPN Fake-IP range", activeIP)
+	}
+	// Happ's own 198.18.1.42 outside DirectRoute's 198.19.0.0/16 must return true.
+	if !r.isCandidateFakePoolVPNRange(happTarget, happIP) {
+		t.Fatalf("expected Happ Fake-IP %s with VPNIP=%s to return true", happIP, happTarget.VPNIP)
+	}
+	// Non-198.18/15 VPNIP must return false even for 198.18.1.42.
+	if r.isCandidateFakePoolVPNRange(RouteTarget{VPNIP: netip.MustParseAddr("10.8.0.2")}, happIP) {
+		t.Fatalf("expected false when VPNIP is outside 198.18.0.0/15")
+	}
+
+	// Move 198.19.0.0/16 into gracePools by rotating active pool to 100.126.0.0/16.
+	poolCGNAT, err := dns.NewFakeIPPool(netip.MustParsePrefix("100.126.0.0/16"), 16)
+	if err != nil {
+		t.Fatalf("NewFakeIPPool 100.126.0.0/16: %v", err)
+	}
+	r.UpdateFakePool(poolCGNAT, srv)
+	if r.isCandidateFakePoolVPNRange(happTarget, activeIP) {
+		t.Fatalf("expected grace-pool DirectRoute IP %s excluded from Happ VPN Fake-IP range", activeIP)
+	}
+	if !r.isCandidateFakePoolVPNRange(happTarget, happIP) {
+		t.Fatalf("expected Happ Fake-IP %s to remain true after pool rotation", happIP)
+	}
+}

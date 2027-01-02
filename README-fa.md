@@ -1,10 +1,15 @@
-# DirectRoute نسخه 1.5.0 برای مک اینتل (macOS 12+)
+# DirectRoute نسخه 1.5.1 برای مک اینتل (macOS 12+)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 [English](README.md) · [گزارش بررسی فنی](AUDIT-fa.md) · [صفحه انتشار](https://github.com/ar-sam/DirectRoute-Intel/releases/latest) · [مجوز](LICENSE)
 
 DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling) برای مک اینتل (`x86_64`، macOS 12.0 به بالا) است تا وب‌سایت‌ها، سرویس‌ها و اپلیکیشن‌های انتخابی شما (مانند بانک‌ها، درگاه‌های پرداخت، سامانه‌های دولتی و سایت‌های داخلی) بدون نیاز به قطع VPN، به‌صورت مستقیم از اینترنت اصلی عبور کنند و سایر ترافیک TCP، UDP، DNS، QUIC و WebRTC به‌صورت امن داخل VPN فعال باقی بماند.
+
+## تغییرات نسخه 1.5.1 (مقاومت DNS مستقیم در قطعی اینترنت ایران و جداسازی `198.19/16` از Happ)
+
+- **Fallback محدود و امن به DHCP DNS فیزیکی برای `ActionDirect` + `dnsMode: "auto"` (`dns/dns.go`):** هنگام مسدودشدن DoH/DoT بین‌المللی (`853`/`443`) در قطعی اینترنت ایران (یا بازبودن هر دو breaker)، فقط قوانین `ActionDirect` با `dnsMode: "auto"` به DHCP DNS فیزیکی روی `en0` (بودجه `1500ms`) برمی‌گردند؛ همراه با فیلتر سختگیرانه `IsSinkholedOrBogonIP` (`ip.Unmap()` و رد کل پاسخ در صورت آلوده‌بودن حتی 1 رکورد در `10.10.34.0/24`، RFC 1918، `100.64.0.0/10`، `198.18.0.0/15`، TEST-NETها و IPv6 غیرعمومی)، اعتبارسنجی TXID و IP مبدأ در `queryUDP`، سقف TTL `[5s, 60s]`، provenance در کش (`fallback bool` بدون بازنویسی رکورد رمزنگاری‌شده و پاک‌سازی هنگام بازیابی breaker) و لاگ `[WARN]` محدودشده (`1/60s`). هرگز برای `dnsMode: "encrypted"`، `ActionVPN`، `ActionBlock`، `ErrDNSSinkholed` یا `NXDOMAIN`/`NOERROR`/`NODATA` واقعی fallback انجام نمی‌شود.
+- **جداسازی کامل محدوده Fake-IP از Happ (`router/stack.go`):** `isCandidateFakePoolVPNRange` اکنون `r.pool.Prefix()` و `r.gracePools` را صراحتاً مستثنی می‌کند تا آی‌پی‌های منقضی‌شده DirectRoute در `198.19.0.0/16` هیچ‌گاه به‌عنوان Fake-IP اپلیکیشن Happ (`198.18.0.0/15`) تلقی نشوند.
 
 ## تغییرات نسخه 1.5.0 (Fail-Closed مبتنی بر PF، دروازه DNS محلی و رفع قفل اتصال مجدد VPN)
 
@@ -81,19 +86,19 @@ DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling)
 
 ## نصب و ارتقا (macOS 15 تا 26)
 
-مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بسته `DirectRoute-1.5.0.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x`/`v1.4.x` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن unload می‌کند تا هیچ مسیر یا پردازش یتیمی باقی نماند.
+مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بسته `DirectRoute-1.5.1.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x`/`v1.4.x`/`v1.5.0` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن unload می‌کند تا هیچ مسیر یا پردازش یتیمی باقی نماند.
 
-1. مقدار `SHA-256` بسته `DirectRoute-1.5.0.pkg` را بررسی کنید:
+1. مقدار `SHA-256` بسته `DirectRoute-1.5.1.pkg` را بررسی کنید:
 
    ```text
-   ad81c7b0b9c87c075f961c63412f6a52a5a5c3fc16b9f752ebc4a66a32d2c105
+   8920717e27113c27ab2655f8f5bcb5646a2d6520d19c22093d78425cd1ec298a
    ```
 
 2. به دلیل امضای محلی (`codesign --sign - --options runtime`)، برای نصب بدون خطای Gatekeeper در **macOS 15 تا 26**:
 
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.5.0.pkg
-   sudo installer -pkg DirectRoute-1.5.0.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.5.1.pkg
+   sudo installer -pkg DirectRoute-1.5.1.pkg -target /
    open /Applications/DirectRoute.app
    ```
 
@@ -108,7 +113,7 @@ sudo ./tests/verify_live_leaks.sh --modes "happ-tun happ-proxy openvpn amnezia"
 ```
 
 > [!IMPORTANT]
-> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint `6/6`، `agy_inspector.py --fast`، `jscpd` با `2.23%` تکراری، `rumdl`، `agy-pub-audit --mode=release` با `0` خطا، `go test -p 2 -parallel 2 -race -count=1` روی هر 10 پکیج Go شامل پین‌کردن دقیق `proto+port` برای `ownerPID` در Happ (`dr_scan_pid_peers`)، رد `utun` بدون `IFF_UP` و رفع حلقه اسپم `Standby`، بودجه‌های مستقل `Disable()` و `-F all` با retry و لغو `opCtx` و `ReleaseToken` یکنوا و کش تفاضلی `lastSynced` و `SetDoHPinnedIPs` در `Armed`، پین‌کردن `UGSc` `/32` و حذف `RTF_WASCLONED`/`RTF_IFSCOPE`/`DefaultDoHPinnedIPs`، ترتیب شروع سرد جدول‌های PF، تایم‌اوت `5s` و retry روی `KillStatesByLabel`، rollback و fail-closed و انقضای wall-clock در `PauseKillSwitch`، `dr_dns_block` روی `! lo0` در `FailClosed`، `FailClosedDropNonDNS`، `TestResolveDirectCredentialFailClosed` و `BypassDoHBreaker`؛ آزمون‌های Swift `SwiftModelsTests`، `VPNConfigDiscoveryTests` و `DiscoveryV6Tests` با `-O -warnings-as-errors`، بررسی نحو `pfctl -n -f -` (IPv4/IPv6/multi-IF) و تأیید `CDHash` بسته `DirectRoute-1.5.0.pkg` با مقدار `be20be444c4e7b6dbf05e542925884282baa0502`، امضا، `otool -L`، `plutil` و `newsyslog.d`) در `tests/test_pkg_verify.py` موفق بوده‌اند. نصب ارتقایی زنده (`sudo installer`)، پین‌شدن زنده `UGSc` OpenVPN (`[185.94.99.70 194.39.254.87]`)، کشف زنده هم‌تای **Happ** (`[{tcp 94.184.10.211 2086}]`)، خاموش‌کردن تمیز `Disable()` (`Status: Disabled`، صفر توکن PF باقی‌مانده) و خروجی زنده Happ TUN/SOCKS5 (`149.102.229.178`) روی ماشین هدف تأیید شدند؛ آزمون کامل `tcpdump` چند-VPN در `tests/verify_live_leaks.sh` نیازمند اجرای تعاملی با `sudo` کنار هر VPN فعال است.
+> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint `6/6`، `agy_inspector.py --fast`، `jscpd` با `3.64%` روی `dns.go`/`stack.go`، `rumdl`، `agy-pub-audit --mode=release` با `0` خطا، `go test -p 2 -parallel 2 -race -count=1` روی هر 10 پکیج Go شامل آزمون‌های `v1.5.1` و تمام آزمون‌های رگرسیون `v1.5.0`، و تأیید `CDHash` بسته `DirectRoute-1.5.1.pkg` با مقدار `417dd02c5557802483fc738c83bc890777bd2a58`، امضا، `otool -L`، `plutil` و `newsyslog.d`) در `tests/test_pkg_verify.py` موفق بوده‌اند. نصب ارتقایی زنده (`sudo installer`)، هم‌زیستی با Happ (`149.102.229.178`) و بهداشت PF روی ماشین هدف تأیید شدند؛ آزمون کامل `tcpdump` چند-VPN در `tests/verify_live_leaks.sh` نیازمند اجرای تعاملی با `sudo` کنار هر VPN فعال است.
 
 ## مجوز (License)
 

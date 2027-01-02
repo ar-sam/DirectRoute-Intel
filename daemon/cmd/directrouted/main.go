@@ -36,7 +36,7 @@ const (
 	defaultPIDFile         = "/var/run/co.directroute/directrouted.pid"
 	defaultErrLogPath      = "/var/log/co.directroute/daemon.err.log"
 	defaultBypassCachePath = "/Library/Application Support/DirectRoute3/discovered_bypass.json"
-	daemonVersion          = "1.5.0"
+	daemonVersion          = "1.5.1"
 	maxPoisonDomains       = 16
 )
 
