@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2027-01-02
+
+### Added
+
+- Bounded physical `en0` DHCP UDP/53 fallback (`1500ms`) for `ActionDirect` + `dnsMode: "auto"` rules when international DoH/DoT (`853`/`443`) is blackholed or both encrypted circuit breakers are open (`dns/dns.go`), with cache provenance (`fallback bool`, TTL clamped `[5s, 60s]`, flushed on breaker recovery) and rate-limited `[WARN]` logging (`1/60s`). Never triggered for `dnsMode: "encrypted"`, `ActionVPN`, `ActionBlock`, `ErrDNSSinkholed`, or authentic encrypted `NXDOMAIN`/`NOERROR`/`NODATA`.
+
+### Fixed
+
+- Hardened `IsSinkholedOrBogonIP`, `ExtractValidARecords`, and `validateWireResponse` with `ip.Unmap()`, mixed-answer taint-all rejection (`10.10.34.0/24`, RFC 1918, `100.64.0.0/10`, `198.18.0.0/15`, TEST-NETs, multicast/reserved, and non-global IPv6), and TXID + source-IP verification in `queryUDP`.
+- Updated `isCandidateFakePoolVPNRange` (`router/stack.go`) to unconditionally exclude DirectRoute's active `r.pool.Prefix()` and `r.gracePools`, preventing evicted/post-restart `198.19.0.0/16` Fake-IPs from being misclassified as Happ `198.18.0.0/15` Fake-IPs.
+
 ## [1.5.0] - 2027-01-02
 
 ### Added
