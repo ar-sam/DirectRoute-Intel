@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - L7 local DNS gatekeeper (`dns/vpn_bypass.go`) with synchronous PF table population prior to allowlisted DNS replies, TTL clamping (`5..15s` Fail-Closed, `1..5s` ReconnectPause), shared-CDN quarantine (`<vpn_bypass_cdn>` scoped to configured ports defaulting to `443/tcp,udp`), bogon/RFC1918/`10.10.34.0/24`/`FakeDNSIP` rejection, and stateful `BypassDoHBreaker` (`60s -> 300s -> 900s`).
 - Root-validated persistent VPN bypass cache at `/Library/Application Support/DirectRoute3/discovered_bypass.json` (`0600` inside `0700`) written atomically, paired with `VPNConfigDiscovery` `scanOK` and Reality-safe parsing.
 - Advisory `VPN Stalled` tunnel health badge powered by passive 64-bit `sysctl(NET_RT_IFLIST2)` (`RTM_IFINFO2` / `if_msghdr2`) TX/RX counters (`dr_if_traffic_bytes`), replacing synthetic tunnel-kill probes.
+- Proto+port-scoped `ownerPID` peer pinning for `IP_BOUND_IF` TUN VPNs such as Happ (`dr_scan_pid_peers` + `DiscoverRemotePeerEndpointsForPID`, TCP `TSI_S_ESTABLISHED` and connected UDP bound to `PhysicalIP`, excluding ports `0/53/853/80`, `100.64.0.0/10`, `198.18.0.0/15`, `10.10.34.0/24`, and `DefaultDoHPinnedIPs()`, capped at `4`, retained across `Armed -> FailClosed` and cleared on `Disable()` or physical IF/GW change).
 - XNU-native TUN outer peer `/32` pinning (`DiscoverTUNOuterPeerIPs`) and `CustomDoHBootstrapIP` synchronization into `<doh_pinned_ips>`.
 
 ### Changed
@@ -30,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rejected `utun` interfaces lacking `IFF_UP` (`net.FlagUp`) in `ifaceSnapHasRoutableTunnel` and skipped repeated `orderedStandbyTeardownLocked` calls/logs when already in clean `Standby` (`!AnchorInstalled() && !HasCaptureInstalled()`), eliminating transition flap spam during Happ reconnects.
 - Fixed `Disable()` PF teardown lockout under CPU load by removing 4 redundant `-T flush` calls before `pfctl -a co.directroute/policy -F all`, splitting explicit `Disable` budgets onto independent `context.WithoutCancel(ctx)` deadlines (`FlushAll` `4s`, `CleanupWithError` `12s`, `ReleaseToken` `6s`), keeping `ReleaseToken` idempotent against `pfctl -s References`, propagating errors via `DisableWithError` with `pfDirty` tracking (no false-green `Standby`), and syncing `<doh_pinned_ips>` while `Armed` (`5s` timeout).
 - `extractTUNOuterPeerIPsFromRIB` now accepts explicit `/32` `UGSc` host-gateway routes (`RTF_GATEWAY|RTF_STATIC|RTF_CLONING`, even without `RTF_HOST`), rejects `RTF_WASCLONED`, `RTF_IFSCOPE`, `RTF_LOCAL`, `RTF_LLINFO`, `RTF_REJECT`, `RTF_BLACKHOLE`, `RTF_MULTICAST`, and non-`/32` masks, and excludes `DefaultDoHPinnedIPs()` and `CustomDoHBootstrapIP` from `<vpn_bypass_pinned>`.
 - Fixed cold-start PF table ordering so `ApplyPolicy` creates persistent tables before `SyncBypassTables` runs, eliminating `Table does not exist` errors on initial arm.
