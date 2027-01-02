@@ -1,11 +1,14 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"strings"
 	"sync/atomic"
@@ -417,23 +420,23 @@ func TestPhysicalDoHResolverCircuitBreakerCacheAndSinkhole(t *testing.T) {
 		t.Fatalf("expected 192.168.1.1, got %v err=%v", ipsLAN, err)
 	}
 
-	// 5. Foreign domain MUST strictly use encrypted DoH/DoT ONLY (NO UDP/53 fallback!)
+	// 5. Foreign domain with explicit encrypted mode MUST strictly use encrypted DoH/DoT ONLY (NO UDP/53 fallback!)
 	udpBefore = dialer.udpCalls.Load()
 	tcpBefore := dialer.tcpCalls.Load()
 	qForeign := makeQuery(t, "example.com", dnsmessage.TypeA)
-	if _, err := res.ResolveDirect(context.Background(), qForeign); err == nil {
-		t.Fatal("expected foreign domain to fail when DoH/DoT unreachable")
+	if _, err := res.ResolveDirectWithMode(context.Background(), qForeign, policy.DNSModeEncrypted); err == nil {
+		t.Fatal("expected foreign domain (encrypted mode) to fail when DoH/DoT unreachable")
 	}
 	if dialer.tcpCalls.Load() <= tcpBefore {
 		t.Fatal("expected foreign domain to attempt encrypted DoH/DoT")
 	}
 	if dialer.udpCalls.Load() != udpBefore {
-		t.Fatalf("expected ZERO plaintext UDP/53 fallback for foreign domain, got +%d", dialer.udpCalls.Load()-udpBefore)
+		t.Fatalf("expected ZERO plaintext UDP/53 fallback for encrypted-mode domain, got +%d", dialer.udpCalls.Load()-udpBefore)
 	}
 
 	// 6. Adaptive circuit breaker trips after 4 consecutive failures with escalating cooldown 10->20->45->60s
 	for i := 0; i < breakerFailThreshold-1; i++ {
-		_, _ = res.ResolveDirect(context.Background(), qForeign)
+		_, _ = res.ResolveDirectWithMode(context.Background(), qForeign, policy.DNSModeEncrypted)
 	}
 	if !res.IsEncryptedDegraded() {
 		t.Fatal("expected IsEncryptedDegraded() == true after 4 consecutive failures")
@@ -441,7 +444,7 @@ func TestPhysicalDoHResolverCircuitBreakerCacheAndSinkhole(t *testing.T) {
 
 	// While open (within 10s), zero new TCP calls
 	tcpBefore = dialer.tcpCalls.Load()
-	if _, err := res.ResolveDirect(context.Background(), qForeign); !errors.Is(err, ErrEncryptedDNSUnavailable) {
+	if _, err := res.ResolveDirectWithMode(context.Background(), qForeign, policy.DNSModeEncrypted); !errors.Is(err, ErrEncryptedDNSUnavailable) {
 		t.Fatalf("expected ErrEncryptedDNSUnavailable while breaker open, got %v", err)
 	}
 	if dialer.tcpCalls.Load() != tcpBefore {
@@ -451,7 +454,7 @@ func TestPhysicalDoHResolverCircuitBreakerCacheAndSinkhole(t *testing.T) {
 	// Half-open probe after 10s -> fails -> escalates cooldown to 20s
 	now = now.Add(11 * time.Second)
 	tcpBefore = dialer.tcpCalls.Load()
-	_, _ = res.ResolveDirect(context.Background(), qForeign)
+	_, _ = res.ResolveDirectWithMode(context.Background(), qForeign, policy.DNSModeEncrypted)
 	if dialer.tcpCalls.Load() <= tcpBefore {
 		t.Fatal("expected half-open probe after 10s cooldown")
 	}
@@ -461,7 +464,7 @@ func TestPhysicalDoHResolverCircuitBreakerCacheAndSinkhole(t *testing.T) {
 	// Still open at +15s (escalated 20s cooldown)
 	now = now.Add(15 * time.Second)
 	tcpBefore = dialer.tcpCalls.Load()
-	if _, err := res.ResolveDirect(context.Background(), qForeign); !errors.Is(err, ErrEncryptedDNSUnavailable) {
+	if _, err := res.ResolveDirectWithMode(context.Background(), qForeign, policy.DNSModeEncrypted); !errors.Is(err, ErrEncryptedDNSUnavailable) {
 		t.Fatalf("expected breaker still open at +15s of 20s escalated cooldown, got %v", err)
 	}
 	if dialer.tcpCalls.Load() != tcpBefore {
@@ -1433,5 +1436,338 @@ func TestACacheBoundedAt2048AndActionBlockWarn(t *testing.T) {
 	entries := logs.Tail(10)
 	if len(entries) != 1 || entries[0].Level != "WARN" || !strings.Contains(entries[0].Message, "blocked DNS query") {
 		t.Fatalf("expected exactly 1 rate-limited WARN log for 5 blocked queries, got %+v", entries)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func injectDoHRoundTripper(res *PhysicalDoHResolver, rt http.RoundTripper) {
+	res.mu.Lock()
+	defer res.mu.Unlock()
+	if res.dohClients == nil {
+		res.dohClients = make(map[dohEndpoint]*dohPooledClient)
+	}
+	for _, ep := range res.dohEndpoints {
+		res.dohClients[ep] = &dohPooledClient{
+			transport: &http.Transport{},
+			client:    &http.Client{Transport: rt, Timeout: 2 * time.Second},
+		}
+	}
+}
+
+func makeMultiAResp(t *testing.T, rawQ []byte, ips []netip.Addr, ttl uint32) []byte {
+	t.Helper()
+	var p dnsmessage.Parser
+	hdr, err := p.Start(rawQ)
+	if err != nil {
+		t.Fatalf("Parser.Start: %v", err)
+	}
+	qs, err := p.AllQuestions()
+	if err != nil || len(qs) == 0 {
+		t.Fatalf("AllQuestions: %v", err)
+	}
+	out, err := buildAResponseMulti(hdr, qs[0], ips, ttl)
+	if err != nil {
+		t.Fatalf("buildAResponseMulti: %v", err)
+	}
+	return out
+}
+
+func TestDirectEncryptedModeNeverFallsBackToUDP(t *testing.T) {
+	eng, err := policy.NewEngine([]policy.Rule{
+		{ID: "e1", Target: "foreign.example", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeEncrypted},
+		{ID: "e2", Target: "secure.ir", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeEncrypted},
+		{ID: "e3", Target: "varzesh3.com", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeEncrypted},
+		{ID: "v1", Target: "vpn-only.example", Action: policy.ActionVPN, Kind: policy.KindDomain, Enabled: true},
+		{ID: "b1", Target: "blocked.example", Action: policy.ActionBlock, Kind: policy.KindDomain, Enabled: true},
+	}, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	dialer := &mockDialer{tcpErr: errors.New("iran outage tcp blackhole")}
+	dialer.udpIP.Store(netip.MustParseAddr("185.10.10.10"))
+
+	res := NewPhysicalDoHResolver(dialer, []netip.Addr{netip.MustParseAddr("192.168.1.1")})
+	res.SetPolicy(eng)
+	now := time.Unix(5000, 0)
+	res.nowFn = func() time.Time { return now }
+
+	cases := []struct {
+		host string
+		mode string
+	}{
+		{"foreign.example", policy.DNSModeEncrypted},
+		{"foreign.example", policy.DNSModeAuto},
+		{"foreign.example", ""},
+		{"secure.ir", policy.DNSModeEncrypted},
+		{"secure.ir", policy.DNSModeAuto},
+		{"secure.ir", ""},
+		{"varzesh3.com", policy.DNSModeEncrypted},
+		{"varzesh3.com", policy.DNSModeAuto},
+		{"varzesh3.com", ""},
+		{"vpn-only.example", policy.DNSModeAuto},
+		{"blocked.example", policy.DNSModeAuto},
+	}
+
+	for _, tc := range cases {
+		udpBefore := dialer.udpCalls.Load()
+		q := makeQuery(t, tc.host, dnsmessage.TypeA)
+		if _, err := res.ResolveDirectWithMode(context.Background(), q, tc.mode); err == nil {
+			t.Fatalf("expected error for %s (mode=%q) during DoH/DoT outage", tc.host, tc.mode)
+		}
+		if got := dialer.udpCalls.Load() - udpBefore; got != 0 {
+			t.Fatalf("expected 0 UDP fallback calls for %s (mode=%q), got %d", tc.host, tc.mode, got)
+		}
+	}
+
+	if !res.IsEncryptedDegraded() {
+		t.Fatal("expected breakers open after consecutive encrypted failures")
+	}
+	// While breakers are open, encrypted mode must return ErrEncryptedDNSUnavailable with 0 UDP calls.
+	for _, host := range []string{"foreign.example", "secure.ir", "varzesh3.com"} {
+		udpBefore := dialer.udpCalls.Load()
+		_, err := res.ResolveDirectWithMode(context.Background(), makeQuery(t, host, dnsmessage.TypeA), policy.DNSModeEncrypted)
+		if !errors.Is(err, ErrEncryptedDNSUnavailable) {
+			t.Fatalf("expected ErrEncryptedDNSUnavailable for %s, got %v", host, err)
+		}
+		if dialer.udpCalls.Load() != udpBefore {
+			t.Fatalf("expected 0 UDP fallback calls for %s while breakers open", host)
+		}
+	}
+}
+
+func TestDirectAutoModeFallsBackToPhysicalDHCPOnOutage(t *testing.T) {
+	// 1. Direct IsSinkholedOrBogonIP matrix (including v4-mapped IPv6, TEST-NET, multicast, reserved).
+	mustReject := []string{
+		"10.10.34.35",
+		"::ffff:10.10.34.35",
+		"::ffff:127.0.0.1",
+		"0.0.0.0",
+		"::",
+		"::1",
+		"127.0.0.1",
+		"198.18.0.5",
+		"198.19.0.19",
+		"100.64.0.1",
+		"192.0.2.1",
+		"198.51.100.1",
+		"203.0.113.1",
+		"224.0.0.1",
+		"240.0.0.1",
+		"fe80::1",
+		"fc00::1",
+		"ff02::1",
+	}
+	for _, s := range mustReject {
+		if !IsSinkholedOrBogonIP(netip.MustParseAddr(s)) {
+			t.Fatalf("expected IsSinkholedOrBogonIP(%s) == true", s)
+		}
+	}
+
+	eng, err := policy.NewEngine([]policy.Rule{
+		{ID: "d1", Target: "github.com", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeAuto},
+		{ID: "d2", Target: "vohuman.co", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeAuto},
+		{ID: "d3", Target: "enc.example", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeAuto},
+	}, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	logs := logbuf.New(50)
+	var udpRespFn atomic.Value
+	udpDialer := &callbackDialer{
+		udpFn: func(_ context.Context, _ netip.AddrPort) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			fn, _ := udpRespFn.Load().(func([]byte) []byte)
+			go func() {
+				defer c2.Close()
+				buf := make([]byte, 2048)
+				n, err := c2.Read(buf)
+				if err != nil {
+					return
+				}
+				if fn != nil {
+					if out := fn(buf[:n]); len(out) > 0 {
+						_, _ = c2.Write(out)
+					}
+				}
+			}()
+			return c1, nil
+		},
+	}
+
+	res := NewPhysicalDoHResolver(udpDialer, []netip.Addr{netip.MustParseAddr("192.168.1.1")})
+	res.SetPolicy(eng)
+	res.SetLogger(logs)
+	now := time.Unix(10_000, 0)
+	res.nowFn = func() time.Time { return now }
+
+	// Trip breakers into OPEN state (DoH/DoT blackhole).
+	res.mu.Lock()
+	for i := 0; i < breakerFailThreshold; i++ {
+		res.dohBreaker.recordFailure(now, res.getCooldownSteps())
+		res.dotBreaker.recordFailure(now, res.getCooldownSteps())
+	}
+	res.mu.Unlock()
+	if !res.IsEncryptedDegraded() {
+		t.Fatal("expected IsEncryptedDegraded() == true")
+	}
+
+	// 2. Fallback succeeds with valid public IP and clamps TTL (300s -> 60s).
+	goodIP := netip.MustParseAddr("140.82.121.4")
+	udpRespFn.Store(func(q []byte) []byte {
+		return makeAResp(t, q, goodIP, 300)
+	})
+	resp, err := res.ResolveDirectWithMode(context.Background(), makeQuery(t, "github.com", dnsmessage.TypeA), policy.DNSModeAuto)
+	if err != nil {
+		t.Fatalf("expected auto-mode fallback success for github.com, got %v", err)
+	}
+	ips, ttl, err := ExtractValidARecords(resp, "github.com")
+	if err != nil || len(ips) != 1 || ips[0] != goodIP || ttl != 60 {
+		t.Fatalf("expected [%v] with TTL clamped to 60s, got ips=%v ttl=%d err=%v", goodIP, ips, ttl, err)
+	}
+	res.mu.RLock()
+	ent, ok := res.aCache["github.com"]
+	res.mu.RUnlock()
+	if !ok || !ent.fallback || ent.expiresAt.Sub(now) > maxFallbackACacheTTL || ent.expiresAt.Sub(now) < minFallbackACacheTTL {
+		t.Fatalf("unexpected fallback cache entry: ok=%v ent=%+v", ok, ent)
+	}
+
+	// Trigger a second fallback to verify [WARN] log is rate-limited to once per 60s.
+	_, _ = res.ResolveDirectWithMode(context.Background(), makeQuery(t, "vohuman.co", dnsmessage.TypeA), "")
+	warns := logs.Tail(10)
+	if len(warns) != 1 || warns[0].Level != "WARN" {
+		t.Fatalf("expected exactly 1 rate-limited WARN log, got %+v", warns)
+	}
+
+	// 3. Reject every poisoned/bogon A/AAAA answer including v4-mapped IPv6 and mixed answer tainting.
+	poisonCases := []struct {
+		name  string
+		qtype dnsmessage.Type
+		fn    func([]byte) []byte
+	}{
+		{"10.10.34.35", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("10.10.34.35"), 60) }},
+		{"::ffff:10.10.34.35", dnsmessage.TypeAAAA, func(q []byte) []byte { return makeAAAAResp(t, q, netip.MustParseAddr("::ffff:10.10.34.35"), 60) }},
+		{"0.0.0.0", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("0.0.0.0"), 60) }},
+		{"::", dnsmessage.TypeAAAA, func(q []byte) []byte { return makeAAAAResp(t, q, netip.MustParseAddr("::"), 60) }},
+		{"127.0.0.1", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("127.0.0.1"), 60) }},
+		{"198.18.0.5", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("198.18.0.5"), 60) }},
+		{"198.19.0.19", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("198.19.0.19"), 60) }},
+		{"100.64.0.1", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("100.64.0.1"), 60) }},
+		{"mixed", dnsmessage.TypeA, func(q []byte) []byte {
+			return makeMultiAResp(t, q, []netip.Addr{
+				netip.MustParseAddr("10.10.34.35"),
+				netip.MustParseAddr("185.10.10.10"),
+			}, 60)
+		}},
+	}
+	for i, pc := range poisonCases {
+		udpRespFn.Store(pc.fn)
+		dom := fmt.Sprintf("poison-%d.example", i)
+		_, err := res.ResolveDirectWithMode(context.Background(), makeQuery(t, dom, pc.qtype), policy.DNSModeAuto)
+		if !errors.Is(err, ErrDNSSinkholed) {
+			t.Fatalf("poison case %s: expected ErrDNSSinkholed, got %v", pc.name, err)
+		}
+	}
+
+	// 4. TXID mismatch on UDP reply is rejected.
+	udpRespFn.Store(func(q []byte) []byte {
+		r := makeAResp(t, q, goodIP, 60)
+		r[0] ^= 0x55
+		return r
+	})
+	if _, err := res.queryUDP(context.Background(), netip.MustParseAddrPort("192.168.1.1:53"), makeQuery(t, "txid.example", dnsmessage.TypeA)); err == nil {
+		t.Fatal("expected queryUDP to reject TXID mismatch")
+	}
+
+	// 5. Fallback must NOT overwrite an unexpired encrypted cache entry.
+	encIP := netip.MustParseAddr("93.184.216.34")
+	res.cacheRealAWithProvenance("enc.example", []netip.Addr{encIP}, 120, false, false)
+	res.cacheRealAWithProvenance("enc.example", []netip.Addr{netip.MustParseAddr("185.10.10.10")}, 30, false, true)
+	res.mu.RLock()
+	encEnt := res.aCache["enc.example"]
+	res.mu.RUnlock()
+	if encEnt.fallback || len(encEnt.ips) != 1 || encEnt.ips[0] != encIP {
+		t.Fatalf("fallback entry overwrote unexpired encrypted cache entry: %+v", encEnt)
+	}
+
+	// 6. Breaker recovery immediately flushes all fallback == true cache entries while keeping encrypted ones.
+	recoveredIP := netip.MustParseAddr("1.2.3.4")
+	injectDoHRoundTripper(res, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(req.Body)
+		out := makeAResp(t, body, recoveredIP, 120)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(out)),
+		}, nil
+	}))
+	// Advance past cooldown so half-open encrypted probe succeeds.
+	now = now.Add(61 * time.Second)
+	if _, err := res.ResolveDirectWithMode(context.Background(), makeQuery(t, "recover.example", dnsmessage.TypeA), policy.DNSModeAuto); err != nil {
+		t.Fatalf("expected half-open DoH recovery to succeed, got %v", err)
+	}
+	res.mu.RLock()
+	_, githubStillCached := res.aCache["github.com"]
+	_, vohumanStillCached := res.aCache["vohuman.co"]
+	_, encStillCached := res.aCache["enc.example"]
+	res.mu.RUnlock()
+	if githubStillCached || vohumanStillCached {
+		t.Fatalf("expected fallback cache entries flushed on recovery: github=%v vohuman=%v", githubStillCached, vohumanStillCached)
+	}
+	if !encStillCached {
+		t.Fatal("expected unexpired encrypted cache entry preserved on recovery")
+	}
+}
+
+func TestDirectAutoModeAuthenticNXDOMAINNoFallback(t *testing.T) {
+	dialer := &mockDialer{tcpErr: errors.New("unused because injected DoH client")}
+	dialer.udpIP.Store(netip.MustParseAddr("140.82.121.4"))
+
+	res := NewPhysicalDoHResolver(dialer, []netip.Addr{netip.MustParseAddr("192.168.1.1")})
+	injectDoHRoundTripper(res, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(req.Body)
+		var p dnsmessage.Parser
+		hdr, _ := p.Start(body)
+		qs, _ := p.AllQuestions()
+		rcode := dnsmessage.RCodeNameError
+		if strings.Contains(qs[0].Name.String(), "nodata") {
+			rcode = dnsmessage.RCodeSuccess
+		}
+		out, _ := buildEmptyResponse(hdr, qs[0], rcode)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(out)),
+		}, nil
+	}))
+
+	respNX, err := res.ResolveDirectWithMode(context.Background(), makeQuery(t, "nonexistent.example", dnsmessage.TypeA), policy.DNSModeAuto)
+	if err != nil {
+		t.Fatalf("expected authentic NXDOMAIN to succeed with err=nil, got %v", err)
+	}
+	var p dnsmessage.Parser
+	hdr, err := p.Start(respNX)
+	if err != nil || hdr.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("expected NXDOMAIN rcode, got %v err=%v", hdr.RCode, err)
+	}
+	if dialer.udpCalls.Load() != 0 {
+		t.Fatalf("expected 0 UDP fallback calls for authentic NXDOMAIN, got %d", dialer.udpCalls.Load())
+	}
+
+	respND, err := res.ResolveDirectWithMode(context.Background(), makeQuery(t, "nodata.example", dnsmessage.TypeA), policy.DNSModeAuto)
+	if err != nil {
+		t.Fatalf("expected authentic NOERROR/NODATA to succeed with err=nil, got %v", err)
+	}
+	hdrND, err := p.Start(respND)
+	if err != nil || hdrND.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("expected NOERROR rcode, got %v err=%v", hdrND.RCode, err)
+	}
+	if dialer.udpCalls.Load() != 0 {
+		t.Fatalf("expected 0 UDP fallback calls for authentic NOERROR/NODATA, got %d", dialer.udpCalls.Load())
 	}
 }
