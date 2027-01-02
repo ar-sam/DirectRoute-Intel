@@ -1,10 +1,16 @@
-# DirectRoute نسخه 1.5.1 برای مک اینتل (macOS 12+)
+# DirectRoute نسخه 1.5.2 برای مک اینتل (macOS 12+)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 [English](README.md) · [گزارش بررسی فنی](AUDIT-fa.md) · [صفحه انتشار](https://github.com/ar-sam/DirectRoute-Intel/releases/latest) · [مجوز](LICENSE)
 
 DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling) برای مک اینتل (`x86_64`، macOS 12.0 به بالا) است تا وب‌سایت‌ها، سرویس‌ها و اپلیکیشن‌های انتخابی شما (مانند بانک‌ها، درگاه‌های پرداخت، سامانه‌های دولتی و سایت‌های داخلی) بدون نیاز به قطع VPN، به‌صورت مستقیم از اینترنت اصلی عبور کنند و سایر ترافیک TCP، UDP، DNS، QUIC و WebRTC به‌صورت امن داخل VPN فعال باقی بماند.
+
+## تغییرات نسخه 1.5.2 (بستن نشت DNS در `ReconnectPause`، اعتبارسنجی Question در UDP و رفع لاگ خالی)
+
+- **بستن نشت DNS خام برای دامنه‌های لیست‌نشده در `ReconnectPause` (`dns/dns.go`):** `handleReconnectPausePassThrough` اکنون برای دامنه‌های لیست‌نشده، `s.policy == nil` و `ActionVPN`/`ActionBlock` حالت `policy.DNSModeEncrypted` را اجباری می‌کند (بازگشت `SERVFAIL` در نبود DoH/DoT). همچنین `allowPhysicalDHCPFallback` هنگام وجود policy فقط برای `policy.ActionDirect` صریح مجاز است (default-deny).
+- **سخت‌سازی `queryUDP` و افزودن bogonهای جدید (`dns/dns.go`):** بررسی مطابقت بخش Question پاسخ (QNAME بدون نقطه پایانی و حساسیت به حروف، QTYPE و QCLASS) در کنار TXID و IP مبدأ؛ fail-closed شدن `matchesExpectedAddr` روی آدرس‌های `nil`/نامعتبر/غیر-`*net.UDPAddr`/typed-nil؛ افزودن `192.0.0.0/24`، `100::/64` و `2001:db8::/32` و حذف پیشوند تکراری `[WARN]`.
+- **مدیریت تمیز Fake-IP بدون دامنه (`router/stack.go`):** بازگرداندن خطای روشن `unmapped fake-ip (no domain/SNI)` به‌جای ثبت لاگ خالی `vpn dns resolve failed for :` هنگام re-arm شدن `utun`.
 
 ## تغییرات نسخه 1.5.1 (مقاومت DNS مستقیم در قطعی اینترنت ایران و جداسازی `198.19/16` از Happ)
 
@@ -86,19 +92,19 @@ DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling)
 
 ## نصب و ارتقا (macOS 15 تا 26)
 
-مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بسته `DirectRoute-1.5.1.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x`/`v1.4.x`/`v1.5.0` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن unload می‌کند تا هیچ مسیر یا پردازش یتیمی باقی نماند.
+مجوز مدیر فقط **یک‌بار هنگام نصب** از طریق بسته `DirectRoute-1.5.2.pkg` دریافت می‌شود. در ارتقا از `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x`/`v1.4.x`/`v1.5.x` اسکریپت `preinstall` ابتدا دیمن فعال را به‌صورت ایمن unload می‌کند تا هیچ مسیر یا پردازش یتیمی باقی نماند.
 
-1. مقدار `SHA-256` بسته `DirectRoute-1.5.1.pkg` را بررسی کنید:
+1. مقدار `SHA-256` بسته `DirectRoute-1.5.2.pkg` را بررسی کنید:
 
    ```text
-   8920717e27113c27ab2655f8f5bcb5646a2d6520d19c22093d78425cd1ec298a
+   2926d85cfdf33b43c49bc6b5f0fa4edaa99294fc1eb4a9cb7c37f7c388943aa7
    ```
 
 2. به دلیل امضای محلی (`codesign --sign - --options runtime`)، برای نصب بدون خطای Gatekeeper در **macOS 15 تا 26**:
 
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.5.1.pkg
-   sudo installer -pkg DirectRoute-1.5.1.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.5.2.pkg
+   sudo installer -pkg DirectRoute-1.5.2.pkg -target /
    open /Applications/DirectRoute.app
    ```
 
@@ -113,7 +119,7 @@ sudo ./tests/verify_live_leaks.sh --modes "happ-tun happ-proxy openvpn amnezia"
 ```
 
 > [!IMPORTANT]
-> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint `6/6`، `agy_inspector.py --fast`، `jscpd` با `3.64%` روی `dns.go`/`stack.go`، `rumdl`، `agy-pub-audit --mode=release` با `0` خطا، `go test -p 2 -parallel 2 -race -count=1` روی هر 10 پکیج Go شامل آزمون‌های `v1.5.1` و تمام آزمون‌های رگرسیون `v1.5.0`، و تأیید `CDHash` بسته `DirectRoute-1.5.1.pkg` با مقدار `417dd02c5557802483fc738c83bc890777bd2a58`، امضا، `otool -L`، `plutil` و `newsyslog.d`) در `tests/test_pkg_verify.py` موفق بوده‌اند. نصب ارتقایی زنده (`sudo installer`)، هم‌زیستی با Happ (`149.102.229.178`) و بهداشت PF روی ماشین هدف تأیید شدند؛ آزمون کامل `tcpdump` چند-VPN در `tests/verify_live_leaks.sh` نیازمند اجرای تعاملی با `sudo` کنار هر VPN فعال است.
+> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint `6/6`، `agy_inspector.py --fast` در `155.5ms`، `jscpd` با `3.62%` روی `dns.go`/`stack.go`، `rumdl`، `agy-pub-audit --mode=release` با `0` خطا، `go test -p 2 -parallel 2 -race -count=1` روی هر 10 پکیج Go شامل آزمون‌های `v1.5.2`، هر 3 مجموعه آزمون Swift با `-O -warnings-as-errors` و تأیید `CDHash` بسته `DirectRoute-1.5.2.pkg` با مقدار `d575d36e8775e4f96c2f9b5856ce3db8bff8d1a3`، امضا، `otool -L`، `plutil` و `newsyslog.d`) در `tests/test_pkg_verify.py` موفق بوده‌اند. نصب ارتقایی زنده (`sudo installer`)، هم‌زیستی با Happ (`149.102.229.178`)، ماتریس زنده 17/18 سایت (اجرای `v1.5.1` پیشین) و بهداشت PF روی ماشین هدف تأیید شدند؛ آزمون کامل `tcpdump` چند-VPN در `tests/verify_live_leaks.sh` نیازمند اجرای تعاملی با `sudo` کنار هر VPN فعال است.
 
 ## مجوز (License)
 

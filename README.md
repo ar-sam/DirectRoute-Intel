@@ -1,10 +1,16 @@
-# DirectRoute 1.5.1 for Intel macOS 12+
+# DirectRoute 1.5.2 for Intel macOS 12+
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 [فارسی](README-fa.md) · [Technical Audit (FA)](AUDIT-fa.md) · [Releases](https://github.com/ar-sam/DirectRoute-Intel/releases/latest) · [License](LICENSE)
 
 DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling utility built so selected websites, services, and applications (such as Iranian banking portals, government services, and local platforms) bypass your VPN directly over your physical connection, while all other TCP, UDP, DNS, QUIC, and WebRTC traffic remains protected inside your active VPN.
+
+## What's New in v1.5.2 (Hardened `ReconnectPause`, Question-Section UDP Checks & Empty-Host Fix)
+
+- **Closed `ReconnectPause` Plaintext DNS Leak for Unlisted Domains (`dns/dns.go`):** `handleReconnectPausePassThrough` now forces `policy.DNSModeEncrypted` for unlisted domains, `s.policy == nil`, and explicit `ActionVPN`/`ActionBlock` rules (failing closed with `SERVFAIL` when DoH/DoT is unavailable during regional outages). `allowPhysicalDHCPFallback` now requires explicit `policy.ActionDirect` whenever a policy snapshot is attached (default-deny).
+- **Strict `queryUDP` Validation & Bogon Additions (`dns/dns.go`):** `queryUDP` verifies the echoed Question section (case-insensitive normalized QNAME, QTYPE, QCLASS) in addition to TXID and source IP; `matchesExpectedAddr` now fails closed on `nil`, invalid, non-`*net.UDPAddr`, and typed-nil addresses. Added `192.0.0.0/24`, `100::/64`, and `2001:db8::/32` to the bogon filter and removed the duplicate `[WARN]` prefix in `warnFallbackUsed`.
+- **Clean Unmapped Fake-IP Handling (`router/stack.go`):** Returns `unmapped fake-ip (no domain/SNI)` without calling `resolveVPNAs` or emitting empty-host `vpn dns resolve failed for :` warnings during `utun` re-arming.
 
 ## What's New in v1.5.1 (Iran Outage Direct DNS Resilience & Happ `198.19/16` Disjointness)
 
@@ -109,19 +115,19 @@ DirectRoute is a native Intel macOS (`x86_64`, macOS 12.0+) split-tunneling util
 
 ## Installation & macOS 15–26 Gatekeeper Note
 
-DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.5.1.pkg`. Upgrading from `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x`/`v1.4.x`/`v1.5.0` gracefully unloads the running daemon in `preinstall` before replacing binaries.
+DirectRoute requires administrator privileges **once during installation** via `DirectRoute-1.5.2.pkg`. Upgrading from `v1.0.x`/`v1.1.0`/`v1.2.x`/`v1.3.x`/`v1.4.x`/`v1.5.x` gracefully unloads the running daemon in `preinstall` before replacing binaries.
 
-1. Verify the SHA-256 checksum of `DirectRoute-1.5.1.pkg`:
+1. Verify the SHA-256 checksum of `DirectRoute-1.5.2.pkg`:
 
    ```text
-   8920717e27113c27ab2655f8f5bcb5646a2d6520d19c22093d78425cd1ec298a
+   2926d85cfdf33b43c49bc6b5f0fa4edaa99294fc1eb4a9cb7c37f7c388943aa7
    ```
 
 2. Because binaries are ad-hoc signed (`codesign --sign - --options runtime`) and the `.pkg` is not Apple-notarized, Gatekeeper on **macOS 15–26** may block double-clicking a downloaded `.pkg`. Install from Terminal after clearing quarantine (or use **System Settings → Privacy & Security → Open Anyway**):
 
    ```sh
-   xattr -d com.apple.quarantine DirectRoute-1.5.1.pkg
-   sudo installer -pkg DirectRoute-1.5.1.pkg -target /
+   xattr -d com.apple.quarantine DirectRoute-1.5.2.pkg
+   sudo installer -pkg DirectRoute-1.5.2.pkg -target /
    open /Applications/DirectRoute.app
    ```
 
@@ -148,7 +154,7 @@ DirectRoute requires administrator privileges **once during installation** via `
   ```
 
 > [!IMPORTANT]
-> **Verification boundary:** Automated shell lint (`6/6`), `agy_inspector.py --fast`, `jscpd` (`3.64%` across `dns.go`/`stack.go`), `rumdl`, `agy-pub-audit --mode=release` (`0` errors), Go `-p 2 -parallel 2 -race -count=1` tests across all 10 testable packages (including `v1.5.1` `TestDirectEncryptedModeNeverFallsBackToUDP`, `TestDirectAutoModeFallsBackToPhysicalDHCPOnOutage`, `TestDirectAutoModeAuthenticNXDOMAINNoFallback`, `TestIsCandidateFakePoolVPNRangeExcludesDirectRoutePool`, plus all `v1.5.0` PF/Happ/Disable regression tests), and `DirectRoute-1.5.1.pkg` `CDHash` (`417dd02c5557802483fc738c83bc890777bd2a58`)/signature/`otool -L`/`plutil`/`newsyslog.d` checks pass in `tests/test_pkg_verify.py`. Live upgrade installation (`sudo installer`), Happ coexistence (`149.102.229.178`), and PF hygiene were verified on the target Intel macOS host; full multi-VPN `tcpdump` capture tests in `tests/verify_live_leaks.sh` require interactive root execution alongside each active VPN client.
+> **Verification boundary:** Automated shell lint (`6/6`), `agy_inspector.py --fast` (`155.5ms`), `jscpd` (`3.62%` across `dns.go`/`stack.go`), `rumdl`, `agy-pub-audit --mode=release` (`0` errors), Go `-p 2 -parallel 2 -race -count=1` tests across all 10 testable packages (including `v1.5.2` `TestReconnectPausePassThroughNeverLeaksUnlistedToUDP`, `TestAllowPhysicalDHCPFallbackRequiresExplicitDirectWhenPolicySet`, `TestQueryUDPRejectsQuestionMismatchAndNonUDPAddr`, and `TestUnmappedFakeIPReturnsClearErrorWithoutEmptyHostLog`), all 3 Swift suites (`SwiftModelsTests`, `VPNConfigDiscoveryTests`, `DiscoveryV6Tests` with `-O -warnings-as-errors`), and `DirectRoute-1.5.2.pkg` `CDHash` (`d575d36e8775e4f96c2f9b5856ce3db8bff8d1a3`)/signature/`otool -L`/`plutil`/`newsyslog.d` checks pass in `tests/test_pkg_verify.py`. Live upgrade installation (`sudo installer`), Happ coexistence (`149.102.229.178`), live 17/18 site matrix (prior `v1.5.1` run), and PF hygiene were verified on the target Intel macOS host; full multi-VPN `tcpdump` capture tests in `tests/verify_live_leaks.sh` require interactive root execution alongside each active VPN client.
 
 ## License
 

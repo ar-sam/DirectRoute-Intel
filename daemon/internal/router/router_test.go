@@ -1963,3 +1963,51 @@ func TestIsCandidateFakePoolVPNRangeExcludesDirectRoutePool(t *testing.T) {
 		t.Fatalf("expected Happ Fake-IP %s to remain true after pool rotation", happIP)
 	}
 }
+
+func TestUnmappedFakeIPReturnsClearErrorWithoutEmptyHostLog(t *testing.T) {
+	pol, err := policy.NewEngine(nil, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	pool, err := dns.NewFakeIPPool(netip.MustParsePrefix("198.19.0.0/16"), 16)
+	if err != nil {
+		t.Fatalf("NewFakeIPPool: %v", err)
+	}
+	srv := dns.NewServer(pol, pool, nil, nil)
+	logs := logbuf.New(32)
+	r, err := NewRouter(nil, pol, pool, srv, nil, nil, logs)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer r.Close()
+
+	var dpErrCalls atomic.Int32
+	target := RouteTarget{
+		VPNIfIndex: 42,
+		OnVPNDataplaneError: func(error) {
+			dpErrCalls.Add(1)
+		},
+	}
+	_, err = r.dialUpstreamTCPWithMode(
+		context.Background(),
+		target,
+		policy.ActionVPN,
+		true, // isFakeIP
+		"   ",
+		netip.MustParseAddr("198.19.0.10"),
+		443,
+		"",
+		false,
+	)
+	if err == nil || !strings.Contains(err.Error(), "unmapped fake-ip (no domain/SNI)") {
+		t.Fatalf("expected unmapped fake-ip error, got %v", err)
+	}
+	if dpErrCalls.Load() != 0 {
+		t.Fatalf("expected 0 OnVPNDataplaneError callbacks for unmapped fake-ip, got %d", dpErrCalls.Load())
+	}
+	for _, entry := range logs.Tail(32) {
+		if strings.Contains(entry.Message, "vpn dns resolve failed for ") {
+			t.Fatalf("unexpected empty-host vpn dns resolve failed log: %q", entry.Message)
+		}
+	}
+}

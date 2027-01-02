@@ -2274,6 +2274,9 @@ func (r *Router) dialUpstreamTCPWithMode(flowCtx context.Context, t RouteTarget,
 	}
 	if t.VPNIfIndex > 0 {
 		if isFakeIP {
+			if strings.TrimSpace(effectiveHost) == "" {
+				return nil, errors.New("unmapped fake-ip (no domain/SNI)")
+			}
 			ips, rerr := r.resolveVPNAs(flowCtx, effectiveHost, t.VPNIfIndex, t.VPNDNSServers)
 			if rerr != nil {
 				r.logVPNDNSResolveError("vpn dns resolve failed", effectiveHost, rerr)
