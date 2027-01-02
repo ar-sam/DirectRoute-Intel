@@ -3,6 +3,7 @@ package netcontrol
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -1288,5 +1289,254 @@ func TestSetDoHPinnedIPsStateGating(t *testing.T) {
 	sm.SetDoHPinnedIPs([]netip.Addr{netip.MustParseAddr("9.9.9.9")})
 	if got := countDoHSyncs(); got != 2 {
 		t.Fatalf("FailClosed must sync doh_pinned_ips (want 2), got %d", got)
+	}
+}
+
+type capturingPolicyPFRunner struct {
+	mu       sync.Mutex
+	policies []string
+	liveRefs string
+}
+
+func (r *capturingPolicyPFRunner) QueryInfo(_ context.Context) (bool, []string, error) {
+	return true, nil, nil
+}
+func (r *capturingPolicyPFRunner) InstallBypassAnchor(context.Context, string, string) error {
+	return nil
+}
+func (r *capturingPolicyPFRunner) RemoveBypassAnchor(context.Context) error { return nil }
+func (r *capturingPolicyPFRunner) RunPFCTL(_ context.Context, stdin string, args ...string) (PFCommandResult, error) {
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "-a co.directroute/policy -f -") {
+		r.mu.Lock()
+		r.policies = append(r.policies, stdin)
+		r.mu.Unlock()
+	}
+	switch joined {
+	case "-E":
+		r.mu.Lock()
+		r.liveRefs = "Token : 919191\n"
+		r.mu.Unlock()
+		return PFCommandResult{Stdout: "Token : 919191\n"}, nil
+	case "-s References":
+		r.mu.Lock()
+		refs := r.liveRefs
+		r.mu.Unlock()
+		return PFCommandResult{Stdout: refs}, nil
+	case "-sr":
+		return PFCommandResult{Stdout: "anchor \"co.directroute/*\"\nanchor \"com.apple/*\"\n"}, nil
+	default:
+		if strings.HasPrefix(joined, "-X ") {
+			r.mu.Lock()
+			r.liveRefs = ""
+			r.mu.Unlock()
+		}
+		return PFCommandResult{}, nil
+	}
+}
+
+func (r *capturingPolicyPFRunner) lastPolicy() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.policies) == 0 {
+		return ""
+	}
+	return r.policies[len(r.policies)-1]
+}
+
+func TestPinnedEndpointsRetainOnDropClearOnPhysChangeAndDisable(t *testing.T) {
+	ctx := context.Background()
+	pfr := &capturingPolicyPFRunner{}
+	rr := &recordingRouteRunner{}
+	rm := NewRouteManager(rr)
+	rm.ifaceIndexByName = func(string) int { return 5 }
+	rm.listV4Routes = func() []routeEntry { return nil }
+	rm.listV6Routes = func() []routeEntry { return nil }
+
+	tmpDir := t.TempDir()
+	pfConf := filepath.Join(tmpDir, "pf.conf")
+	_ = os.WriteFile(pfConf, []byte("scrub-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\n"), 0o644)
+	pf := NewPFCoordinator(pfr)
+	pf.SetTokenPaths(filepath.Join(tmpDir, "pf.token"), filepath.Join(tmpDir, "pf.token.lock"))
+
+	vpnIF := "utun11"
+	happEP := darwin.PeerEndpoint{Proto: "tcp", IP: netip.MustParseAddr("94.184.10.211"), Port: 2086}
+	var snapMu sync.Mutex
+	cur := Snapshot{
+		ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindHappTun, Name: "Happ (utun11)", Interface: &vpnIF},
+		PhysicalIF:      "en0",
+		PhysicalIfIndex: 5,
+		PhysicalIP:      netip.MustParseAddr("192.168.1.10"),
+		PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+		VPNIfIndex:      15,
+		VPNIP:           netip.MustParseAddr("198.18.0.1"),
+		VPNUTUNOwnerPID: 4242,
+	}
+
+	sm := NewStateMachine(rm, pf, logbuf.New(50), func(Snapshot) error { return nil }, nil)
+	sm.SetUTUNInfo("utun8", "198.19.0.0/16")
+	sm.SetPFConfPath(pfConf)
+	sm.SetPFFailClosedEnabled(true)
+	sm.SetFakeDNSIP(netip.MustParseAddr("198.19.0.1"))
+	sm.flushDNSFn = func() {}
+	sm.SetVPNPeerIPsFn(func(Snapshot) []netip.Addr { return nil })
+	sm.SetVPNPeerEndpointsFn(func(s Snapshot) []darwin.PeerEndpoint {
+		if s.VPNUTUNOwnerPID == 4242 {
+			return []darwin.PeerEndpoint{happEP}
+		}
+		return nil
+	})
+	sm.discoverFn = func(string, bool, bool) Snapshot {
+		snapMu.Lock()
+		defer snapMu.Unlock()
+		return cur
+	}
+
+	// 1. Arm with Happ ownerPID=4242 -> endpoint discovered, NOT added to <vpn_bypass_pinned>.
+	sm.Enable(ctx)
+	if btSnap := sm.BypassTable().Snapshot(); len(btSnap.PinnedV4) != 0 || len(btSnap.PinnedV6) != 0 {
+		t.Fatalf("ownerPID socket peer must NOT be dumped into <vpn_bypass_pinned>: %+v", btSnap)
+	}
+
+	// 2. Armed -> FailClosed (PID exited / VPN dropped, same en0 + gw) -> retains Happ endpoint.
+	snapMu.Lock()
+	cur.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}
+	cur.VPNIfIndex = 0
+	cur.VPNIP = netip.Addr{}
+	cur.VPNUTUNOwnerPID = 0
+	snapMu.Unlock()
+	sm.handleTransitionEvent(ctx, false, false)
+
+	wantRule := `pass out quick on en0 proto tcp to 94.184.10.211 port 2086 keep state label "dr_vpn_bootstrap"`
+	if pol := pfr.lastPolicy(); !strings.Contains(pol, wantRule) {
+		t.Fatalf("expected retained Happ pinned endpoint rule in FailClosed policy:\n%s", pol)
+	}
+
+	// 3. PhysicalGateway change in FailClosed -> clears pinnedEndpoints and re-renders policy without it.
+	snapMu.Lock()
+	cur.PhysicalGateway = netip.MustParseAddr("192.168.1.254")
+	snapMu.Unlock()
+	sm.handleTransitionEvent(ctx, false, false)
+
+	if pol := pfr.lastPolicy(); strings.Contains(pol, "94.184.10.211") {
+		t.Fatalf("expected pinnedEndpoints cleared after PhysicalGateway change:\n%s", pol)
+	}
+
+	// 4. Re-arm -> PhysicalIF change in FailClosed -> clears pinnedEndpoints and re-renders without it.
+	snapMu.Lock()
+	cur.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindHappTun, Name: "Happ (utun11)", Interface: &vpnIF}
+	cur.VPNIfIndex = 16
+	cur.VPNIP = netip.MustParseAddr("198.18.0.1")
+	cur.VPNUTUNOwnerPID = 4242
+	snapMu.Unlock()
+	sm.Reconcile(ctx)
+
+	snapMu.Lock()
+	cur.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}
+	cur.VPNIfIndex = 0
+	cur.VPNIP = netip.Addr{}
+	cur.VPNUTUNOwnerPID = 0
+	snapMu.Unlock()
+	sm.handleTransitionEvent(ctx, false, false)
+	if pol := pfr.lastPolicy(); !strings.Contains(pol, wantRule) {
+		t.Fatalf("expected Happ endpoint re-pinned after re-arm + drop:\n%s", pol)
+	}
+
+	snapMu.Lock()
+	cur.PhysicalIF = "en7"
+	cur.PhysicalIfIndex = 9
+	snapMu.Unlock()
+	sm.handleTransitionEvent(ctx, false, false)
+	if pol := pfr.lastPolicy(); strings.Contains(pol, "94.184.10.211") {
+		t.Fatalf("expected pinnedEndpoints cleared after PhysicalIF change:\n%s", pol)
+	}
+
+	// 5. Re-arm -> Disable() clears pinnedEndpoints.
+	snapMu.Lock()
+	cur.ActiveVPN = ipc.ActiveVPNInfo{Kind: ipc.VPNKindHappTun, Name: "Happ (utun11)", Interface: &vpnIF}
+	cur.VPNIfIndex = 17
+	cur.VPNIP = netip.MustParseAddr("198.18.0.1")
+	cur.VPNUTUNOwnerPID = 4242
+	snapMu.Unlock()
+	sm.Reconcile(ctx)
+	sm.mu.RLock()
+	beforeDisable := len(sm.pinnedEndpoints)
+	sm.mu.RUnlock()
+	if beforeDisable != 1 {
+		t.Fatalf("expected 1 pinned endpoint before Disable, got %d", beforeDisable)
+	}
+	sm.Disable(ctx)
+	sm.mu.RLock()
+	afterDisable := len(sm.pinnedEndpoints)
+	sm.mu.RUnlock()
+	if afterDisable != 0 {
+		t.Fatalf("expected 0 pinned endpoints after Disable, got %d", afterDisable)
+	}
+}
+
+func TestStandbyDropSkipsTeardownAndSpamLog(t *testing.T) {
+	ctx := context.Background()
+	rr := &recordingRouteRunner{}
+	rm := NewRouteManager(rr)
+	pf := NewPFCoordinator(&recordingPFRunner{})
+	logs := logbuf.New(50)
+
+	var disarmCalls int
+	sm := NewStateMachine(rm, pf, logs, func(Snapshot) error { return nil }, func() { disarmCalls++ })
+	sm.flushDNSFn = func() {}
+	sm.discoverFn = func(string, bool, bool) Snapshot {
+		return Snapshot{
+			ActiveVPN:       ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone},
+			PhysicalIF:      "en0",
+			PhysicalIfIndex: 5,
+			PhysicalGateway: netip.MustParseAddr("192.168.1.1"),
+		}
+	}
+	sm.mu.Lock()
+	sm.enabled = true
+	sm.state = ipc.StateStandby
+	sm.snap = Snapshot{ActiveVPN: ipc.ActiveVPNInfo{Kind: ipc.VPNKindNone}}
+	sm.mu.Unlock()
+
+	for i := 0; i < 5; i++ {
+		needSettle, refreshNow := sm.handleTransitionEvent(ctx, false, false)
+		if needSettle || refreshNow {
+			t.Fatalf("iter %d: expected (false, false) in clean Standby, got (%v, %v)", i, needSettle, refreshNow)
+		}
+	}
+	if disarmCalls != 0 {
+		t.Fatalf("clean Standby must NOT call onDisarm/orderedStandbyTeardownLocked, got %d calls", disarmCalls)
+	}
+	rr.mu.Lock()
+	routeCalls := append([]string(nil), rr.calls...)
+	rr.mu.Unlock()
+	if len(routeCalls) != 0 {
+		t.Fatalf("clean Standby must NOT run route teardown commands, got %v", routeCalls)
+	}
+	for _, entry := range logs.Tail(50) {
+		if strings.Contains(entry.Message, "VPN transition detected (dropped=true switched=false)") {
+			t.Fatalf("clean Standby must NOT spam transition log, got: %s", entry.Message)
+		}
+	}
+}
+
+func TestFlappingUTUNWithoutFlagUpRejected(t *testing.T) {
+	// macOS flags=8050 = IFF_POINTOPOINT (0x10) | IFF_RUNNING (0x40) | IFF_MULTICAST (0x8000), missing IFF_UP (0x1).
+	flapping := ifaceSnapshot{
+		Name:  "utun11",
+		Index: 15,
+		Flags: net.Flags(0x8050),
+		Addrs: []netip.Prefix{netip.MustParsePrefix("198.18.0.1/15")},
+	}
+	routes := []routeEntry{
+		{dst: netip.MustParsePrefix("0.0.0.0/1"), ifIndex: 15},
+		{dst: netip.MustParsePrefix("128.0.0.0/1"), ifIndex: 15},
+	}
+	if ifaceSnapHasRoutableTunnel(flapping, routes, nil) {
+		t.Fatal("utun lacking net.FlagUp (flags=8050) must NOT be considered routable")
+	}
+	name, idx, _ := electActiveVPNInterface("utun8", []ifaceSnapshot{flapping}, routes, nil, "utun11", map[string]struct{}{"utun11": {}})
+	if name != "" || idx != 0 {
+		t.Fatalf("electActiveVPNInterface must skip utun lacking net.FlagUp, got name=%q idx=%d", name, idx)
 	}
 }

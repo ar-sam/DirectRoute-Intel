@@ -30,6 +30,7 @@ type Snapshot struct {
 	VPNIfIndex      uint32
 	VPNIP           netip.Addr
 	VPNDNS          []netip.Addr
+	VPNUTUNOwnerPID int
 	VPNPIDs         []int
 	ProxyPID        int
 	ProxyRemoteIPs  []netip.Addr
@@ -345,6 +346,7 @@ func discoverWithDeps(ownUTUN string, pfActive bool, amnAnchorPresent bool, deps
 		snap.VPNIfIndex = uint32(vpnIdx)
 		snap.VPNIP = firstValidIPv4Addr(ifByIndex[vpnIdx].Addrs)
 		if ownerPID > 0 {
+			snap.VPNUTUNOwnerPID = ownerPID
 			snap.VPNPIDs = mergeUniquePIDs(snap.VPNPIDs, []int{ownerPID})
 		}
 		if deps.getDNS != nil {
@@ -661,6 +663,9 @@ func hasGlobalIPv6Addrs(addrs []netip.Prefix) bool {
 }
 
 func ifaceSnapHasRoutableTunnel(ifc ifaceSnapshot, v4Routes, v6Routes []routeEntry) bool {
+	if ifc.Flags&net.FlagUp == 0 {
+		return false
+	}
 	hasNonLinkLocalAddr := false
 	for _, p := range ifc.Addrs {
 		addr := p.Addr()
