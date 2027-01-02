@@ -329,9 +329,24 @@ func (m *mockDialer) DialTCPDirect(_ context.Context, _ netip.AddrPort, _ time.D
 	return nil, errors.New("tcp blocked")
 }
 
-func (m *mockDialer) DialUDPDirect(_ context.Context, _ netip.AddrPort) (net.Conn, error) {
-	m.udpCalls.Add(1)
+type udpPipeConn struct {
+	net.Conn
+	remote *net.UDPAddr
+}
+
+func (c *udpPipeConn) RemoteAddr() net.Addr {
+	return c.remote
+}
+
+func newUDPPipe(dst netip.AddrPort) (net.Conn, net.Conn) {
 	c1, c2 := net.Pipe()
+	ua := &net.UDPAddr{IP: dst.Addr().AsSlice(), Port: int(dst.Port())}
+	return &udpPipeConn{Conn: c1, remote: ua}, c2
+}
+
+func (m *mockDialer) DialUDPDirect(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
+	m.udpCalls.Add(1)
+	c1, c2 := newUDPPipe(dst)
 	ip, _ := m.udpIP.Load().(netip.Addr)
 	if !ip.IsValid() {
 		ip = netip.MustParseAddr("93.184.216.34")
@@ -551,7 +566,7 @@ func (s *slowDialer) DialTCPDirect(_ context.Context, _ netip.AddrPort, _ time.D
 	return nil, errors.New("no tcp")
 }
 
-func (s *slowDialer) DialUDPDirect(_ context.Context, _ netip.AddrPort) (net.Conn, error) {
+func (s *slowDialer) DialUDPDirect(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
 	s.udpCalls.Add(1)
 	if s.delay > 0 {
 		time.Sleep(s.delay)
@@ -559,7 +574,7 @@ func (s *slowDialer) DialUDPDirect(_ context.Context, _ netip.AddrPort) (net.Con
 	if s.fail.Load() {
 		return nil, errors.New("transient udp failure")
 	}
-	c1, c2 := net.Pipe()
+	c1, c2 := newUDPPipe(dst)
 	ip, _ := s.udpIP.Load().(netip.Addr)
 	go func() {
 		defer c2.Close()
@@ -1303,8 +1318,8 @@ func TestSingleflightLeaderCancelDoesNotAbortFollower(t *testing.T) {
 	realIP := netip.MustParseAddr("185.143.234.120")
 
 	dialer := &callbackDialer{
-		udpFn: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
-			c, s := net.Pipe()
+		udpFn: func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+			c, s := newUDPPipe(dst)
 			go func() {
 				defer s.Close()
 				buf := make([]byte, 512)
@@ -1553,11 +1568,14 @@ func TestDirectAutoModeFallsBackToPhysicalDHCPOnOutage(t *testing.T) {
 		"198.18.0.5",
 		"198.19.0.19",
 		"100.64.0.1",
+		"192.0.0.1",
 		"192.0.2.1",
 		"198.51.100.1",
 		"203.0.113.1",
 		"224.0.0.1",
 		"240.0.0.1",
+		"100::1",
+		"2001:db8::1",
 		"fe80::1",
 		"fc00::1",
 		"ff02::1",
@@ -1568,11 +1586,42 @@ func TestDirectAutoModeFallsBackToPhysicalDHCPOnOutage(t *testing.T) {
 		}
 	}
 
-	eng, err := policy.NewEngine([]policy.Rule{
+	rules := []policy.Rule{
 		{ID: "d1", Target: "github.com", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeAuto},
 		{ID: "d2", Target: "vohuman.co", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeAuto},
 		{ID: "d3", Target: "enc.example", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeAuto},
-	}, false)
+	}
+	poisonCases := []struct {
+		name  string
+		qtype dnsmessage.Type
+		fn    func([]byte) []byte
+	}{
+		{"10.10.34.35", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("10.10.34.35"), 60) }},
+		{"::ffff:10.10.34.35", dnsmessage.TypeAAAA, func(q []byte) []byte { return makeAAAAResp(t, q, netip.MustParseAddr("::ffff:10.10.34.35"), 60) }},
+		{"0.0.0.0", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("0.0.0.0"), 60) }},
+		{"::", dnsmessage.TypeAAAA, func(q []byte) []byte { return makeAAAAResp(t, q, netip.MustParseAddr("::"), 60) }},
+		{"127.0.0.1", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("127.0.0.1"), 60) }},
+		{"198.18.0.5", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("198.18.0.5"), 60) }},
+		{"198.19.0.19", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("198.19.0.19"), 60) }},
+		{"100.64.0.1", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("100.64.0.1"), 60) }},
+		{"mixed", dnsmessage.TypeA, func(q []byte) []byte {
+			return makeMultiAResp(t, q, []netip.Addr{
+				netip.MustParseAddr("10.10.34.35"),
+				netip.MustParseAddr("185.10.10.10"),
+			}, 60)
+		}},
+	}
+	for i := range poisonCases {
+		rules = append(rules, policy.Rule{
+			ID:      fmt.Sprintf("p%d", i),
+			Target:  fmt.Sprintf("poison-%d.example", i),
+			Action:  policy.ActionDirect,
+			Kind:    policy.KindDomain,
+			Enabled: true,
+			DNSMode: policy.DNSModeAuto,
+		})
+	}
+	eng, err := policy.NewEngine(rules, false)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
@@ -1580,8 +1629,8 @@ func TestDirectAutoModeFallsBackToPhysicalDHCPOnOutage(t *testing.T) {
 	logs := logbuf.New(50)
 	var udpRespFn atomic.Value
 	udpDialer := &callbackDialer{
-		udpFn: func(_ context.Context, _ netip.AddrPort) (net.Conn, error) {
-			c1, c2 := net.Pipe()
+		udpFn: func(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
+			c1, c2 := newUDPPipe(dst)
 			fn, _ := udpRespFn.Load().(func([]byte) []byte)
 			go func() {
 				defer c2.Close()
@@ -1637,34 +1686,18 @@ func TestDirectAutoModeFallsBackToPhysicalDHCPOnOutage(t *testing.T) {
 		t.Fatalf("unexpected fallback cache entry: ok=%v ent=%+v", ok, ent)
 	}
 
-	// Trigger a second fallback to verify [WARN] log is rate-limited to once per 60s.
+	// Trigger a second fallback to verify WARN log is rate-limited to once per 60s
+	// and does not contain a duplicate "[WARN] " prefix.
 	_, _ = res.ResolveDirectWithMode(context.Background(), makeQuery(t, "vohuman.co", dnsmessage.TypeA), "")
 	warns := logs.Tail(10)
 	if len(warns) != 1 || warns[0].Level != "WARN" {
 		t.Fatalf("expected exactly 1 rate-limited WARN log, got %+v", warns)
 	}
+	if strings.HasPrefix(warns[0].Message, "[WARN] ") {
+		t.Fatalf("unexpected duplicate [WARN] prefix in log message: %q", warns[0].Message)
+	}
 
 	// 3. Reject every poisoned/bogon A/AAAA answer including v4-mapped IPv6 and mixed answer tainting.
-	poisonCases := []struct {
-		name  string
-		qtype dnsmessage.Type
-		fn    func([]byte) []byte
-	}{
-		{"10.10.34.35", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("10.10.34.35"), 60) }},
-		{"::ffff:10.10.34.35", dnsmessage.TypeAAAA, func(q []byte) []byte { return makeAAAAResp(t, q, netip.MustParseAddr("::ffff:10.10.34.35"), 60) }},
-		{"0.0.0.0", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("0.0.0.0"), 60) }},
-		{"::", dnsmessage.TypeAAAA, func(q []byte) []byte { return makeAAAAResp(t, q, netip.MustParseAddr("::"), 60) }},
-		{"127.0.0.1", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("127.0.0.1"), 60) }},
-		{"198.18.0.5", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("198.18.0.5"), 60) }},
-		{"198.19.0.19", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("198.19.0.19"), 60) }},
-		{"100.64.0.1", dnsmessage.TypeA, func(q []byte) []byte { return makeAResp(t, q, netip.MustParseAddr("100.64.0.1"), 60) }},
-		{"mixed", dnsmessage.TypeA, func(q []byte) []byte {
-			return makeMultiAResp(t, q, []netip.Addr{
-				netip.MustParseAddr("10.10.34.35"),
-				netip.MustParseAddr("185.10.10.10"),
-			}, 60)
-		}},
-	}
 	for i, pc := range poisonCases {
 		udpRespFn.Store(pc.fn)
 		dom := fmt.Sprintf("poison-%d.example", i)
@@ -1769,5 +1802,231 @@ func TestDirectAutoModeAuthenticNXDOMAINNoFallback(t *testing.T) {
 	}
 	if dialer.udpCalls.Load() != 0 {
 		t.Fatalf("expected 0 UDP fallback calls for authentic NOERROR/NODATA, got %d", dialer.udpCalls.Load())
+	}
+}
+
+func TestReconnectPausePassThroughNeverLeaksUnlistedToUDP(t *testing.T) {
+	eng, err := policy.NewEngine([]policy.Rule{
+		{ID: "d1", Target: "vohuman.co", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeAuto},
+	}, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	pool, err := NewFakeIPPool(netip.MustParsePrefix("198.19.0.0/16"), 32)
+	if err != nil {
+		t.Fatalf("NewFakeIPPool: %v", err)
+	}
+
+	dialer := &mockDialer{tcpErr: errors.New("doh/dot blackhole")}
+	goodIP := netip.MustParseAddr("185.10.10.10")
+	dialer.udpIP.Store(goodIP)
+
+	res := NewPhysicalDoHResolver(dialer, []netip.Addr{netip.MustParseAddr("192.168.1.1")})
+	res.SetPolicy(eng)
+	now := time.Unix(20_000, 0)
+	res.nowFn = func() time.Time { return now }
+
+	// Trip breakers into OPEN state so encrypted DoH/DoT is unavailable.
+	res.mu.Lock()
+	for i := 0; i < breakerFailThreshold; i++ {
+		res.dohBreaker.recordFailure(now, res.getCooldownSteps())
+		res.dotBreaker.recordFailure(now, res.getCooldownSteps())
+	}
+	res.mu.Unlock()
+
+	srv := NewServer(eng, pool, res, nil)
+	srv.SetGatekeeperMode(GatekeeperModeReconnectPause)
+
+	// Unlisted domain during ReconnectPause must fail closed with SERVFAIL and 0 UDP calls.
+	udpBefore := dialer.udpCalls.Load()
+	respUnlisted, err := srv.HandleQuery(context.Background(), makeQuery(t, "chatgpt.com", dnsmessage.TypeA))
+	if err != nil {
+		t.Fatalf("HandleQuery unlisted: %v", err)
+	}
+	if rc := responseRCode(respUnlisted); rc != dnsmessage.RCodeServerFailure {
+		t.Fatalf("expected SERVFAIL for unlisted chatgpt.com during ReconnectPause, got %v", rc)
+	}
+	if got := dialer.udpCalls.Load() - udpBefore; got != 0 {
+		t.Fatalf("expected 0 UDP/53 calls for unlisted chatgpt.com during ReconnectPause, got %d", got)
+	}
+
+	// Explicit ActionDirect domain with dnsMode=auto still resolves via fallback.
+	respDirect, err := srv.HandleQuery(context.Background(), makeQuery(t, "vohuman.co", dnsmessage.TypeA))
+	if err != nil {
+		t.Fatalf("HandleQuery direct: %v", err)
+	}
+	if rc := responseRCode(respDirect); rc != dnsmessage.RCodeSuccess {
+		t.Fatalf("expected NOERROR for explicit direct vohuman.co during ReconnectPause, got %v", rc)
+	}
+	ips, _, err := ExtractValidARecords(respDirect, "vohuman.co")
+	if err != nil || len(ips) != 1 || ips[0] != goodIP {
+		t.Fatalf("expected [%v] for vohuman.co, got ips=%v err=%v", goodIP, ips, err)
+	}
+	if dialer.udpCalls.Load() == udpBefore {
+		t.Fatal("expected UDP/53 fallback call for explicit direct vohuman.co")
+	}
+
+	// With nil policy, unlisted domain must also fail closed with 0 UDP calls.
+	srvNilPol := NewServer(nil, pool, res, nil)
+	srvNilPol.SetGatekeeperMode(GatekeeperModeReconnectPause)
+	udpBefore = dialer.udpCalls.Load()
+	respNilPol, err := srvNilPol.HandleQuery(context.Background(), makeQuery(t, "openai.com", dnsmessage.TypeA))
+	if err != nil {
+		t.Fatalf("HandleQuery nil policy: %v", err)
+	}
+	if rc := responseRCode(respNilPol); rc != dnsmessage.RCodeServerFailure {
+		t.Fatalf("expected SERVFAIL for nil-policy ReconnectPause, got %v", rc)
+	}
+	if got := dialer.udpCalls.Load() - udpBefore; got != 0 {
+		t.Fatalf("expected 0 UDP/53 calls for nil-policy ReconnectPause, got %d", got)
+	}
+}
+
+func TestAllowPhysicalDHCPFallbackRequiresExplicitDirectWhenPolicySet(t *testing.T) {
+	eng, err := policy.NewEngine([]policy.Rule{
+		{ID: "d1", Target: "vohuman.co", Action: policy.ActionDirect, Kind: policy.KindDomain, Enabled: true, DNSMode: policy.DNSModeAuto},
+		{ID: "v1", Target: "telegram.org", Action: policy.ActionVPN, Kind: policy.KindDomain, Enabled: true},
+		{ID: "b1", Target: "ads.example", Action: policy.ActionBlock, Kind: policy.KindDomain, Enabled: true},
+	}, false)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	dialer := &mockDialer{tcpErr: errors.New("doh down")}
+	dialer.udpIP.Store(netip.MustParseAddr("185.10.10.10"))
+
+	res := NewPhysicalDoHResolver(dialer, []netip.Addr{netip.MustParseAddr("192.168.1.1")})
+	res.SetPolicy(eng)
+
+	if res.allowPhysicalDHCPFallback("chatgpt.com", policy.DNSModeAuto) {
+		t.Fatal("expected unlisted domain with policy set to deny physical DHCP fallback")
+	}
+	if !res.allowPhysicalDHCPFallback("vohuman.co", policy.DNSModeAuto) {
+		t.Fatal("expected explicit ActionDirect domain with auto mode to allow physical DHCP fallback")
+	}
+	if res.allowPhysicalDHCPFallback("vohuman.co", policy.DNSModeEncrypted) {
+		t.Fatal("expected explicit ActionDirect domain with encrypted mode to deny physical DHCP fallback")
+	}
+	if res.allowPhysicalDHCPFallback("telegram.org", policy.DNSModeAuto) {
+		t.Fatal("expected explicit ActionVPN domain to deny physical DHCP fallback")
+	}
+	if res.allowPhysicalDHCPFallback("ads.example", policy.DNSModeAuto) {
+		t.Fatal("expected explicit ActionBlock domain to deny physical DHCP fallback")
+	}
+
+	// Verify 0 UDP calls when ResolveDirectWithMode is invoked for unlisted domain with policy set.
+	udpBefore := dialer.udpCalls.Load()
+	if _, err := res.ResolveDirectWithMode(context.Background(), makeQuery(t, "chatgpt.com", dnsmessage.TypeA), policy.DNSModeAuto); err == nil {
+		t.Fatal("expected error resolving unlisted domain during DoH/DoT outage")
+	}
+	if got := dialer.udpCalls.Load() - udpBefore; got != 0 {
+		t.Fatalf("expected 0 UDP calls for unlisted domain when policy set, got %d", got)
+	}
+}
+
+func TestQueryUDPRejectsQuestionMismatchAndNonUDPAddr(t *testing.T) {
+	ep := netip.MustParseAddrPort("192.168.1.1:53")
+	goodIP := netip.MustParseAddr("93.184.216.34")
+
+	// matchesExpectedAddr must fail closed for nil, invalid wantIP, and non-*net.UDPAddr.
+	if matchesExpectedAddr(nil, ep.Addr()) {
+		t.Fatal("expected false for nil addr")
+	}
+	if matchesExpectedAddr(&net.UDPAddr{IP: ep.Addr().AsSlice(), Port: 53}, netip.Addr{}) {
+		t.Fatal("expected false for invalid wantIP")
+	}
+	if matchesExpectedAddr(&net.TCPAddr{IP: ep.Addr().AsSlice(), Port: 53}, ep.Addr()) {
+		t.Fatal("expected false for non-*net.UDPAddr (*net.TCPAddr)")
+	}
+	var typedNil *net.UDPAddr
+	if matchesExpectedAddr(typedNil, ep.Addr()) {
+		t.Fatal("expected false for typed-nil *net.UDPAddr")
+	}
+	if !matchesExpectedAddr(&net.UDPAddr{IP: ep.Addr().AsSlice(), Port: 53}, ep.Addr()) {
+		t.Fatal("expected true for matching *net.UDPAddr")
+	}
+
+	// Non-UDPAddr connection returned by DialUDPDirect (raw net.Pipe) must fail closed.
+	rawPipeDialer := &callbackDialer{
+		udpFn: func(_ context.Context, _ netip.AddrPort) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	}
+	resRaw := NewPhysicalDoHResolver(rawPipeDialer, []netip.Addr{ep.Addr()})
+	if _, err := resRaw.queryUDP(context.Background(), ep, makeQuery(t, "ok.example", dnsmessage.TypeA)); err == nil {
+		t.Fatal("expected queryUDP to fail closed for non-*net.UDPAddr RemoteAddr")
+	}
+
+	// Question-section mismatches (QNAME, QTYPE, QCLASS) must be rejected.
+	var respFn atomic.Value
+	dialer := &callbackDialer{
+		udpFn: func(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
+			c1, c2 := newUDPPipe(dst)
+			fn, _ := respFn.Load().(func([]byte) []byte)
+			go func() {
+				defer c2.Close()
+				buf := make([]byte, 2048)
+				n, err := c2.Read(buf)
+				if err != nil {
+					return
+				}
+				if fn != nil {
+					_, _ = c2.Write(fn(buf[:n]))
+				}
+			}()
+			return c1, nil
+		},
+	}
+	res := NewPhysicalDoHResolver(dialer, []netip.Addr{ep.Addr()})
+	qOrig := makeQuery(t, "want.example", dnsmessage.TypeA)
+
+	buildSpoofed := func(q []byte, name string, qtype dnsmessage.Type, qclass dnsmessage.Class) []byte {
+		var p dnsmessage.Parser
+		hdr, err := p.Start(q)
+		if err != nil {
+			t.Fatalf("Parser.Start: %v", err)
+		}
+		nm, err := dnsmessage.NewName(name)
+		if err != nil {
+			t.Fatalf("NewName: %v", err)
+		}
+		spoofQ := dnsmessage.Question{Name: nm, Type: qtype, Class: qclass}
+		out, err := buildEmptyResponse(hdr, spoofQ, dnsmessage.RCodeSuccess)
+		if err != nil {
+			t.Fatalf("buildEmptyResponse: %v", err)
+		}
+		return out
+	}
+
+	mismatchCases := []struct {
+		name   string
+		qname  string
+		qtype  dnsmessage.Type
+		qclass dnsmessage.Class
+	}{
+		{"qname", "other.example.", dnsmessage.TypeA, dnsmessage.ClassINET},
+		{"qtype", "want.example.", dnsmessage.TypeAAAA, dnsmessage.ClassINET},
+		{"qclass", "want.example.", dnsmessage.TypeA, dnsmessage.ClassCHAOS},
+	}
+	for _, tc := range mismatchCases {
+		respFn.Store(func(q []byte) []byte {
+			return buildSpoofed(q, tc.qname, tc.qtype, tc.qclass)
+		})
+		if _, err := res.queryUDP(context.Background(), ep, qOrig); err == nil {
+			t.Fatalf("expected queryUDP to reject %s mismatch", tc.name)
+		}
+	}
+
+	// Case-insensitive matching QNAME/QTYPE/QCLASS succeeds.
+	respFn.Store(func(q []byte) []byte {
+		var p dnsmessage.Parser
+		hdr, _ := p.Start(q)
+		nm, _ := dnsmessage.NewName("WANT.EXAMPLE.")
+		out, _ := buildAResponse(hdr, dnsmessage.Question{Name: nm, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}, goodIP, 60)
+		return out
+	})
+	if _, err := res.queryUDP(context.Background(), ep, qOrig); err != nil {
+		t.Fatalf("expected matching case-insensitive question to succeed, got %v", err)
 	}
 }

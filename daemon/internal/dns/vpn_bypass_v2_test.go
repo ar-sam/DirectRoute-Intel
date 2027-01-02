@@ -222,8 +222,8 @@ func (m *blockingMockDialer) DialTCPDirect(ctx context.Context, _ netip.AddrPort
 	return m.onTCP(ctx)
 }
 
-func (m *blockingMockDialer) DialUDPDirect(_ context.Context, _ netip.AddrPort) (net.Conn, error) {
-	c1, c2 := net.Pipe()
+func (m *blockingMockDialer) DialUDPDirect(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
+	c1, c2 := newUDPPipe(dst)
 	ip := m.udpIP
 	go func() {
 		defer c2.Close()
