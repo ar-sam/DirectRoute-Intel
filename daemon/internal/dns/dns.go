@@ -77,6 +77,7 @@ var sinkholeBogonPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("192.168.0.0/16"),
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("192.0.0.0/24"),
 	netip.MustParsePrefix("192.0.2.0/24"),
 	netip.MustParsePrefix("198.51.100.0/24"),
 	netip.MustParsePrefix("203.0.113.0/24"),
@@ -87,6 +88,8 @@ var sinkholeBogonPrefixes = []netip.Prefix{
 var sinkholeBogonPrefixesV6 = []netip.Prefix{
 	netip.MustParsePrefix("::/128"),
 	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001:db8::/32"),
 	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("fc00::/7"),
 	netip.MustParsePrefix("ff00::/8"),
@@ -853,7 +856,7 @@ func (r *PhysicalDoHResolver) warnFallbackUsed(qname string, cause error) {
 	total := r.fallbackCount
 	r.lastFallbackWarn = now
 	r.mu.Unlock()
-	logs.Warn("dns", "[WARN] encrypted DNS unavailable; falling back to physical DHCP UDP/53 domain=%s cause=%v total=%d", qname, cause, total)
+	logs.Warn("dns", "encrypted DNS unavailable; falling back to physical DHCP UDP/53 domain=%s cause=%v total=%d", qname, cause, total)
 }
 
 // SetCustomEncryptedUpstreams configures optional custom DoH URL and/or DoT host with an
@@ -1075,11 +1078,8 @@ func (r *PhysicalDoHResolver) allowPhysicalDHCPFallback(qname, dnsMode string) b
 	pol := r.policy
 	r.mu.RUnlock()
 	if pol != nil {
-		if expAct, explicit := pol.EvaluateExplicit(qname, netip.Addr{}); explicit {
-			if expAct == policy.ActionVPN || expAct == policy.ActionBlock {
-				return false
-			}
-		}
+		expAct, explicit := pol.EvaluateExplicit(qname, netip.Addr{})
+		return explicit && expAct == policy.ActionDirect
 	}
 	return true
 }
@@ -1936,6 +1936,15 @@ func (r *PhysicalDoHResolver) queryUDP(ctx context.Context, ep netip.AddrPort, w
 	if len(wireQuery) < 2 {
 		return nil, errors.New("short dns query")
 	}
+	var qp dnsmessage.Parser
+	if _, err := qp.Start(wireQuery); err != nil {
+		return nil, errors.New("invalid dns query header")
+	}
+	wantQ, err := qp.Question()
+	if err != nil {
+		return nil, errors.New("missing dns query question")
+	}
+	wantQName := normalizeDomain(wantQ.Name.String())
 	wantID := binary.BigEndian.Uint16(wireQuery[0:2])
 	wantIP := ep.Addr().Unmap()
 
@@ -1980,21 +1989,30 @@ func (r *PhysicalDoHResolver) queryUDP(ctx context.Context, ep netip.AddrPort, w
 	if binary.BigEndian.Uint16(buf[0:2]) != wantID {
 		return nil, errors.New("dns udp txid mismatch")
 	}
+	var rp dnsmessage.Parser
+	if _, err := rp.Start(buf[:n]); err != nil {
+		return nil, errors.New("invalid dns udp response header")
+	}
+	gotQ, err := rp.Question()
+	if err != nil {
+		return nil, errors.New("missing dns udp response question")
+	}
+	if normalizeDomain(gotQ.Name.String()) != wantQName || gotQ.Type != wantQ.Type || gotQ.Class != wantQ.Class {
+		return nil, errors.New("dns udp question mismatch")
+	}
 	return buf[:n], nil
 }
 
 func matchesExpectedAddr(addr net.Addr, wantIP netip.Addr) bool {
 	if addr == nil || !wantIP.IsValid() {
-		return true
+		return false
 	}
-	if ua, ok := addr.(*net.UDPAddr); ok {
-		got, ok2 := netip.AddrFromSlice(ua.IP)
-		return ok2 && got.Unmap() == wantIP
+	ua, ok := addr.(*net.UDPAddr)
+	if !ok || ua == nil {
+		return false
 	}
-	if ap, err := netip.ParseAddrPort(addr.String()); err == nil {
-		return ap.Addr().Unmap() == wantIP
-	}
-	return true
+	got, ok2 := netip.AddrFromSlice(ua.IP)
+	return ok2 && got.Unmap() == wantIP.Unmap()
 }
 
 type bypassAFlight struct {
@@ -2792,7 +2810,27 @@ func (s *Server) handleReconnectPausePassThrough(
 		s.warnNonNoError("reconnectPause", qname, dnsmessage.RCodeServerFailure)
 		return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
 	}
-	resp, rerr := s.upstream.ResolveDirect(ctx, rawQuery)
+	var (
+		resp []byte
+		rerr error
+	)
+	isExplicitDirect := false
+	if s.policy != nil {
+		if expAct, explicit := s.policy.EvaluateExplicit(qname, netip.Addr{}); explicit && expAct == policy.ActionDirect {
+			isExplicitDirect = true
+		}
+	}
+	if !isExplicitDirect {
+		if mr, ok := s.upstream.(interface {
+			ResolveDirectWithMode(ctx context.Context, wireQuery []byte, dnsMode string) ([]byte, error)
+		}); ok {
+			resp, rerr = mr.ResolveDirectWithMode(ctx, rawQuery, policy.DNSModeEncrypted)
+		} else {
+			resp, rerr = s.upstream.ResolveDirect(ctx, rawQuery)
+		}
+	} else {
+		resp, rerr = s.upstream.ResolveDirect(ctx, rawQuery)
+	}
 	if rerr != nil || len(resp) == 0 {
 		s.warnNonNoError("reconnectPause", qname, dnsmessage.RCodeServerFailure)
 		return buildEmptyResponse(hdr, q, dnsmessage.RCodeServerFailure)
