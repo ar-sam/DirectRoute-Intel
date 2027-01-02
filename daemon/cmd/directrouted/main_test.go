@@ -91,8 +91,8 @@ func TestRunCleanupMode(t *testing.T) {
 }
 
 func TestVersionAndDNSPoisonStatusNotice(t *testing.T) {
-	if daemonVersion != "1.5.1" {
-		t.Fatalf("expected daemonVersion 1.5.1, got %s", daemonVersion)
+	if daemonVersion != "1.5.2" {
+		t.Fatalf("expected daemonVersion 1.5.2, got %s", daemonVersion)
 	}
 	app, err := NewDaemonApp("", UninstallPaths{})
 	if err != nil {
