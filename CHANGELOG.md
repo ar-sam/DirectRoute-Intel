@@ -24,11 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Decoupled the physical routing plane during Fail-Closed by restoring native physical default routes while enforcing outbound blocks in PF rather than trapping traffic with `/2` capture routes.
 - `dr_dns_block` rules (outbound UDP/TCP `53`/`853`) are now scoped to physical interfaces in `Armed` (and `ReconnectPause` when a VPN interface is active) and to `! lo0` in `FailClosed` so stale `utun` interfaces cannot leak DNS.
 - Increased the default `pfctl` command timeout to `5s` to avoid spurious kills under CPU load, preserving prior cached PF state on `QueryInfo` timeout errors.
-- `Shutdown` and `Cleanup` now flush all four persistent PF tables (`<vpn_bypass_pinned>`, `<vpn_bypass_ips>`, `<vpn_bypass_cdn>`, `<doh_pinned_ips>`), `co.directroute/policy`, and legacy `dr_bypass` without releasing the enable token on restart/upgrade.
-- `SyncBypassTables` attempts all bypass tables and aggregates errors (`errors.Join`) instead of short-circuiting on the first failure; `FlushPolicyAnchor` treats missing-table/anchor messages cleanly.
+- `Shutdown` and `CleanupWithError` now flush `co.directroute/policy` via a single `pfctl -a co.directroute/policy -F all` (with 2-attempt retry, `5s` per attempt, clearing all persistent tables on Darwin) followed by best-effort legacy `dr_bypass -F all`, without releasing the enable token on restart/upgrade.
+- `SyncBypassTables` uses per-table `lastSynced` dirty-diff caching (`0` forks when unchanged, `1` fork when a single table changes), aborts immediately on `Disable()` via `opCtx`/`anchorGen`, and aggregates errors (`errors.Join`) instead of short-circuiting.
+- Increased DNS gatekeeper `SyncBypassTables` timeout (`4s`), IPC detached `disable` timeout (`30s`), and uninstall `launchctl bootout` timeout (`15s`).
 
 ### Fixed
 
+- Fixed `Disable()` PF teardown lockout under CPU load by removing 4 redundant `-T flush` calls before `pfctl -a co.directroute/policy -F all`, splitting explicit `Disable` budgets onto independent `context.WithoutCancel(ctx)` deadlines (`FlushAll` `4s`, `CleanupWithError` `12s`, `ReleaseToken` `6s`), keeping `ReleaseToken` idempotent against `pfctl -s References`, propagating errors via `DisableWithError` with `pfDirty` tracking (no false-green `Standby`), and syncing `<doh_pinned_ips>` while `Armed` (`5s` timeout).
 - `extractTUNOuterPeerIPsFromRIB` now accepts explicit `/32` `UGSc` host-gateway routes (`RTF_GATEWAY|RTF_STATIC|RTF_CLONING`, even without `RTF_HOST`), rejects `RTF_WASCLONED`, `RTF_IFSCOPE`, `RTF_LOCAL`, `RTF_LLINFO`, `RTF_REJECT`, `RTF_BLACKHOLE`, `RTF_MULTICAST`, and non-`/32` masks, and excludes `DefaultDoHPinnedIPs()` and `CustomDoHBootstrapIP` from `<vpn_bypass_pinned>`.
 - Fixed cold-start PF table ordering so `ApplyPolicy` creates persistent tables before `SyncBypassTables` runs, eliminating `Table does not exist` errors on initial arm.
 - Added partial-commit rollback in `PauseKillSwitch` to release a newly acquired PF token if `EnsureLiveRootAnchor` or `ApplyPolicy(reconnect_pause)` fails while `pfFailClosedActive` is false.

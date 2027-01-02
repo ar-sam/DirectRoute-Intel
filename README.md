@@ -109,7 +109,7 @@ DirectRoute requires administrator privileges **once during installation** via `
 1. Verify the SHA-256 checksum of `DirectRoute-1.5.0.pkg`:
 
    ```text
-   9ebe16923caa43982f1db935203b16a2bea03a136b4b17800cc87cf24577f620
+   43165009fa76fadf73ca641e0ddcea317b31b90b376e71a32b89a20f7fd30c34
    ```
 
 2. Because binaries are ad-hoc signed (`codesign --sign - --options runtime`) and the `.pkg` is not Apple-notarized, Gatekeeper on **macOS 15–26** may block double-clicking a downloaded `.pkg`. Install from Terminal after clearing quarantine (or use **System Settings → Privacy & Security → Open Anyway**):
@@ -143,7 +143,7 @@ DirectRoute requires administrator privileges **once during installation** via `
   ```
 
 > [!IMPORTANT]
-> **Verification boundary:** Automated shell lint (`6/6`), `agy_inspector.py --fast`, `jscpd` (`1.84%` duplicated), `rumdl`, `agy-pub-audit --mode=release` (`0` errors), Go `-p 2 -parallel 2 -race -count=1` tests across all 10 testable packages (`directrouted`, `capture`, `darwin`, `dns`, `egress`, `ipc`, `netcontrol`, `policy`, `router`, `sni` — including `UGSc` `/32` peer pinning with `RTF_WASCLONED`/`RTF_IFSCOPE`/`DefaultDoHPinnedIPs` exclusion, cold-start `ApplyPolicy` table ordering, `pfctl` 5s timeout & `KillStatesByLabel` retry, `PauseKillSwitch` rollback/fail-closed/wall-clock-expiry/epoch tests, `FailClosed` `dr_dns_block` on `! lo0`, `FailClosedDropNonDNS`, `TestResolveDirectCredentialFailClosed`, and `BypassDoHBreaker`), Swift `SwiftModelsTests`, `VPNConfigDiscoveryTests`, & `DiscoveryV6Tests` (`-O -warnings-as-errors`), and `DirectRoute-1.5.0.pkg` `CDHash` (`be20be444c4e7b6dbf05e542925884282baa0502`)/signature/`otool -L`/`plutil`/`newsyslog.d` checks pass in `tests/test_pkg_verify.py`. Live upgrade installation (`sudo installer`) and baseline PF/daemon/network checks were verified on the target Intel macOS host; full multi-VPN `tcpdump` capture tests in `tests/verify_live_leaks.sh` require interactive root execution alongside each active VPN client.
+> **Verification boundary:** Automated shell lint (`6/6`), `agy_inspector.py --fast`, `jscpd` (`2.80%` across core teardown files), `rumdl`, `agy-pub-audit --mode=release` (`0` errors), Go `-p 2 -parallel 2 -race -count=1` tests across all 10 testable packages (`directrouted`, `capture`, `darwin`, `dns`, `egress`, `ipc`, `netcontrol`, `policy`, `router`, `sni` — including `Disable()` independent budgets/`-F all` retry/`opCtx` preemption/`ReleaseToken` idempotency/`lastSynced` dirty-diff cache/`SetDoHPinnedIPs` state gating, `UGSc` `/32` peer pinning with `RTF_WASCLONED`/`RTF_IFSCOPE`/`DefaultDoHPinnedIPs` exclusion, cold-start `ApplyPolicy` table ordering, `pfctl` 5s timeout & `KillStatesByLabel` retry, `PauseKillSwitch` rollback/fail-closed/wall-clock-expiry/epoch tests, `FailClosed` `dr_dns_block` on `! lo0`, `FailClosedDropNonDNS`, `TestResolveDirectCredentialFailClosed`, and `BypassDoHBreaker`), Swift `SwiftModelsTests`, `VPNConfigDiscoveryTests`, & `DiscoveryV6Tests` (`-O -warnings-as-errors`), and `DirectRoute-1.5.0.pkg` `CDHash` (`be20be444c4e7b6dbf05e542925884282baa0502`)/signature/`otool -L`/`plutil`/`newsyslog.d` checks pass in `tests/test_pkg_verify.py`. Live upgrade installation (`sudo installer`), cold-start `UGSc` peer pinning (`[185.94.99.70 194.39.254.87]`), and baseline PF/daemon/network checks were verified on the target Intel macOS host; full multi-VPN `tcpdump` capture tests in `tests/verify_live_leaks.sh` require interactive root execution alongside each active VPN client.
 
 ## License
 

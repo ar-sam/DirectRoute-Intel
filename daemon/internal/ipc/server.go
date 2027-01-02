@@ -557,7 +557,7 @@ func (s *Server) dispatch(ctx context.Context, req rawRequest) Response {
 	case "disable":
 		// Detach teardown onto an independent context so a GUI quit timeout (e.g. 1.5s)
 		// never aborts route/DNS cleanup mid-way.
-		disableCtx, disableCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		disableCtx, disableCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer disableCancel()
 		st, err := s.handler.Disable(disableCtx)
 		if err != nil {

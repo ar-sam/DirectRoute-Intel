@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,8 +58,10 @@ const (
 	BypassTTLMaxCDN    = 900 * time.Second
 	BypassTTLMaxDed    = 1800 * time.Second
 
-	defaultPFCTLTimeout  = 5 * time.Second
-	killStatesRetryDelay = 150 * time.Millisecond
+	defaultPFCTLTimeout     = 5 * time.Second
+	killStatesRetryDelay    = 150 * time.Millisecond
+	policyFlushMaxAttempts  = 2
+	policyFlushRetryBackoff = 200 * time.Millisecond
 )
 
 type benignMissingFlushKey struct{}
@@ -210,9 +213,6 @@ func (s SystemPFRunner) InstallBypassAnchor(ctx context.Context, phyIF string, d
 
 func (s SystemPFRunner) RemoveBypassAnchor(ctx context.Context) error {
 	fctx := withBenignMissingFlush(ctx)
-	for _, tbl := range []string{TableVPNBypassPinned, TableVPNBypassIPs, TableVPNBypassCDN, TableDoHPinnedIPs} {
-		_, _ = s.RunPFCTL(fctx, "", "-a", PolicyAnchorName, "-t", tbl, "-T", "flush")
-	}
 	_, _ = s.RunPFCTL(fctx, "", "-a", PolicyAnchorName, "-F", "all")
 	_, _ = s.RunPFCTL(fctx, "", "-a", LegacyDirectBypassAnchor, "-F", "all")
 	return nil
@@ -1293,10 +1293,17 @@ type PFCoordinator struct {
 
 	// Serializes pfctl -T / ApplyPolicy / -Rf / -k operations (never held during DNS/net I/O).
 	pfMu          sync.Mutex
+	lastSynced    map[string][]string // guarded by pfMu
 	token         uint64
 	tokenPath     string
 	tokenLockPath string
 	logger        PFLogFn
+
+	// Operational cancellation context & anchor generation for immediate teardown preemption.
+	opMu      sync.Mutex
+	opCtx     context.Context
+	opCancel  context.CancelFunc
+	anchorGen uint64
 
 	// Serialization & exponential backoff for HandleDirectEPERM (5s -> 15s -> 60s)
 	epermMu          sync.Mutex
@@ -1316,13 +1323,74 @@ func NewPFCoordinator(runner PFRunner) *PFCoordinator {
 	} else {
 		cmdRunner = SystemPFRunner{}
 	}
+	opCtx, opCancel := context.WithCancel(context.Background())
 	return &PFCoordinator{
 		runner:        runner,
 		cmdRunner:     cmdRunner,
+		lastSynced:    make(map[string][]string),
 		tokenPath:     DefaultPFTokenPath,
 		tokenLockPath: DefaultPFTokenLockPath,
+		opCtx:         opCtx,
+		opCancel:      opCancel,
 		nowFn:         time.Now,
 	}
+}
+
+func (p *PFCoordinator) snapshotOp() (uint64, context.Context) {
+	p.opMu.Lock()
+	if p.opCtx == nil {
+		p.opCtx, p.opCancel = context.WithCancel(context.Background())
+	}
+	gen := p.anchorGen
+	ctx := p.opCtx
+	p.opMu.Unlock()
+	return gen, ctx
+}
+
+func (p *PFCoordinator) ensureOpCtxLocked() {
+	if p.opCtx == nil || p.opCtx.Err() != nil {
+		p.opCtx, p.opCancel = context.WithCancel(context.Background())
+	}
+}
+
+func (p *PFCoordinator) cancelOpAndBumpGen() uint64 {
+	p.opMu.Lock()
+	if p.opCancel != nil {
+		p.opCancel()
+	}
+	p.anchorGen++
+	gen := p.anchorGen
+	p.opMu.Unlock()
+	return gen
+}
+
+func deriveOpContext(callerCtx, opCtx context.Context) (context.Context, context.CancelFunc) {
+	if opCtx == nil {
+		return callerCtx, func() {}
+	}
+	ctx, cancel := context.WithCancel(callerCtx)
+	stop := context.AfterFunc(opCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func canonicalizeCIDRs(cidrs []string) []string {
+	if len(cidrs) == 0 {
+		return []string{}
+	}
+	out := slices.Clone(cidrs)
+	slices.Sort(out)
+	return out
+}
+
+// AnchorInstalled reports whether co.directroute/policy (or legacy bypass anchor) is currently installed.
+func (p *PFCoordinator) AnchorInstalled() bool {
+	p.mu.Lock()
+	v := p.anchorInstalled
+	p.mu.Unlock()
+	return v
 }
 
 // SetCommandRunner overrides the raw pfctl command runner (useful in unit tests).
@@ -1512,9 +1580,14 @@ func (p *PFCoordinator) ReleaseToken(ctx context.Context) error {
 		}
 
 		tokStr := strconv.FormatUint(tok, 10)
-		xRes, xErr := p.runPFCTL(ctx, "", "-X", tokStr)
+		baseCtx := context.WithoutCancel(ctx)
+		xCtx, xCancel := context.WithTimeout(baseCtx, defaultPFCTLTimeout)
+		xRes, xErr := p.runPFCTL(xCtx, "", "-X", tokStr)
+		xCancel()
 		if xErr != nil {
-			refRes, refErr := p.runPFCTL(ctx, "", "-s", "References")
+			refCtx, refCancel := context.WithTimeout(baseCtx, defaultPFCTLTimeout)
+			refRes, refErr := p.runPFCTL(refCtx, "", "-s", "References")
+			refCancel()
 			if refErr != nil || tokenInReferences(refRes.Stdout+"\n"+refRes.Stderr, tok) {
 				return fmt.Errorf("pfctl -X %s: %w (%s)", tokStr, xErr, strings.TrimSpace(xRes.Stderr))
 			}
@@ -1562,6 +1635,11 @@ func (p *PFCoordinator) ApplyPolicy(ctx context.Context, spec PolicySpec, bt *By
 		return err
 	}
 
+	p.opMu.Lock()
+	p.anchorGen++
+	p.ensureOpCtxLocked()
+	p.opMu.Unlock()
+
 	p.mu.Lock()
 	prevActive, prevAmn, prevInst := p.active, p.amnAnchor, p.anchorInstalled
 	p.anchorInstalled = true
@@ -1605,42 +1683,103 @@ func formatDoHCIDRs(ips []netip.Addr) []string {
 }
 
 func (p *PFCoordinator) replaceTableLocked(ctx context.Context, tableName string, cidrs []string) error {
-	if len(cidrs) == 0 {
+	canon := canonicalizeCIDRs(cidrs)
+	if len(canon) == 0 {
 		res, err := p.runPFCTL(ctx, "", "-a", PolicyAnchorName, "-t", tableName, "-T", "flush")
 		if err != nil {
+			delete(p.lastSynced, tableName)
 			return fmt.Errorf("pfctl flush table %s: %w (%s)", tableName, err, strings.TrimSpace(res.Stderr))
 		}
+		if p.lastSynced == nil {
+			p.lastSynced = make(map[string][]string)
+		}
+		p.lastSynced[tableName] = canon
 		return nil
 	}
-	payload := strings.Join(cidrs, "\n") + "\n"
+	payload := strings.Join(canon, "\n") + "\n"
 	res, err := p.runPFCTL(ctx, payload, "-a", PolicyAnchorName, "-t", tableName, "-T", "replace", "-f", "-")
 	if err != nil {
+		delete(p.lastSynced, tableName)
 		return fmt.Errorf("pfctl replace table %s: %w (%s)", tableName, err, strings.TrimSpace(res.Stderr))
+	}
+	if p.lastSynced == nil {
+		p.lastSynced = make(map[string][]string)
+	}
+	p.lastSynced[tableName] = canon
+	return nil
+}
+
+func (p *PFCoordinator) syncTableIfDirtyLocked(ctx context.Context, tableName string, cidrs []string) error {
+	canon := canonicalizeCIDRs(cidrs)
+	if cached, ok := p.lastSynced[tableName]; ok && slices.Equal(cached, canon) {
+		return nil
+	}
+	return p.replaceTableLocked(ctx, tableName, canon)
+}
+
+func (p *PFCoordinator) verifyOpActive(syncCtx context.Context, expectedGen uint64) error {
+	if err := syncCtx.Err(); err != nil {
+		return err
+	}
+	if curGen, curOpCtx := p.snapshotOp(); curGen != expectedGen || curOpCtx.Err() != nil {
+		return context.Canceled
 	}
 	return nil
 }
 
 // SyncBypassTables explicitly replaces all three VPN bypass tables in `co.directroute/policy`.
 // Snapshots `bt` before acquiring `pfMu` so no network/DNS I/O or table lock inversion occurs.
-// Attempts all three tables without short-circuiting on the first error.
+// Skips unchanged tables via per-table dirty diff cache and aborts immediately when Cleanup cancels opCtx.
+// Attempts all dirty tables without short-circuiting on the first table error.
 func (p *PFCoordinator) SyncBypassTables(ctx context.Context, bt *BypassTable) error {
 	if bt == nil {
 		return nil
 	}
+	gen, opCtx := p.snapshotOp()
+	syncCtx, cancel := deriveOpContext(ctx, opCtx)
+	defer cancel()
+
 	snap := bt.Snapshot()
 	p.pfMu.Lock()
 	defer p.pfMu.Unlock()
-	errPinned := p.replaceTableLocked(ctx, TableVPNBypassPinned, snap.PinnedCIDRs())
-	errDed := p.replaceTableLocked(ctx, TableVPNBypassIPs, snap.DedicatedCIDRs())
-	errCDN := p.replaceTableLocked(ctx, TableVPNBypassCDN, snap.CDNCIDRs())
-	return errors.Join(errPinned, errDed, errCDN)
+
+	if err := p.verifyOpActive(syncCtx, gen); err != nil {
+		return err
+	}
+
+	tables := []struct {
+		name  string
+		cidrs []string
+	}{
+		{TableVPNBypassPinned, snap.PinnedCIDRs()},
+		{TableVPNBypassIPs, snap.DedicatedCIDRs()},
+		{TableVPNBypassCDN, snap.CDNCIDRs()},
+	}
+	var errs []error
+	for _, tbl := range tables {
+		if err := p.verifyOpActive(syncCtx, gen); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		if err := p.syncTableIfDirtyLocked(syncCtx, tbl.name, tbl.cidrs); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // SyncSingleBypassTable replaces one table (`vpn_bypass_pinned`, `vpn_bypass_ips`, `vpn_bypass_cdn`, or `doh_pinned_ips`).
 func (p *PFCoordinator) SyncSingleBypassTable(ctx context.Context, tableName string, cidrs []string) error {
+	gen, opCtx := p.snapshotOp()
+	syncCtx, cancel := deriveOpContext(ctx, opCtx)
+	defer cancel()
+
 	p.pfMu.Lock()
 	defer p.pfMu.Unlock()
-	return p.replaceTableLocked(ctx, tableName, cidrs)
+	if err := p.verifyOpActive(syncCtx, gen); err != nil {
+		return err
+	}
+	return p.syncTableIfDirtyLocked(syncCtx, tableName, cidrs)
 }
 
 // PurgeIPv6AndSync immediately purges all IPv6 entries from bt and updates PF tables.
@@ -1699,9 +1838,7 @@ func (p *PFCoordinator) flushQuietLocked(ctx context.Context, args ...string) er
 func (p *PFCoordinator) FlushPolicyAnchor(ctx context.Context) error {
 	p.pfMu.Lock()
 	defer p.pfMu.Unlock()
-	for _, tbl := range []string{TableVPNBypassPinned, TableVPNBypassIPs, TableVPNBypassCDN, TableDoHPinnedIPs} {
-		_ = p.flushQuietLocked(ctx, "-a", PolicyAnchorName, "-t", tbl, "-T", "flush")
-	}
+	clear(p.lastSynced)
 	return p.flushQuietLocked(ctx, "-a", PolicyAnchorName, "-F", "all")
 }
 
@@ -1997,12 +2134,32 @@ func (p *PFCoordinator) SyncBypassAnchorIfInstalled(ctx context.Context, phyIF s
 	return true, nil
 }
 
-func (p *PFCoordinator) flushPolicyAndLegacyLocked(ctx context.Context) {
-	for _, tbl := range []string{TableVPNBypassPinned, TableVPNBypassIPs, TableVPNBypassCDN, TableDoHPinnedIPs} {
-		_ = p.flushQuietLocked(ctx, "-a", PolicyAnchorName, "-t", tbl, "-T", "flush")
+func (p *PFCoordinator) flushPolicyAndLegacyLocked(ctx context.Context) error {
+	clear(p.lastSynced)
+	baseCtx := context.WithoutCancel(ctx)
+	var lastErr error
+	for attempt := 1; attempt <= policyFlushMaxAttempts; attempt++ {
+		actx, acancel := context.WithTimeout(baseCtx, defaultPFCTLTimeout)
+		err := p.flushQuietLocked(actx, "-a", PolicyAnchorName, "-F", "all")
+		acancel()
+		if err == nil {
+			lastErr = nil
+			break
+		}
+		lastErr = err
+		if attempt < policyFlushMaxAttempts {
+			timer := time.NewTimer(policyFlushRetryBackoff)
+			<-timer.C
+		}
 	}
-	_ = p.flushQuietLocked(ctx, "-a", PolicyAnchorName, "-F", "all")
-	_ = p.flushQuietLocked(ctx, "-a", LegacyDirectBypassAnchor, "-F", "all")
+	if lastErr != nil {
+		return fmt.Errorf("flush %s: %w", PolicyAnchorName, lastErr)
+	}
+	// Run legacy dr_bypass flush best-effort AFTER primary flush succeeds.
+	lctx, lcancel := context.WithTimeout(baseCtx, defaultPFCTLTimeout)
+	_ = p.flushQuietLocked(lctx, "-a", LegacyDirectBypassAnchor, "-F", "all")
+	lcancel()
+	return nil
 }
 
 // Cleanup flushes both `co.directroute/policy` (tables + rules) and legacy `dr_bypass`
@@ -2010,6 +2167,16 @@ func (p *PFCoordinator) flushPolicyAndLegacyLocked(ctx context.Context) {
 // `pfctl -d` so persistent PF enable tokens survive daemon restarts and upgrades without
 // refcount leaks or orphaned Fail-Closed block rules.
 func (p *PFCoordinator) Cleanup(ctx context.Context) {
+	_ = p.CleanupWithError(ctx)
+}
+
+// CleanupWithError cancels in-flight sync operations, bumps anchorGen before acquiring pfMu,
+// flushes `co.directroute/policy` with retry, and best-effort flushes legacy `dr_bypass`.
+// Returns a non-nil error if flushing `co.directroute/policy` fails after all retries.
+func (p *PFCoordinator) CleanupWithError(ctx context.Context) error {
+	// Cancel any in-flight SyncBypassTables / SyncSingleBypassTable BEFORE acquiring pfMu.
+	p.cancelOpAndBumpGen()
+
 	p.mu.Lock()
 	r := p.runner
 	cr := p.cmdRunner
@@ -2017,20 +2184,27 @@ func (p *PFCoordinator) Cleanup(ctx context.Context) {
 	_, isSysCmd := cr.(SystemPFRunner)
 	p.mu.Unlock()
 
+	var flushErr error
 	switch {
 	case cr != nil && !isSysCmd:
 		if !isSysRun {
 			_ = r.RemoveBypassAnchor(ctx)
 		}
 		p.pfMu.Lock()
-		p.flushPolicyAndLegacyLocked(ctx)
+		flushErr = p.flushPolicyAndLegacyLocked(ctx)
 		p.pfMu.Unlock()
 	case isSysRun:
 		p.pfMu.Lock()
-		p.flushPolicyAndLegacyLocked(ctx)
+		flushErr = p.flushPolicyAndLegacyLocked(ctx)
 		p.pfMu.Unlock()
 	default:
-		_ = r.RemoveBypassAnchor(ctx)
+		p.pfMu.Lock()
+		clear(p.lastSynced)
+		p.pfMu.Unlock()
+		flushErr = r.RemoveBypassAnchor(ctx)
+	}
+	if flushErr != nil {
+		return flushErr
 	}
 	p.mu.Lock()
 	changed := p.anchorInstalled
@@ -2045,4 +2219,5 @@ func (p *PFCoordinator) Cleanup(ctx context.Context) {
 	if changed {
 		p.notifyStatusChange(cb, active, amn, false)
 	}
+	return nil
 }
