@@ -829,6 +829,146 @@ type SocketEndpoint struct {
 	ProcName   string
 }
 
+// PeerEndpoint represents a proto+port-scoped remote peer endpoint owned by a VPN PID.
+type PeerEndpoint struct {
+	Proto string
+	IP    netip.Addr
+	Port  uint16
+}
+
+const maxPIDPeerEndpoints = 4
+
+var (
+	peerPrefixCGNAT     = netip.MustParsePrefix("100.64.0.0/10")
+	peerPrefixBenchmark = netip.MustParsePrefix("198.18.0.0/15")
+	peerPrefixVPNProbe  = netip.MustParsePrefix("10.10.34.0/24")
+)
+
+func filterPeerEndpoints(endpoints []PeerEndpoint, exclude ...netip.Addr) []PeerEndpoint {
+	if len(endpoints) == 0 {
+		return nil
+	}
+	excl := make(map[netip.Addr]struct{}, len(exclude))
+	for _, ip := range exclude {
+		if ip.IsValid() {
+			excl[ip.Unmap()] = struct{}{}
+		}
+	}
+	seen := make(map[PeerEndpoint]struct{}, len(endpoints))
+	var out []PeerEndpoint
+	for _, ep := range endpoints {
+		proto := strings.ToLower(strings.TrimSpace(ep.Proto))
+		if proto != "tcp" && proto != "udp" {
+			continue
+		}
+		if ep.Port == 0 || ep.Port == 53 || ep.Port == 853 || ep.Port == 80 {
+			continue
+		}
+		ip := ep.IP.Unmap()
+		if !ip.IsValid() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() ||
+			ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+			continue
+		}
+		if peerPrefixCGNAT.Contains(ip) || peerPrefixBenchmark.Contains(ip) || peerPrefixVPNProbe.Contains(ip) {
+			continue
+		}
+		if _, skip := excl[ip]; skip {
+			continue
+		}
+		norm := PeerEndpoint{Proto: proto, IP: ip, Port: ep.Port}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Proto != out[j].Proto {
+			return out[i].Proto < out[j].Proto
+		}
+		if cmp := out[i].IP.Compare(out[j].IP); cmp != 0 {
+			return cmp < 0
+		}
+		return out[i].Port < out[j].Port
+	})
+	if len(out) > maxPIDPeerEndpoints {
+		out = out[:maxPIDPeerEndpoints]
+	}
+	return out
+}
+
+// DiscoverRemotePeerEndpointsForPID inspects only pid's sockets (ESTABLISHED TCP and
+// connected UDP bound to physIP for IPv4) and returns up to 4 filtered, sorted remote endpoints.
+func DiscoverRemotePeerEndpointsForPID(pid int, physIP netip.Addr, exclude ...netip.Addr) []PeerEndpoint {
+	if pid <= 0 {
+		return nil
+	}
+	var physIP4 [4]C.uint8_t
+	var physPtr *C.uint8_t
+	var hasPhys C.int32_t
+	if physIP.IsValid() {
+		u := physIP.Unmap()
+		if u.Is4() {
+			a4 := u.As4()
+			for i := 0; i < 4; i++ {
+				physIP4[i] = C.uint8_t(a4[i])
+			}
+			physPtr = &physIP4[0]
+			hasPhys = 1
+		}
+	}
+	const maxRaw = 512
+	buf := make([]C.dr_pid_peer_t, maxRaw)
+	var count C.int32_t
+	rc := C.dr_scan_pid_peers(C.int32_t(pid), physPtr, hasPhys, &buf[0], C.int32_t(maxRaw), &count)
+	if rc != 0 || count <= 0 {
+		return nil
+	}
+	n := int(count)
+	if n > maxRaw {
+		n = maxRaw
+	}
+	raw := make([]PeerEndpoint, 0, n)
+	for i := 0; i < n; i++ {
+		e := buf[i]
+		var proto string
+		switch uint8(e.proto) {
+		case syscall.IPPROTO_TCP:
+			proto = "tcp"
+		case syscall.IPPROTO_UDP:
+			proto = "udp"
+		default:
+			continue
+		}
+		var ip netip.Addr
+		switch uint8(e.family) {
+		case syscall.AF_INET:
+			var b [4]byte
+			for k := 0; k < 4; k++ {
+				b[k] = byte(e.remote_addr[k])
+			}
+			ip = netip.AddrFrom4(b)
+		case syscall.AF_INET6:
+			var b [16]byte
+			for k := 0; k < 16; k++ {
+				b[k] = byte(e.remote_addr[k])
+			}
+			ip = netip.AddrFrom16(b).Unmap()
+		default:
+			continue
+		}
+		raw = append(raw, PeerEndpoint{
+			Proto: proto,
+			IP:    ip,
+			Port:  uint16(e.remote_port),
+		})
+	}
+	return filterPeerEndpoints(raw, exclude...)
+}
+
 func ScanSockets() ([]SocketEndpoint, error) {
 	const maxSockets = 4096
 	buf := make([]C.dr_sock_endpoint_t, maxSockets)

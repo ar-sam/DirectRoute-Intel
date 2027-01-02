@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"co.directroute/daemon/internal/darwin"
 )
 
 const (
@@ -704,6 +706,7 @@ type PolicySpec struct {
 	FakeDNSIP       netip.Addr
 	DirectUser      string
 	DoHPinnedIPs    []netip.Addr
+	PinnedEndpoints []darwin.PeerEndpoint
 	BypassCDNPorts  []PortSpec
 	HasPhysicalIPv6 bool
 	LANAllowCIDRs   []netip.Prefix
@@ -860,7 +863,7 @@ func RenderPolicyRules(spec PolicySpec) string {
 	case PolicyModeReconnectPause:
 		// Bypass tables MUST sit strictly ABOVE dr_reconnect_pause so auto-cancel
 		// `pfctl -k label -k dr_reconnect_pause` never kills the new VPN tunnel.
-		writeBypassPassRules(&b, phyExpr, cdnPorts)
+		writeBypassPassRules(&b, phyExpr, cdnPorts, spec.PinnedEndpoints)
 		if vpnIF != "" {
 			fmt.Fprintf(&b, "pass out quick on %s all keep state label %q\n", vpnIF, LabelReconnectPause)
 		}
@@ -869,7 +872,7 @@ func RenderPolicyRules(spec PolicySpec) string {
 		}
 
 	case PolicyModeFailClosed:
-		writeBypassPassRules(&b, phyExpr, cdnPorts)
+		writeBypassPassRules(&b, phyExpr, cdnPorts, spec.PinnedEndpoints)
 		if vpnIF != "" {
 			fmt.Fprintf(&b, "pass out quick on %s all keep state\n", vpnIF)
 		}
@@ -879,13 +882,27 @@ func RenderPolicyRules(spec PolicySpec) string {
 	return b.String()
 }
 
-func writeBypassPassRules(b *strings.Builder, phyExpr string, cdnPorts []PortSpec) {
+func writeBypassPassRules(b *strings.Builder, phyExpr string, cdnPorts []PortSpec, pinnedEndpoints []darwin.PeerEndpoint) {
 	onClause := ""
 	if phyExpr != "" {
 		onClause = "on " + phyExpr + " "
 	}
 	fmt.Fprintf(b, "pass out quick %sto <%s> keep state label %q\n", onClause, TableVPNBypassPinned, LabelVPNBootstrap)
 	fmt.Fprintf(b, "pass out quick %sto <%s> keep state label %q\n", onClause, TableVPNBypassIPs, LabelVPNBootstrap)
+	seen := make(map[darwin.PeerEndpoint]struct{}, len(pinnedEndpoints))
+	for _, ep := range pinnedEndpoints {
+		proto := strings.ToLower(strings.TrimSpace(ep.Proto))
+		if (proto != "tcp" && proto != "udp") || !ep.IP.IsValid() || ep.Port == 0 {
+			continue
+		}
+		norm := darwin.PeerEndpoint{Proto: proto, IP: ep.IP.Unmap(), Port: ep.Port}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		fmt.Fprintf(b, "pass out quick %sproto %s to %s port %d keep state label %q\n",
+			onClause, norm.Proto, norm.IP.String(), norm.Port, LabelVPNBootstrap)
+	}
 	for _, ps := range cdnPorts {
 		fmt.Fprintf(b, "pass out quick %sproto %s to <%s> port %d keep state label %q\n",
 			onClause, ps.Proto, TableVPNBypassCDN, ps.Port, LabelVPNCDN)

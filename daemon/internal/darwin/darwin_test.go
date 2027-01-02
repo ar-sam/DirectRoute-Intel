@@ -363,3 +363,67 @@ func TestGetInterfaceTrafficBytes(t *testing.T) {
 		t.Fatal("expected invalid interface name on TX wrapper to return ok=false")
 	}
 }
+
+func TestFilterPeerEndpointsStrictFilteringAndCap(t *testing.T) {
+	in := []PeerEndpoint{
+		// Live Happ endpoint + duplicate / IPv4-mapped duplicate
+		{Proto: "TCP", IP: netip.MustParseAddr("94.184.10.211"), Port: 2086},
+		{Proto: "tcp", IP: netip.MustParseAddr("::ffff:94.184.10.211"), Port: 2086},
+		// Rejected ports
+		{Proto: "tcp", IP: netip.MustParseAddr("203.0.113.10"), Port: 0},
+		{Proto: "udp", IP: netip.MustParseAddr("203.0.113.11"), Port: 53},
+		{Proto: "tcp", IP: netip.MustParseAddr("203.0.113.12"), Port: 853},
+		{Proto: "tcp", IP: netip.MustParseAddr("203.0.113.13"), Port: 80},
+		// Rejected protos
+		{Proto: "icmp", IP: netip.MustParseAddr("203.0.113.14"), Port: 443},
+		{Proto: "", IP: netip.MustParseAddr("203.0.113.15"), Port: 443},
+		// Rejected special prefixes: 100.64.0.0/10, 198.18.0.0/15, 10.10.34.0/24
+		{Proto: "tcp", IP: netip.MustParseAddr("100.64.0.1"), Port: 443},
+		{Proto: "udp", IP: netip.MustParseAddr("100.127.255.254"), Port: 51820},
+		{Proto: "tcp", IP: netip.MustParseAddr("198.18.0.1"), Port: 443},
+		{Proto: "tcp", IP: netip.MustParseAddr("198.19.0.1"), Port: 443},
+		{Proto: "tcp", IP: netip.MustParseAddr("10.10.34.2"), Port: 443},
+		// Rejected private / loopback / link-local / unspecified / multicast / invalid
+		{Proto: "tcp", IP: netip.MustParseAddr("192.168.1.1"), Port: 443},
+		{Proto: "tcp", IP: netip.MustParseAddr("10.0.0.1"), Port: 443},
+		{Proto: "tcp", IP: netip.MustParseAddr("172.16.0.1"), Port: 443},
+		{Proto: "tcp", IP: netip.MustParseAddr("127.0.0.1"), Port: 2086},
+		{Proto: "tcp", IP: netip.MustParseAddr("::1"), Port: 2086},
+		{Proto: "tcp", IP: netip.MustParseAddr("169.254.1.1"), Port: 443},
+		{Proto: "tcp", IP: netip.MustParseAddr("0.0.0.0"), Port: 443},
+		{Proto: "udp", IP: netip.MustParseAddr("224.0.0.1"), Port: 443},
+		{Proto: "tcp", IP: netip.Addr{}, Port: 443},
+		// Rejected excluded DoH IPs
+		{Proto: "tcp", IP: netip.MustParseAddr("1.1.1.1"), Port: 443},
+		{Proto: "tcp", IP: netip.MustParseAddr("8.8.8.8"), Port: 443},
+		// Extra valid peers to verify sorting + cap at 4
+		{Proto: "udp", IP: netip.MustParseAddr("198.51.100.5"), Port: 51820},
+		{Proto: "tcp", IP: netip.MustParseAddr("198.51.100.3"), Port: 8443},
+		{Proto: "tcp", IP: netip.MustParseAddr("198.51.100.2"), Port: 443},
+		{Proto: "tcp", IP: netip.MustParseAddr("198.51.100.1"), Port: 443},
+	}
+
+	got := filterPeerEndpoints(in, netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("8.8.8.8"))
+	want := []PeerEndpoint{
+		{Proto: "tcp", IP: netip.MustParseAddr("94.184.10.211"), Port: 2086},
+		{Proto: "tcp", IP: netip.MustParseAddr("198.51.100.1"), Port: 443},
+		{Proto: "tcp", IP: netip.MustParseAddr("198.51.100.2"), Port: 443},
+		{Proto: "tcp", IP: netip.MustParseAddr("198.51.100.3"), Port: 8443},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("filterPeerEndpoints len=%d (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("filterPeerEndpoints[%d] = %+v, want %+v (full=%+v)", i, got[i], want[i], got)
+		}
+	}
+
+	// Single Happ endpoint preserved cleanly.
+	single := filterPeerEndpoints([]PeerEndpoint{
+		{Proto: "tcp", IP: netip.MustParseAddr("94.184.10.211"), Port: 2086},
+	})
+	if len(single) != 1 || single[0] != (PeerEndpoint{Proto: "tcp", IP: netip.MustParseAddr("94.184.10.211"), Port: 2086}) {
+		t.Fatalf("expected Happ endpoint preserved, got %+v", single)
+	}
+}

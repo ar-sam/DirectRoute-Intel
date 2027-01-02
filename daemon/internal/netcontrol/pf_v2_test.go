@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"co.directroute/daemon/internal/darwin"
 )
 
 type recordedPFCall struct {
@@ -1200,6 +1202,80 @@ func TestSyncBypassTablesDirtyTableDiffAndCacheHit(t *testing.T) {
 	}
 	if got := len(runner.snapshotCalls()); got != 3 {
 		t.Fatalf("expected 3 pfctl calls after FlushPolicyAnchor cleared cache, got %d", got)
+	}
+}
+
+func TestRenderPolicyRulesPinnedEndpointsScopedAndOrdered(t *testing.T) {
+	endpoints := []darwin.PeerEndpoint{
+		{Proto: "TCP", IP: netip.MustParseAddr("94.184.10.211"), Port: 2086},
+		{Proto: "tcp", IP: netip.MustParseAddr("::ffff:94.184.10.211"), Port: 2086}, // duplicate
+		{Proto: "udp", IP: netip.MustParseAddr("198.51.100.7"), Port: 51820},
+		// Invalid entries must be rejected:
+		{Proto: "icmp", IP: netip.MustParseAddr("198.51.100.8"), Port: 443},
+		{Proto: "", IP: netip.MustParseAddr("198.51.100.9"), Port: 443},
+		{Proto: "tcp", IP: netip.Addr{}, Port: 443},
+		{Proto: "tcp", IP: netip.MustParseAddr("198.51.100.10"), Port: 0},
+	}
+
+	wantTCP := `pass out quick on en0 proto tcp to 94.184.10.211 port 2086 keep state label "dr_vpn_bootstrap"`
+	wantUDP := `pass out quick on en0 proto udp to 198.51.100.7 port 51820 keep state label "dr_vpn_bootstrap"`
+
+	for _, tc := range []struct {
+		mode      PolicyMode
+		stopLabel string
+	}{
+		{mode: PolicyModeFailClosed, stopLabel: `block drop out quick on ! lo0 all label "dr_fail_closed_block"`},
+		{mode: PolicyModeReconnectPause, stopLabel: `label "dr_reconnect_pause"`},
+	} {
+		rules := RenderPolicyRules(PolicySpec{
+			Mode:            tc.mode,
+			PhysicalIF:      "en0",
+			UTUNName:        "utun9",
+			FakeDNSIP:       netip.MustParseAddr("198.19.0.2"),
+			PinnedEndpoints: endpoints,
+		})
+		assertAllRulesQuickAndNoRoot(t, rules)
+
+		if got := strings.Count(rules, wantTCP); got != 1 {
+			t.Fatalf("%s: expected exact scoped TCP rule once (got %d):\n%s", tc.mode, got, rules)
+		}
+		if !strings.Contains(rules, wantUDP) {
+			t.Fatalf("%s: missing scoped UDP rule:\n%s", tc.mode, rules)
+		}
+		for _, bad := range []string{"198.51.100.8", "198.51.100.9", "198.51.100.10"} {
+			if strings.Contains(rules, bad) {
+				t.Fatalf("%s: invalid endpoint %s must be rejected:\n%s", tc.mode, bad, rules)
+			}
+		}
+
+		dnsIdx := strings.Index(rules, `label "dr_dns_block"`)
+		tcpIdx := strings.Index(rules, wantTCP)
+		udpIdx := strings.Index(rules, wantUDP)
+		stopIdx := strings.Index(rules, tc.stopLabel)
+		if !(dnsIdx >= 0 && tcpIdx > dnsIdx && udpIdx > dnsIdx && stopIdx > tcpIdx && stopIdx > udpIdx) {
+			t.Fatalf("%s: wrong ordering dns=%d tcp=%d udp=%d stop=%d:\n%s", tc.mode, dnsIdx, tcpIdx, udpIdx, stopIdx, rules)
+		}
+
+		if _, err := os.Stat("/sbin/pfctl"); err == nil {
+			cmd := exec.Command("/sbin/pfctl", "-n", "-f", "-")
+			cmd.Stdin = strings.NewReader(rules)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("pfctl -n rejected %s pinned endpoint rules: %v\n%s\n--- rules ---\n%s", tc.mode, err, string(out), rules)
+			}
+		}
+	}
+
+	// Armed mode must not emit pinned endpoint bypass rules.
+	armedRules := RenderPolicyRules(PolicySpec{
+		Mode:            PolicyModeArmed,
+		PhysicalIF:      "en0",
+		VPNIF:           "utun11",
+		UTUNName:        "utun9",
+		FakeDNSIP:       netip.MustParseAddr("198.19.0.2"),
+		PinnedEndpoints: endpoints,
+	})
+	if strings.Contains(armedRules, "94.184.10.211") {
+		t.Fatalf("Armed mode should not emit pinned endpoint bypass rules:\n%s", armedRules)
 	}
 }
 

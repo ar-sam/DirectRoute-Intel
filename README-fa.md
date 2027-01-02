@@ -86,7 +86,7 @@ DirectRoute یک سامانه بومی تفکیک ترافیک (Split-Tunneling)
 1. مقدار `SHA-256` بسته `DirectRoute-1.5.0.pkg` را بررسی کنید:
 
    ```text
-   43165009fa76fadf73ca641e0ddcea317b31b90b376e71a32b89a20f7fd30c34
+   ad81c7b0b9c87c075f961c63412f6a52a5a5c3fc16b9f752ebc4a66a32d2c105
    ```
 
 2. به دلیل امضای محلی (`codesign --sign - --options runtime`)، برای نصب بدون خطای Gatekeeper در **macOS 15 تا 26**:
@@ -108,7 +108,7 @@ sudo ./tests/verify_live_leaks.sh --modes "happ-tun happ-proxy openvpn amnezia"
 ```
 
 > [!IMPORTANT]
-> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint `6/6`، `agy_inspector.py --fast`، `jscpd` با `2.80%` تکراری، `rumdl`، `agy-pub-audit --mode=release` با `0` خطا، `go test -p 2 -parallel 2 -race -count=1` روی هر 10 پکیج Go شامل بودجه‌های مستقل `Disable()` و `-F all` با retry و لغو `opCtx` و `ReleaseToken` یکنوا و کش تفاضلی `lastSynced` و `SetDoHPinnedIPs` در `Armed`، پین‌کردن `UGSc` `/32` و حذف `RTF_WASCLONED`/`RTF_IFSCOPE`/`DefaultDoHPinnedIPs`، ترتیب شروع سرد جدول‌های PF، تایم‌اوت `5s` و retry روی `KillStatesByLabel`، rollback و fail-closed و انقضای wall-clock در `PauseKillSwitch`، `dr_dns_block` روی `! lo0` در `FailClosed`، `FailClosedDropNonDNS`، `TestResolveDirectCredentialFailClosed` و `BypassDoHBreaker`؛ آزمون‌های Swift `SwiftModelsTests`، `VPNConfigDiscoveryTests` و `DiscoveryV6Tests` با `-O -warnings-as-errors` و تأیید `CDHash` بسته `DirectRoute-1.5.0.pkg` با مقدار `be20be444c4e7b6dbf05e542925884282baa0502`، امضا، `otool -L`، `plutil` و `newsyslog.d`) در `tests/test_pkg_verify.py` موفق بوده‌اند. نصب ارتقایی زنده (`sudo installer`)، پین‌شدن زنده `UGSc` (`[185.94.99.70 194.39.254.87]`) و بررسی پایه PF/دیمن/شبکه روی ماشین هدف انجام شد؛ آزمون کامل `tcpdump` چند-VPN در `tests/verify_live_leaks.sh` نیازمند اجرای تعاملی با `sudo` کنار هر VPN فعال است.
+> **مرز دقیق راستی‌آزمایی:** تمام آزمون‌های خودکار (shell lint `6/6`، `agy_inspector.py --fast`، `jscpd` با `2.23%` تکراری، `rumdl`، `agy-pub-audit --mode=release` با `0` خطا، `go test -p 2 -parallel 2 -race -count=1` روی هر 10 پکیج Go شامل پین‌کردن دقیق `proto+port` برای `ownerPID` در Happ (`dr_scan_pid_peers`)، رد `utun` بدون `IFF_UP` و رفع حلقه اسپم `Standby`، بودجه‌های مستقل `Disable()` و `-F all` با retry و لغو `opCtx` و `ReleaseToken` یکنوا و کش تفاضلی `lastSynced` و `SetDoHPinnedIPs` در `Armed`، پین‌کردن `UGSc` `/32` و حذف `RTF_WASCLONED`/`RTF_IFSCOPE`/`DefaultDoHPinnedIPs`، ترتیب شروع سرد جدول‌های PF، تایم‌اوت `5s` و retry روی `KillStatesByLabel`، rollback و fail-closed و انقضای wall-clock در `PauseKillSwitch`، `dr_dns_block` روی `! lo0` در `FailClosed`، `FailClosedDropNonDNS`، `TestResolveDirectCredentialFailClosed` و `BypassDoHBreaker`؛ آزمون‌های Swift `SwiftModelsTests`، `VPNConfigDiscoveryTests` و `DiscoveryV6Tests` با `-O -warnings-as-errors`، بررسی نحو `pfctl -n -f -` (IPv4/IPv6/multi-IF) و تأیید `CDHash` بسته `DirectRoute-1.5.0.pkg` با مقدار `be20be444c4e7b6dbf05e542925884282baa0502`، امضا، `otool -L`، `plutil` و `newsyslog.d`) در `tests/test_pkg_verify.py` موفق بوده‌اند. نصب ارتقایی زنده (`sudo installer`)، پین‌شدن زنده `UGSc` OpenVPN (`[185.94.99.70 194.39.254.87]`)، کشف زنده هم‌تای **Happ** (`[{tcp 94.184.10.211 2086}]`)، خاموش‌کردن تمیز `Disable()` (`Status: Disabled`، صفر توکن PF باقی‌مانده) و خروجی زنده Happ TUN/SOCKS5 (`149.102.229.178`) روی ماشین هدف تأیید شدند؛ آزمون کامل `tcpdump` چند-VPN در `tests/verify_live_leaks.sh` نیازمند اجرای تعاملی با `sudo` کنار هر VPN فعال است.
 
 ## مجوز (License)
 
